@@ -363,5 +363,7 @@ def test_dataset_rows_are_request_ready(dataset) -> None:
         "temperature",
     }
     assert row["language"] == "en"
-    body = OpenAITranscriptionsAdapter.encode_query(Query(id="q", data=row))
+    body = OpenAITranscriptionsAdapter.encode_query(
+        Query(id="q", data=row), include_usage=False
+    )
     assert Path(row["audio_file"]).read_bytes() in body

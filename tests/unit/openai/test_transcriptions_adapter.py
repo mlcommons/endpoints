@@ -59,23 +59,23 @@ class TestContentType:
         # body whose boundary differed from the declared one would be unparseable.
         boundary = Adapter.CONTENT_TYPE.split("boundary=", 1)[1].encode()
         for _ in range(2):
-            body = Adapter.encode_query(_query(audio_file))
+            body = Adapter.encode_query(_query(audio_file), include_usage=False)
             assert body.startswith(b"--" + boundary + b"\r\n")
 
 
 @pytest.mark.unit
 class TestEncodeQuery:
     def test_body_contains_audio_bytes_verbatim(self, audio_file: Path):
-        body = Adapter.encode_query(_query(audio_file))
+        body = Adapter.encode_query(_query(audio_file), include_usage=False)
         assert WAV_BYTES in body
 
     def test_body_carries_filename_and_part_content_type(self, audio_file: Path):
-        body = Adapter.encode_query(_query(audio_file))
+        body = Adapter.encode_query(_query(audio_file), include_usage=False)
         assert b'name="file"; filename="clip-0001.wav"' in body
         assert b"Content-Type: audio/wav" in body
 
     def test_body_carries_form_fields(self, audio_file: Path):
-        body = Adapter.encode_query(_query(audio_file))
+        body = Adapter.encode_query(_query(audio_file), include_usage=False)
         for name, value in (
             ("model", b"openai/whisper-large-v3"),
             ("language", b"en"),
@@ -87,12 +87,12 @@ class TestEncodeQuery:
 
     def test_body_is_closed_with_terminating_boundary(self, audio_file: Path):
         boundary = Adapter.CONTENT_TYPE.split("boundary=", 1)[1]
-        body = Adapter.encode_query(_query(audio_file))
+        body = Adapter.encode_query(_query(audio_file), include_usage=False)
         assert body.endswith(f"--{boundary}--\r\n".encode())
 
     def test_absent_optional_fields_are_omitted(self, audio_file: Path):
         query = Query(id="q", data={"audio_file": str(audio_file), "model": "m"})
-        body = Adapter.encode_query(query)
+        body = Adapter.encode_query(query, include_usage=False)
         assert b'name="language"' not in body
         assert b'name="temperature"' not in body
 
@@ -100,18 +100,22 @@ class TestEncodeQuery:
         # AddStaticColumns materialises model_params defaults that may be None;
         # sending "None" as a form value would be rejected by the server.
         query = _query(audio_file, temperature=None)
-        assert b'name="temperature"' not in Adapter.encode_query(query)
+        assert b'name="temperature"' not in Adapter.encode_query(
+            query, include_usage=False
+        )
 
     def test_missing_audio_file_raises_keyerror(self):
         with pytest.raises(KeyError, match="audio_file"):
-            Adapter.encode_query(Query(id="q", data={"model": "m"}))
+            Adapter.encode_query(
+                Query(id="q", data={"model": "m"}), include_usage=False
+            )
 
     def test_missing_audio_on_disk_raises(self, tmp_path: Path):
         query = Query(
             id="q", data={"audio_file": str(tmp_path / "gone.wav"), "model": "m"}
         )
         with pytest.raises(FileNotFoundError):
-            Adapter.encode_query(query)
+            Adapter.encode_query(query, include_usage=False)
 
 
 @pytest.mark.unit
@@ -121,7 +125,7 @@ class TestBodyInjection:
     def test_quote_in_filename_is_escaped(self, tmp_path: Path):
         path = tmp_path / 'ev"il.wav'
         path.write_bytes(WAV_BYTES)
-        body = Adapter.encode_query(_query(path))
+        body = Adapter.encode_query(_query(path), include_usage=False)
         # The raw quote would close filename= early; %22 is what servers decode.
         assert b'filename="ev%22il.wav"' in body
         assert b'filename="ev"il.wav"' not in body
@@ -131,7 +135,7 @@ class TestBodyInjection:
         # the name be read as its own header.
         path = tmp_path / "a\r\nX-Injected: yes\r\n\r\nx.wav"
         path.write_bytes(WAV_BYTES)
-        body = Adapter.encode_query(_query(path))
+        body = Adapter.encode_query(_query(path), include_usage=False)
         assert b"%0D%0AX-Injected: yes" in body
         assert b"\r\nX-Injected: yes\r\n\r\nx.wav" not in body
 
@@ -139,19 +143,21 @@ class TestBodyInjection:
         boundary = Adapter.CONTENT_TYPE.split("boundary=", 1)[1]
         query = _query(audio_file, prompt=f"x\r\n--{boundary}\r\nforged")
         with pytest.raises(ValueError, match="delimiter"):
-            Adapter.encode_query(query)
+            Adapter.encode_query(query, include_usage=False)
 
     def test_ordinary_multiline_field_value_is_allowed(self, audio_file: Path):
         # CRLF is legal inside a part body; only the delimiter is a forgery.
         query = _query(audio_file, prompt="line one\r\nline two")
-        assert b"line one\r\nline two" in Adapter.encode_query(query)
+        assert b"line one\r\nline two" in Adapter.encode_query(
+            query, include_usage=False
+        )
 
     def test_trailing_backslash_in_filename_is_escaped(self, tmp_path: Path):
         # A value ending in \ makes the closing quote a quoted-pair, so the
         # parameter runs on into the next header.
         path = tmp_path / "clip\\.wav"
         path.write_bytes(WAV_BYTES)
-        body = Adapter.encode_query(_query(path))
+        body = Adapter.encode_query(_query(path), include_usage=False)
         assert b'filename="clip%5C.wav"' in body
         assert b"clip\\.wav" not in body
 
@@ -162,7 +168,7 @@ class TestBodyInjection:
         path = tmp_path / "forged.wav"
         path.write_bytes(b"RIFF" + f"\r\n--{boundary}\r\n".encode() + b"forged")
         with pytest.raises(ValueError, match="Audio payload contains"):
-            Adapter.encode_query(_query(path))
+            Adapter.encode_query(_query(path), include_usage=False)
 
 
 @pytest.mark.unit
@@ -177,12 +183,16 @@ class TestResponseFormat:
         # decode_response reads `text` off a JSON body, so these would only
         # fail later, inside the decoder.
         with pytest.raises(ValueError, match="response_format"):
-            Adapter.encode_query(_query(audio_file, response_format=fmt))
+            Adapter.encode_query(
+                _query(audio_file, response_format=fmt), include_usage=False
+            )
 
     def test_an_absent_response_format_is_allowed(self, audio_file: Path):
         # Omitted means the server default, which is JSON.
         query = Query(id="q", data={"audio_file": str(audio_file), "model": "m"})
-        assert b'name="response_format"' not in Adapter.encode_query(query)
+        assert b'name="response_format"' not in Adapter.encode_query(
+            query, include_usage=False
+        )
 
 
 @pytest.mark.unit
@@ -244,7 +254,9 @@ class TestDatasetTransforms:
     def test_default_language_reaches_the_request_body(self, audio_file: Path):
         df = pd.DataFrame([{"audio_file": str(audio_file), "transcript": "hello"}])
         row = self._apply(df).iloc[0]
-        body = Adapter.encode_query(Query(id="q", data=row.to_dict()))
+        body = Adapter.encode_query(
+            Query(id="q", data=row.to_dict()), include_usage=False
+        )
         assert b'name="language"' in body
         assert b"\r\n\r\nen\r\n" in body
 

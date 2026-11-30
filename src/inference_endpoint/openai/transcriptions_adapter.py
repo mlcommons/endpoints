@@ -192,7 +192,12 @@ class OpenAITranscriptionsAdapter(HttpRequestAdapter):
         ]
 
     @classmethod
-    def encode_query(cls, query: Query) -> bytes:
+    def encode_query(cls, query: Query, *, include_usage: bool) -> bytes:
+        """Encode the row as a multipart upload of the clip at `audio_file`.
+
+        `include_usage` is ignored: the route has no `stream_options`, so there
+        is no usage frame to ask for.
+        """
         data = query.data
         if AUDIO_FILE_COLUMN not in data:
             raise KeyError(
