@@ -66,6 +66,7 @@ from inference_endpoint.config.schema import (
     DatasetType,
     LoadPattern,
     LoadPatternType,
+    ModelParams,
     OfflineSettings,
     OnlineSettings,
     ProfilerEngine,
@@ -98,6 +99,7 @@ from inference_endpoint.dataset_manager.agentic_inference_dataset import (
 )
 from inference_endpoint.dataset_manager.dataset import Dataset
 from inference_endpoint.dataset_manager.predefined.swe_bench import SWEBench
+from inference_endpoint.dataset_manager.transforms import ColumnRemap
 from inference_endpoint.endpoint_client.config import HTTPClientConfig
 from inference_endpoint.evaluation.scoring import (
     AgenticInferenceInlineScorer,
@@ -3448,6 +3450,58 @@ class TestSetupBenchmarkTokenizer:
         assert ctx.tokenizer_name == "test-model"
 
     @pytest.mark.unit
+    def test_videogen_never_resolves_a_tokenizer(
+        self, tmp_path, _base_patches, _simple_dataset, _rt_settings, caplog
+    ):
+        config = OfflineConfig(
+            **_OFFLINE_KWARGS
+            | {
+                "endpoint_config": {
+                    "endpoints": ["http://test:8000"],
+                    "api_type": "videogen",
+                }
+            },
+            report_dir=str(tmp_path),
+        )
+        mock_check = MagicMock(return_value=True)
+        with (
+            patch(
+                "inference_endpoint.commands.benchmark.execute._check_tokenizer_exists",
+                mock_check,
+            ),
+            patch(
+                "inference_endpoint.commands.benchmark.execute._load_datasets",
+                return_value=(_simple_dataset, []),
+            ),
+            patch(
+                "inference_endpoint.commands.benchmark.execute.RuntimeSettings.from_config",
+                return_value=_rt_settings,
+            ),
+        ):
+            ctx = setup_benchmark(config, TestMode.PERF)
+
+        mock_check.assert_not_called()
+        assert ctx.tokenizer_name is None
+        # Its advice (set a tokenizer) would fail setup for videogen.
+        assert "No tokenizer" not in caplog.text
+
+    @pytest.mark.unit
+    def test_videogen_rejects_tokenizer_override(self, tmp_path, _base_patches):
+        config = OfflineConfig(
+            **_OFFLINE_KWARGS
+            | {
+                "endpoint_config": {
+                    "endpoints": ["http://test:8000"],
+                    "api_type": "videogen",
+                },
+                "model_params": {"name": "test-model", "tokenizer_name": "t5"},
+            },
+            report_dir=str(tmp_path),
+        )
+        with pytest.raises(SetupError, match="not supported for api_type videogen"):
+            setup_benchmark(config, TestMode.PERF)
+
+    @pytest.mark.unit
     def test_no_override_yields_none_when_model_has_no_tokenizer(
         self, tmp_path, _base_patches, _simple_dataset, _rt_settings
     ):
@@ -4484,3 +4538,61 @@ class TestRunBenchmarkAuditDispatch:
 
         benchmark_spy.assert_not_called()
         assert audit_calls == [tmp_path / "audit"]
+
+
+@pytest.mark.unit
+class TestSubmissionGenerationLock:
+    """A submission video run generates with the reference settings."""
+
+    @staticmethod
+    def _config(api_type: str, bound: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            submission_ref=SimpleNamespace(model="m") if bound else None,
+            endpoint_config=SimpleNamespace(api_type=APIType(api_type)),
+        )
+
+    @staticmethod
+    def _dataset(*columns: str) -> SimpleNamespace:
+        return SimpleNamespace(data=[dict.fromkeys(["prompt", *columns], 1)])
+
+    def test_a_locked_column_refuses_a_submission_run(self):
+        with pytest.raises(
+            InputValidationError, match="Dataset 'wan22_perf' sets seed, num_frames"
+        ):
+            execute_mod._check_submission_generation(
+                self._config("videogen", bound=True),
+                "wan22_perf",
+                self._dataset("seed", "num_frames", "negative_prompt"),
+            )
+
+    def test_a_remapped_column_refuses_a_submission_run(self):
+        # The parser remap renames `frames` to `num_frames` at load: the lock
+        # reads the loaded samples, not the file's columns.
+        ds = Dataset(
+            pd.DataFrame([{"prompt": "a cat", "frames": 33}]),
+            transforms=[ColumnRemap({"frames": "num_frames"})],
+        )
+        ds.load(api_type=APIType.VIDEOGEN, model_params=ModelParams(name="wan22"))
+        with pytest.raises(InputValidationError, match="num_frames"):
+            execute_mod._check_submission_generation(
+                self._config("videogen", bound=True), "wan22_perf", ds
+            )
+
+    def test_a_request_field_outside_the_allow_list_is_locked(self):
+        with pytest.raises(InputValidationError, match="size"):
+            execute_mod._check_submission_generation(
+                self._config("videogen", bound=True), "p", self._dataset("size")
+            )
+
+    @pytest.mark.parametrize(
+        "api_type, bound, columns",
+        [
+            ("videogen", True, ("negative_prompt", "format", "response_format")),
+            ("videogen", False, ("num_frames",)),
+            ("openai", True, ("seed",)),
+        ],
+    )
+    def test_other_runs_load(self, api_type, bound, columns):
+        execute_mod._check_submission_generation(
+            self._config(api_type, bound), "p", self._dataset(*columns)
+        )
