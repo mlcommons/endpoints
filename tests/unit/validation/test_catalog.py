@@ -118,3 +118,75 @@ class TestCatalogFromRuleset:
         catalog = Catalog.from_ruleset("mlperf-endpoints-current")
         assert catalog.models == {}
         assert catalog.datasets == {}
+
+
+class TestModelLookups:
+    """The per-model questions the checker asks the catalog."""
+
+    @staticmethod
+    def _catalog(**entry):
+        return Catalog({"m": entry}, {})
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "entry, frames",
+        [
+            ({"frames_per_sample": 81}, 81),
+            ({"frames_per_sample": None}, None),
+            ({"frames_per_sample": True}, None),
+            ({}, None),
+        ],
+    )
+    def test_frames_per_sample_is_numeric_or_none(self, entry, frames):
+        assert self._catalog(**entry).frames_per_sample("m") == frames
+
+    @pytest.mark.unit
+    def test_an_unknown_model_has_no_entry(self):
+        catalog = self._catalog()
+        assert catalog.model_entry("other") is None
+        assert catalog.model_entry(None) is None
+        assert catalog.frames_per_sample("other") is None
+        assert catalog.accuracy_gates("other") == {}
+
+    @pytest.mark.unit
+    def test_a_sets_own_lower_target_gates_it(self):
+        sets = {
+            "a": {
+                "unit_samples": 4,
+                "num_repeats": 2,
+                "targets": {"score": {"lower": 70.0, "factor": 0.5}},
+            },
+            "none": {"unit_samples": 3},
+        }
+        catalog = self._catalog(accuracy_datasets=sets)
+        assert catalog.accuracy_gates("m") == {"a": 35.0}
+        assert catalog.accuracy_samples("m") == {"a": 8}
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "spec, message",
+        [
+            (
+                {"targets": {"len": {"band": [1, 2], "factor": 0.9}}},
+                "lower, factor",
+            ),
+            (
+                {
+                    "targets": {
+                        "x": {"lower": 1.0, "factor": 1.0},
+                        "y": {"lower": 1.0, "factor": 1.0},
+                    }
+                },
+                "exactly one target",
+            ),
+            (
+                {"targets": {"x": {"lower": 1.0, "factor": 1.0, "note": "n"}}},
+                "lower, factor",
+            ),
+            ({"targets": {"x": {"lower": 1.0, "factor": 1.0}}}, "unit_samples"),
+        ],
+    )
+    def test_a_target_no_gate_reads_is_refused(self, spec, message):
+        # A set that dropped out of the gate would switch the gate off.
+        with pytest.raises(ValueError, match=message):
+            self._catalog(accuracy_datasets={"a": spec})
