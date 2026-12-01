@@ -13,8 +13,8 @@ real thing.
 - **Network egress** to PyPI + HuggingFace Hub (VBench downloads model weights
   on first use; ~5 GB).
 - **trtllm-serve** running and reachable, exposing `POST /v1/videos/generations`
-  with `response_format=video_path` support. Videos must land on a shared
-  filesystem readable by both trtllm-serve and this process.
+  with `response_format: path` support. Videos must land on a shared filesystem
+  readable by both trtllm-serve and this process.
 - **`uv`** binary available on PATH. Recommended:
   `curl -LsSf https://astral.sh/uv/install.sh | sh`.
 - The parent endpoints env is **already synced** (`uv sync --extra dev` from the
@@ -83,7 +83,7 @@ then run the scorer directly:
 
 ```bash
 # From the repo root — activate the *parent* venv, not the subproject's.
-cd /lustre/fsw/coreai_mlperf_inference/tinyinl/endpoints
+cd endpoints
 source .venv/bin/activate
 
 python - <<'PY'
@@ -98,7 +98,7 @@ from inference_endpoint.core.types import TextModelOutput
 report = Path("/tmp/vbench_smoke/report")
 report.mkdir(parents=True, exist_ok=True)
 
-# Build a tiny "benchmark-like" report_dir from existing videos on Lustre.
+# Build a tiny "benchmark-like" report_dir from existing videos.
 # Replace these paths/prompts with 3-5 of your actual trtllm-serve outputs.
 samples = [
     ("a person swimming in ocean", "/path/to/swim_0.mp4"),
@@ -141,8 +141,8 @@ Expected:
 
 - Subproject subprocess runs (you'll see VBench's stdout — model loads + per-dim
   progress).
-- `mean score` is between `0.0` and `1.0` (typically `0.4-0.9` for real WAN 2.2
-  outputs).
+- `mean score` is between `0` and `100` (the MLPerf reference's scale; the gate
+  is 0.99 x 70.48).
 - `vbench_results/vbench_smoke_eval_results.json` has all 6 keys, each
   `[aggregate_score, [per_video_details...]]`.
 
@@ -151,7 +151,7 @@ _Fail signals:_
 - `KeyError: 'scene'` in the dict → VBench did not produce that dim. Check that
   prompts cover the dim in VBench's `VBench_full_info.json`.
 - `FileNotFoundError` on a `.mp4` → check `_stage_videos` symlink target; verify
-  the path exists from this host (Lustre/NFS visibility).
+  the path exists from this host (shared filesystem visibility).
 - VBench logs "no videos matched for dimension X" → the WAN 2.2 prompts don't
   actually overlap with that dim's suite. This contradicts the design
   assumption; capture which dims and prompts and flag it.
@@ -159,18 +159,16 @@ _Fail signals:_
 ## 4. Stage-3: full benchmark + accuracy via the YAML
 
 Goal: confirm `inference-endpoint benchmark from-config` runs the full flow
-end-to-end with `offline_wan22_accuracy.yaml`.
+end-to-end with `endpoints_point_wan22.yaml`.
 
 ```bash
-cd /lustre/fsw/coreai_mlperf_inference/tinyinl/endpoints
+cd endpoints
 source .venv/bin/activate
 
-# Optionally reduce samples for a faster smoke (edit a copy of the YAML):
-#   samples: 10
-#   n_samples_to_issue: 10
-
-inference-endpoint benchmark from-config \
-  --config examples/09_Wan22_VideoGen_Example/offline_wan22_accuracy.yaml
+# N_SAMPLES sets the performance run's clip count; the accuracy run always
+# covers all 248 prompts.
+CONCURRENCY=1 N_SAMPLES=248 inference-endpoint benchmark from-config \
+  --config examples/09_Wan22_VideoGen_Example/endpoints_point_wan22.yaml
 ```
 
 Expected:
@@ -178,8 +176,7 @@ Expected:
 - Benchmark issues N samples to trtllm-serve, collects video paths.
 - `finalize_benchmark` invokes `VBenchScorer.score()`, which spawns the
   subproject subprocess.
-- `logs/wan22_video_accuracy_vbench/` (or whatever `report_dir` resolves to)
-  contains:
+- `logs/wan22_endpoints/c1/` (or whatever `report_dir` resolves to) contains:
   - `events.jsonl`, `sample_idx_map.json`
   - `vbench_videos/` with `{prompt}-{i}.mp4` symlinks
   - `vbench_results/vbench_wan22_vbench_eval_results.json` with 6 dim entries
@@ -194,7 +191,7 @@ Expected:
 | `FileExistsError` on second score()                                        | Symlink not unlinked                                                  | Confirm `_stage_videos` calls `dst.unlink(missing_ok=True)` (commit `957fe6e`)                                                      |
 | `VBenchScorer: dropped N failed/empty-output sample(s)` warning            | Some trtllm-serve queries returned empty `response_output`            | Inspect `events.jsonl` for the failed UUIDs; usually a server-side OOM / timeout. Not a scorer bug — fix the upstream server config |
 | `no videos found for dimension X`                                          | WAN 2.2 prompts don't overlap with VBench's X-dim prompt suite        | Either drop X from `_VBENCH_DIMENSIONS` or expand the prompt set. **Flag the design assumption.**                                   |
-| `OSError: [Errno 28] No space left on device` during VBench model download | Default HF cache on `/tmp` or `~/.cache` is full                      | `export HF_HOME=/lustre/.../hf_cache` before running                                                                                |
+| `OSError: [Errno 28] No space left on device` during VBench model download | Default HF cache on `/tmp` or `~/.cache` is full                      | `export HF_HOME=/path/to/hf_cache` before running                                                                                   |
 | `ModuleNotFoundError: vbench` inside `vbench_runner.py`                    | Subproject `.venv` not synced or `uv run --project` pointed elsewhere | `cd examples/09_Wan22_VideoGen_Example/accuracy && uv sync`                                                                         |
 
 ## 6. When this passes

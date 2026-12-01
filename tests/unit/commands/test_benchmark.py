@@ -4555,14 +4555,23 @@ class TestSubmissionGenerationLock:
     def _dataset(*columns: str) -> SimpleNamespace:
         return SimpleNamespace(data=[dict.fromkeys(["prompt", *columns], 1)])
 
-    def test_a_locked_column_refuses_a_submission_run(self):
-        with pytest.raises(
-            InputValidationError, match="Dataset 'wan22_perf' sets seed, num_frames"
-        ):
+    @pytest.mark.parametrize(
+        "columns, match",
+        [
+            (
+                ("seed", "num_frames", "negative_prompt"),
+                "Dataset 'wan22_perf' sets seed, num_frames",
+            ),
+            # A request field outside the allow list is locked too.
+            (("size",), "size"),
+        ],
+    )
+    def test_a_locked_column_refuses_a_submission_run(self, columns, match):
+        with pytest.raises(InputValidationError, match=match):
             execute_mod._check_submission_generation(
                 self._config("videogen", bound=True),
                 "wan22_perf",
-                self._dataset("seed", "num_frames", "negative_prompt"),
+                self._dataset(*columns),
             )
 
     def test_a_remapped_column_refuses_a_submission_run(self):
@@ -4576,12 +4585,6 @@ class TestSubmissionGenerationLock:
         with pytest.raises(InputValidationError, match="num_frames"):
             execute_mod._check_submission_generation(
                 self._config("videogen", bound=True), "wan22_perf", ds
-            )
-
-    def test_a_request_field_outside_the_allow_list_is_locked(self):
-        with pytest.raises(InputValidationError, match="size"):
-            execute_mod._check_submission_generation(
-                self._config("videogen", bound=True), "p", self._dataset("size")
             )
 
     @pytest.mark.parametrize(

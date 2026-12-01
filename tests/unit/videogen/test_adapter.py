@@ -197,22 +197,25 @@ class TestVideoGenAdapter:
         assert (tmp_path / "qavi.avi").read_bytes() == body
         assert result.metadata["video_path"] == str(tmp_path / "qavi.avi")
 
-    def test_decode_response_maps_server_path_envelope(self):
-        body = json.dumps({"id": "video_1", "output_path": "/out/v.mp4"}).encode()
-        result = VideoGenAdapter.decode_response(body, "q1")
-        assert result.metadata == {"video_id": "video_1", "video_path": "/out/v.mp4"}
-        assert result.response_output == TextModelOutput(output="/out/v.mp4")
-
-    def test_decode_response_uses_first_output_paths_entry(self):
-        body = json.dumps(
-            {
-                "id": "video_2",
-                "status": "completed",
-                "output_paths": ["/a.mp4", "/b.mp4"],
-            }
-        ).encode()
-        result = VideoGenAdapter.decode_response(body, "q2")
-        assert result.metadata["video_path"] == "/a.mp4"
+    @pytest.mark.parametrize(
+        "job, path",
+        [
+            ({"id": "v", "output_path": "/out/v.mp4"}, "/out/v.mp4"),
+            # The first entry of output_paths is the clip.
+            (
+                {
+                    "id": "v",
+                    "status": "completed",
+                    "output_paths": ["/a.mp4", "/b.mp4"],
+                },
+                "/a.mp4",
+            ),
+        ],
+    )
+    def test_decode_response_maps_the_server_path_envelope(self, job, path):
+        result = VideoGenAdapter.decode_response(json.dumps(job).encode(), "q1")
+        assert result.metadata == {"video_id": "v", "video_path": path}
+        assert result.response_output == TextModelOutput(output=path)
 
     @pytest.mark.parametrize(
         "job, match",

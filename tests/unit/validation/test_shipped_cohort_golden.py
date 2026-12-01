@@ -317,22 +317,158 @@ def _to_t2v(root: Path, *, score: float) -> None:
             accuracy.write_text(json.dumps(doc))
 
 
+_FILES = {
+    "summary": "result_summary.json",
+    "point": "point.yaml",
+    "accuracy": "accuracy_results.json",
+}
+OFFLINE_RUN = f"r{OFFLINE_CONCURRENCY}"
+# Stands for the first run that carries an accuracy result.
+ACCURACY_RUN = "accuracy"
+
+
+def _case(id_: str, row: str, *, run: str = "r8", **edits) -> Any:
+    return pytest.param(run, edits, row, id=id_)
+
+
+# Each edit breaks one thing in an otherwise conforming upload; `row` is the
+# check that must catch it.
+BROKEN_UPLOADS = [
+    _case(
+        "score-under-the-gate",
+        "point_accuracy_gate",
+        run=ACCURACY_RUN,
+        accuracy=lambda d: d["accuracy_scores"][0].update(score=T2V_GATE - 0.01),
+    ),
+    _case(
+        "no-latency",
+        "point_latency_p90_positive",
+        summary=lambda d: d.update(latency={"percentiles": {"90.0": 0}}),
+    ),
+    _case(
+        "under-the-clip-floor",
+        "point_sample_count_floor_wan22",
+        summary=lambda d: d.update(n_samples_completed=49),
+    ),
+    _case(
+        "clip-floor-under-any-dataset-name",
+        "point_sample_count_floor_wan22",
+        point=lambda d: d.update(dataset_name="prompts"),
+        summary=lambda d: d.update(n_samples_completed=5),
+    ),
+    _case(
+        "dedicated-offline-short-of-a-full-pass",
+        "point_offline_sample_count_wan22",
+        run=OFFLINE_RUN,
+        summary=lambda d: d.update(n_samples_completed=T2V_PROMPTS - 1),
+    ),
+    _case(
+        "failed-clip",
+        "point_video_no_failed_samples",
+        summary=lambda d: d.update(n_samples_failed=1),
+    ),
+    _case(
+        "floor-counts-generated-clips-not-failures",
+        "point_sample_count_floor_wan22",
+        summary=lambda d: d.update(n_samples_failed=d["n_samples_completed"]),
+    ),
+    _case(
+        "token-tps-on-a-video-run",
+        "point_video_no_token_tps",
+        summary=lambda d: d.update(tps=3.0),
+    ),
+    _case(
+        "missing-fixed-latent",
+        "point_fixed_latent_declared",
+        point=lambda d: d.pop("fixed_latent_sha256"),
+    ),
+    _case(
+        "wrong-fixed-latent",
+        "point_fixed_latent_declared",
+        point=lambda d: d.update(fixed_latent_sha256="0" * 64),
+    ),
+    _case(
+        "uploaded-score-view",
+        "point_accuracy_gate",
+        run=ACCURACY_RUN,
+        accuracy=lambda d: (
+            d["accuracy_scores"][0].update(score=5.0),
+            d.update(score_by_dataset={"wan22_vbench": 99.0}),
+        ),
+    ),
+    _case(
+        "set-scored-twice",
+        "point_accuracy_gate",
+        run=ACCURACY_RUN,
+        accuracy=lambda d: d["accuracy_scores"].append(
+            {**d["accuracy_scores"][0], "score": 5.0}
+        ),
+    ),
+    # One point of the WAN 2.2 curve declares a token model (with its tps).
+    _case(
+        "pareto-mixing-models",
+        "pareto_single_model",
+        point=lambda d: d.update(model_name=MODEL),
+        summary=lambda d: d.update(tps=1.0),
+    ),
+    # A blank name would skip that point's gate, latent and frame-rate checks.
+    _case(
+        "blank-model-name",
+        "pareto_single_model",
+        point=lambda d: d.update(model_name=""),
+        summary=lambda d: d.update(tps=1.0),
+    ),
+]
+
+# Edits that sit exactly on a limit, so the upload still conforms.
+CONFORMING_EDITS = [
+    _case(
+        "at-the-clip-floor",
+        "point_sample_count_floor_wan22",
+        summary=lambda d: d.update(n_samples_completed=50),
+    ),
+    _case(
+        "dedicated-offline-at-a-full-pass",
+        "point_offline_sample_count_wan22",
+        run=OFFLINE_RUN,
+        summary=lambda d: d.update(n_samples_completed=T2V_PROMPTS),
+    ),
+]
+
+
+@pytest.mark.unit
 class TestShippedCohortVideo:
     """A video upload is judged on frames, latency and VBench, not tokens."""
 
-    @pytest.mark.unit
-    def test_a_conforming_video_upload_exits_zero(self, tmp_path):
+    @staticmethod
+    def _video_upload(tmp_path: Path) -> Path:
         root = tmp_path / "upload"
         _build_upload(root)
         _to_t2v(root, score=T2V_REFERENCE)
-        assert main([str(COHORT), str(root)]) == 0
+        return root
 
-    @pytest.mark.unit
-    def test_video_points_are_checked_on_latency_not_tokens(self, tmp_path, capsys):
-        root = tmp_path / "upload"
-        _build_upload(root)
-        _to_t2v(root, score=T2V_REFERENCE)
-        main([str(COHORT), str(root)])
+    @staticmethod
+    def _edit(root: Path, name: str, edit, run: str = "r8") -> None:
+        models = root / "results" / SYSTEM / T2V_MODEL
+        if run == ACCURACY_RUN:
+            runs = sorted(models.iterdir())
+            run = next(r.name for r in runs if (r / _FILES["accuracy"]).exists())
+        path = models / run / name
+        as_json = name.endswith(".json")
+        text = path.read_text()
+        doc = json.loads(text) if as_json else yaml.safe_load(text)
+        edit(doc)
+        path.write_text(json.dumps(doc) if as_json else yaml.safe_dump(doc))
+
+    def _apply(self, root: Path, run: str, edits: dict) -> None:
+        for document, edit in edits.items():
+            self._edit(root, _FILES[document], edit, run=run)
+
+    def test_a_conforming_video_upload_is_checked_on_latency_not_tokens(
+        self, tmp_path, capsys
+    ):
+        root = self._video_upload(tmp_path)
+        assert main([str(COHORT), str(root)]) == 0
         captured = capsys.readouterr()
         out = captured.out + captured.err
         assert "NEVER-RAN point_tpot_p90_positive" in out
@@ -341,85 +477,36 @@ class TestShippedCohortVideo:
         assert "point_accuracy_gate ran at 5 instance(s)" in out
         assert "point_fixed_latent_declared ran at 8 instance(s)" in out
 
-    @pytest.mark.unit
-    def test_a_vbench_score_under_the_gate_fails_the_cohort(self, tmp_path, capsys):
-        root = tmp_path / "upload"
-        _build_upload(root)
-        _to_t2v(root, score=T2V_GATE - 0.01)
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL point_accuracy_gate" in capsys.readouterr().out
-
-    @pytest.mark.unit
-    def test_a_video_point_without_latency_fails_the_cohort(self, tmp_path, capsys):
-        root = tmp_path / "upload"
-        _build_upload(root)
-        _to_t2v(root, score=T2V_REFERENCE)
-        run_dir = root / "results" / SYSTEM / T2V_MODEL / "r8"
-        summary = json.loads((run_dir / "result_summary.json").read_text())
-        summary["latency"] = {"percentiles": {"90.0": 0}}
-        (run_dir / "result_summary.json").write_text(json.dumps(summary))
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL point_latency_p90_positive" in capsys.readouterr().out
-
-    @pytest.mark.unit
-    def test_a_video_point_under_the_prompt_count_fails_the_cohort(
-        self, tmp_path, capsys
-    ):
-        root = tmp_path / "upload"
-        _build_upload(root)
-        _to_t2v(root, score=T2V_REFERENCE)
-        run_dir = root / "results" / SYSTEM / T2V_MODEL / "r8"
-        summary = json.loads((run_dir / "result_summary.json").read_text())
-        summary["n_samples_completed"] = 49
-        (run_dir / "result_summary.json").write_text(json.dumps(summary))
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL point_sample_count_floor_wan22" in capsys.readouterr().out
-
-    @pytest.mark.unit
-    def test_a_video_point_at_the_prompt_count_floor_passes(self, tmp_path, capsys):
-        root = tmp_path / "upload"
-        _build_upload(root)
-        _to_t2v(root, score=T2V_REFERENCE)
-        run_dir = root / "results" / SYSTEM / T2V_MODEL / "r8"
-        summary = json.loads((run_dir / "result_summary.json").read_text())
-        summary["n_samples_completed"] = 50
-        (run_dir / "result_summary.json").write_text(json.dumps(summary))
-        assert main([str(COHORT), str(root)]) == 0
-        assert "FAIL point_sample_count_floor_wan22" not in capsys.readouterr().out
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize(("clips", "fails"), [(247, True), (248, False)])
-    def test_the_dedicated_offline_run_needs_a_full_pass(
-        self, tmp_path, capsys, clips, fails
+    @pytest.mark.parametrize(("run", "edits", "row"), BROKEN_UPLOADS)
+    def test_a_broken_video_upload_fails_its_row(
+        self, tmp_path, capsys, run, edits, row
     ):
         root = self._video_upload(tmp_path)
-        self._edit(
-            root,
-            "result_summary.json",
-            lambda d: d.update(n_samples_completed=clips),
-            run=f"r{OFFLINE_CONCURRENCY}",
-        )
-        assert main([str(COHORT), str(root)]) == (1 if fails else 0)
-        out = capsys.readouterr().out
-        assert ("FAIL point_offline_sample_count_wan22" in out) is fails
+        self._apply(root, run, edits)
+        assert main([str(COHORT), str(root)]) == 1
+        assert f"FAIL {row}" in capsys.readouterr().out
 
-    @pytest.mark.unit
+    @pytest.mark.parametrize(("run", "edits", "row"), CONFORMING_EDITS)
+    def test_an_upload_on_the_limit_passes(self, tmp_path, capsys, run, edits, row):
+        root = self._video_upload(tmp_path)
+        self._apply(root, run, edits)
+        assert main([str(COHORT), str(root)]) == 0
+        assert f"FAIL {row}" not in capsys.readouterr().out
+
     def test_an_elected_offline_point_needs_a_full_pass(self, tmp_path, capsys):
         root = self._video_upload(tmp_path)
-        models = root / "results" / SYSTEM / T2V_MODEL
-        shutil.rmtree(models / f"r{OFFLINE_CONCURRENCY}")
+        shutil.rmtree(root / "results" / SYSTEM / T2V_MODEL / OFFLINE_RUN)
         run = f"r{MAX_SUPPORTED}"
         self._edit(root, "point.yaml", lambda d: d.update(offline="elected"), run=run)
         self._edit(
             root,
             "result_summary.json",
-            lambda d: d.update(n_samples_completed=247),
+            lambda d: d.update(n_samples_completed=T2V_PROMPTS - 1),
             run=run,
         )
         main([str(COHORT), str(root)])
         assert "FAIL point_offline_sample_count_wan22" in capsys.readouterr().out
 
-    @pytest.mark.unit
     def test_an_uppercase_latent_checksum_is_the_same_checksum(self, tmp_path):
         root = self._video_upload(tmp_path)
         for run in sorted((root / "results" / SYSTEM / T2V_MODEL).iterdir()):
@@ -430,121 +517,6 @@ class TestShippedCohortVideo:
                 run=run.name,
             )
         assert main([str(COHORT), str(root)]) == 0
-
-    @pytest.mark.unit
-    def test_the_clip_floor_holds_under_any_dataset_name(self, tmp_path, capsys):
-        root = self._video_upload(tmp_path)
-        self._edit(root, "point.yaml", lambda d: d.update(dataset_name="prompts"))
-        self._edit(
-            root, "result_summary.json", lambda d: d.update(n_samples_completed=5)
-        )
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL point_sample_count_floor_wan22" in capsys.readouterr().out
-
-    @staticmethod
-    def _edit(root: Path, name: str, edit, run: str = "r8") -> None:
-        path = root / "results" / SYSTEM / T2V_MODEL / run / name
-        as_json = name.endswith(".json")
-        text = path.read_text()
-        doc = json.loads(text) if as_json else yaml.safe_load(text)
-        edit(doc)
-        path.write_text(json.dumps(doc) if as_json else yaml.safe_dump(doc))
-
-    def _video_upload(self, tmp_path: Path) -> Path:
-        root = tmp_path / "upload"
-        _build_upload(root)
-        _to_t2v(root, score=T2V_REFERENCE)
-        return root
-
-    @staticmethod
-    def _accuracy_run(root: Path) -> str:
-        runs = sorted((root / "results" / SYSTEM / T2V_MODEL).iterdir())
-        return next(r.name for r in runs if (r / "accuracy_results.json").exists())
-
-    @pytest.mark.unit
-    def test_a_failed_clip_fails_the_cohort(self, tmp_path, capsys):
-        root = self._video_upload(tmp_path)
-        self._edit(root, "result_summary.json", lambda d: d.update(n_samples_failed=1))
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL point_video_no_failed_samples" in capsys.readouterr().out
-
-    @pytest.mark.unit
-    def test_the_floor_counts_generated_clips_not_failures(self, tmp_path, capsys):
-        root = self._video_upload(tmp_path)
-
-        def fail_all(doc):
-            doc["n_samples_failed"] = doc["n_samples_completed"]
-
-        self._edit(root, "result_summary.json", fail_all)
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL point_sample_count_floor_wan22" in capsys.readouterr().out
-
-    @pytest.mark.unit
-    def test_a_token_tps_on_a_video_run_fails_the_cohort(self, tmp_path, capsys):
-        root = self._video_upload(tmp_path)
-        self._edit(root, "result_summary.json", lambda d: d.update(tps=3.0))
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL point_video_no_token_tps" in capsys.readouterr().out
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("latent", [None, "0" * 64])
-    def test_a_missing_or_wrong_fixed_latent_fails_the_cohort(
-        self, tmp_path, capsys, latent
-    ):
-        root = self._video_upload(tmp_path)
-
-        def set_latent(doc):
-            doc.pop("fixed_latent_sha256")
-            if latent is not None:
-                doc["fixed_latent_sha256"] = latent
-
-        self._edit(root, "point.yaml", set_latent)
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL point_fixed_latent_declared" in capsys.readouterr().out
-
-    @pytest.mark.unit
-    def test_an_uploaded_score_view_cannot_pass_the_gate(self, tmp_path, capsys):
-        root = self._video_upload(tmp_path)
-        run = self._accuracy_run(root)
-
-        def forge(doc):
-            doc["accuracy_scores"][0]["score"] = 5.0
-            doc["score_by_dataset"] = {"wan22_vbench": 99.0}
-
-        self._edit(root, "accuracy_results.json", forge, run=run)
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL point_accuracy_gate" in capsys.readouterr().out
-
-    @pytest.mark.unit
-    def test_a_set_scored_twice_cannot_pass_the_gate(self, tmp_path, capsys):
-        root = self._video_upload(tmp_path)
-        run = self._accuracy_run(root)
-
-        def duplicate(doc):
-            low = {**doc["accuracy_scores"][0], "score": 5.0}
-            doc["accuracy_scores"].append(low)
-
-        self._edit(root, "accuracy_results.json", duplicate, run=run)
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL point_accuracy_gate" in capsys.readouterr().out
-
-    @pytest.mark.unit
-    def test_a_pareto_mixing_models_fails_the_cohort(self, tmp_path, capsys):
-        root = self._video_upload(tmp_path)
-        # One point of the WAN 2.2 curve declares a token model (with its tps).
-        self._edit(root, "point.yaml", lambda d: d.update(model_name=MODEL))
-        self._edit(root, "result_summary.json", lambda d: d.update(tps=1.0))
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL pareto_single_model" in capsys.readouterr().out
-
-    @pytest.mark.unit
-    def test_a_point_with_a_blank_model_name_fails_the_cohort(self, tmp_path, capsys):
-        root = self._video_upload(tmp_path)
-        # A blank name would skip that point's gate, latent and frame-rate checks.
-        self._edit(root, "point.yaml", lambda d: d.update(model_name=""))
-        self._edit(root, "result_summary.json", lambda d: d.update(tps=1.0))
-        assert main([str(COHORT), str(root)]) == 1
-        assert "FAIL pareto_single_model" in capsys.readouterr().out
 
 
 @pytest.mark.unit

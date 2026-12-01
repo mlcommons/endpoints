@@ -229,26 +229,14 @@ def test_edge_model_accuracy_gate():
 
 
 @pytest.mark.unit
-def test_t2v_model_accuracy_gate():
-    model = models.Wan2_2_T2V_A14B
-    assert model.name == "wan-2.2-t2v-a14b"
-    assert model.dataset is datasets.Wan22T2VPrompts
-    assert model.dataset.size == 248
-    assert model.dataset.metadata["scorer"] == "vbench"
-
-    precision, golden = model.golden_accuracy
-    assert precision == "bf16"
-    (settings,) = model.accuracy_target_settings
-    (factor,) = settings["vbench_score"]
-    # MLPerf Inference text_to_video gate: 99% of the BF16 reference.
-    assert golden["vbench_score"] * factor == pytest.approx(69.7752)
-
-
-@pytest.mark.unit
 def test_t2v_model_is_in_the_v6_1_round():
     ruleset = get_ruleset("mlperf-inference-v6.1")
     model = _resolve_model(ruleset, "wan-2.2-t2v-a14b")
     assert model is models.Wan2_2_T2V_A14B
+    assert model.dataset is datasets.Wan22T2VPrompts
+    assert model.dataset.size == 248
+    assert model.dataset.metadata["scorer"] == "vbench"
+    assert model.golden_accuracy[0] == "bf16"
     rules = ruleset.benchmark_rulesets[model][OptimizationPriority.THROUGHPUT]
     assert rules.min_sample_count_valid == 50
     assert model not in get_ruleset("mlperf-inference-v5.1").benchmark_rulesets
