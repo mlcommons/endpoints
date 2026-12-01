@@ -30,15 +30,16 @@ caching detection). It is the only audit implemented today
 ## Configuration
 
 The audit is enabled by an `audit:` block in a YAML config (YAML only — there is
-no CLI flag). It runs **after** the main performance run (upstream MLPerf order:
-perf run, then TEST04; restart or flush the SUT's response cache between stages
-so the reference phase observes an unprimed SUT), performance-only. Both WAN 2.2
-submission configs in this directory include it:
+no CLI flag). It runs **after** the main run (upstream MLPerf order: perf run,
+then the output-caching test) and is performance-only. This WAN 2.2 config
+includes it:
 
-- [`offline_wan22_submission.yaml`](../../../../examples/09_Wan22_VideoGen_Example/offline_wan22_submission.yaml)
-  — `max_throughput`
-- [`single_stream_wan22_submission.yaml`](../../../../examples/09_Wan22_VideoGen_Example/single_stream_wan22_submission.yaml)
-  — `concurrency: 1`
+- [`endpoints_point_wan22_audit.yaml`](../../../../examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml):
+  `concurrency`, an MLPerf Endpoints point. Proposed for T2V: audit the
+  concurrency 1 and `C_max` points (see
+  [docs/t2v/README.md](../../../../docs/t2v/README.md)), with at least 20
+  samples per phase (MLCommons `audit.config`) and at least `C_max` at `C_max`
+  (the example uses 20 and 33, for `C_max` = 33)
 
 ```yaml
 audit:
@@ -53,6 +54,7 @@ audit:
 | Field           | Required | Default          | Meaning                                                                    |
 | --------------- | -------- | ---------------- | -------------------------------------------------------------------------- |
 | `test`          | yes      | —                | Audit test to run; `output_caching_test` is the only one registered today. |
+| `only`          | no       | `false`          | Run only the audit and skip the main benchmark.                            |
 | `samples`       | yes      | —                | Reference-phase query count (`>= 1`).                                      |
 | `audit_samples` | no       | equals `samples` | Audit-phase query count; lower it to shorten the audit phase.              |
 | `sample_index`  | no       | `0`              | Dataset row repeated in the audit phase; must be in range.                 |
@@ -61,17 +63,38 @@ audit:
 `sample_index` is bound-checked against the performance dataset **as loaded** —
 i.e. after its own `samples:` truncation, not the underlying file's row count. A
 dataset with `samples: 144` over a 248-row file only accepts `sample_index` in
-`[0, 144)`.
+`[0, 144)`. The reference phase issues distinct samples, so `samples` must not
+exceed that row count either.
+
+### Restart the SUT before the audit
+
+The main run issues the same prompts the reference phase draws from. A caching
+SUT that has already served them answers the reference phase from its cache too,
+so both phases are fast and the audit passes. For a valid result, restart the
+SUT (or flush its response cache) after the main run, then run the audit on its
+own with `only: true`:
+
+```bash
+D=examples/09_Wan22_VideoGen_Example
+CONCURRENCY=33 N_SAMPLES=496 inference-endpoint benchmark from-config \
+    --config "$D/endpoints_point_wan22.yaml"
+# restart the SUT
+CONCURRENCY=33 AUDIT_ONLY=true inference-endpoint benchmark from-config \
+    --config "$D/endpoints_point_wan22_audit.yaml"
+```
+
+Without `only: true` the audit starts as soon as the main run ends, with no
+restart in between.
 
 ## Supported load patterns
 
 The audit compares achieved QPS, so it only accepts load patterns where that QPS
 reflects the SUT's own serving capacity, not an external arrival schedule:
 
-| Load pattern     | MLPerf scenario                |
-| ---------------- | ------------------------------ |
-| `max_throughput` | Offline (`Samples per second`) |
-| `concurrency`    | Single-Stream                  |
+| Load pattern     | MLPerf scenario                             |
+| ---------------- | ------------------------------------------- |
+| `max_throughput` | Offline (`Samples per second`)              |
+| `concurrency`    | Single-Stream, or an MLPerf Endpoints point |
 
 `poisson`, `agentic_inference`, `burst`, and `step` are rejected before any
 phase runs — a rate-paced pattern like `poisson` can pin achieved QPS below SUT
@@ -96,13 +119,19 @@ their usual nested budgets; interrupted cleanup uses
 The reference phase always runs before the fixed-sample audit phase, so any
 second-run speedup unrelated to caching (warm connection pools, server
 JIT/allocator warmup) biases toward a false FAIL; `threshold` absorbs this
-(`0.20` for single-stream vs `0.10` for offline in the shipped examples).
+(`0.10` in the shipped example; a low-throughput run such as concurrency 1 may
+need more).
 
 ## Running
 
+The MLPerf Endpoints point config takes the point from the environment
+(`AUDIT_SAMPLES` is the count of each phase and defaults to 33, one round at
+`C_max` = 33; `AUDIT_ONLY` defaults to `false`):
+
 ```bash
-inference-endpoint benchmark from-config \
-    --config examples/09_Wan22_VideoGen_Example/offline_wan22_submission.yaml
+CONCURRENCY=1 AUDIT_SAMPLES=20 AUDIT_ONLY=true \
+    inference-endpoint benchmark from-config \
+    --config examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml
 ```
 
 The process exit code is `0` on PASS and `1` on FAIL.

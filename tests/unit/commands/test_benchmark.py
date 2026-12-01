@@ -4555,15 +4555,29 @@ class TestSubmissionGenerationLock:
     def _dataset(*columns: str) -> SimpleNamespace:
         return SimpleNamespace(data=[dict.fromkeys(["prompt", *columns], 1)])
 
-    def test_a_locked_column_refuses_a_submission_run(self):
-        with pytest.raises(
-            InputValidationError, match="Dataset 'wan22_perf' sets seed, num_frames"
-        ):
-            execute_mod._check_submission_generation(
-                self._config("videogen", bound=True),
-                "wan22_perf",
-                self._dataset("seed", "num_frames", "negative_prompt"),
-            )
+    @pytest.mark.parametrize(
+        "api_type, bound, columns, match",
+        [
+            (
+                "videogen",
+                True,
+                ("seed", "num_frames", "negative_prompt"),
+                "sets seed, num_frames",
+            ),
+            # A request field outside the allow list is locked too.
+            ("videogen", True, ("size",), "size"),
+            ("videogen", True, ("negative_prompt", "format", "response_format"), None),
+            ("videogen", False, ("num_frames",), None),
+            ("openai", True, ("seed",), None),
+        ],
+    )
+    def test_the_generation_lock(self, api_type, bound, columns, match):
+        config, dataset = self._config(api_type, bound), self._dataset(*columns)
+        if match is None:
+            execute_mod._check_submission_generation(config, "wan22_perf", dataset)
+        else:
+            with pytest.raises(InputValidationError, match=match):
+                execute_mod._check_submission_generation(config, "wan22_perf", dataset)
 
     def test_a_remapped_column_refuses_a_submission_run(self):
         # The parser remap renames `frames` to `num_frames` at load: the lock
@@ -4577,22 +4591,3 @@ class TestSubmissionGenerationLock:
             execute_mod._check_submission_generation(
                 self._config("videogen", bound=True), "wan22_perf", ds
             )
-
-    def test_a_request_field_outside_the_allow_list_is_locked(self):
-        with pytest.raises(InputValidationError, match="size"):
-            execute_mod._check_submission_generation(
-                self._config("videogen", bound=True), "p", self._dataset("size")
-            )
-
-    @pytest.mark.parametrize(
-        "api_type, bound, columns",
-        [
-            ("videogen", True, ("negative_prompt", "format", "response_format")),
-            ("videogen", False, ("num_frames",)),
-            ("openai", True, ("seed",)),
-        ],
-    )
-    def test_other_runs_load(self, api_type, bound, columns):
-        execute_mod._check_submission_generation(
-            self._config(api_type, bound), "p", self._dataset(*columns)
-        )
