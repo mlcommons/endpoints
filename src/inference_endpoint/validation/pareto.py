@@ -29,7 +29,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.point import Point
@@ -38,8 +38,20 @@ from inference_endpoint.validation.regions import (
     RegionKind,
     Regions,
 )
+from inference_endpoint.validation.seed_checks import (
+    seed_adoption_misses as _seed_adoption_misses,
+)
+from inference_endpoint.validation.seed_checks import (
+    seed_runtime_mismatch_points as _seed_runtime_mismatch_points,
+)
+from inference_endpoint.validation.seed_checks import (
+    unknown_seed_sets as _unknown_seed_sets,
+)
 from inference_endpoint.validation.sentinels import MISSING
 from inference_endpoint.validation.tree import Node
+
+if TYPE_CHECKING:
+    from inference_endpoint.config.seed_policy import SeedPolicy
 
 # §5.6: "the total number of measurement points on a single submission's
 # pareto" may not exceed 32.
@@ -250,7 +262,7 @@ class Pareto:
             bool: The catalog's flag for the declared model, else the declared
                 shape's reading.
         """
-        catalog = self._catalog()
+        catalog = self.catalog
         model_name = self._model_name()
         if catalog is not None and model_name is not None:
             entry = catalog.models.get(model_name)
@@ -258,11 +270,33 @@ class Pareto:
                 return bool(entry.get("agentic", False))
         return not any(p.offline is not None for p in self.points)
 
-    def _catalog(self) -> Catalog | None:
-        """The ruleset catalog this pareto's tree was built with, if any."""
+    def seed_policy(self) -> SeedPolicy:
+        """The official policy, loaded on first use, or a refusal without a catalog."""
+        catalog = self.catalog
+        if catalog is None:
+            raise ValueError(
+                "seed checks require a catalog backed by config/policies/seedset.yaml"
+            )
+        return catalog.seed_policy
+
+    @property
+    def catalog(self) -> Catalog | None:
+        """The tree's ruleset catalog, or `None` for a catalog-free Pareto."""
         if self.node is None:
             return None
         return self.node.root().ruleset
+
+    def unknown_seed_sets(self) -> tuple[str, ...]:
+        """Declared ids absent from the explicitly adopted seed policy."""
+        return _unknown_seed_sets(self)
+
+    def seed_adoption_misses(self) -> tuple[str, ...]:
+        """Original-binding misses and amendments that changed the original set."""
+        return _seed_adoption_misses(self)
+
+    def seed_runtime_mismatch_points(self) -> tuple[int, ...]:
+        """Concurrencies whose two recorded seeds do not match their chosen set."""
+        return _seed_runtime_mismatch_points(self)
 
     def _model_name(self) -> str | None:
         """The first `model_name` the pareto's points declare."""
@@ -469,6 +503,9 @@ _DERIVATION_METHODS: dict[str, Callable[[Pareto], Any]] = {
     "uncovered_regions": Pareto.uncovered_regions,
     "offline_points": Pareto.offline_points,
     "agentic": Pareto.agentic,
+    "unknown_seed_sets": Pareto.unknown_seed_sets,
+    "seed_adoption_misses": Pareto.seed_adoption_misses,
+    "seed_runtime_mismatch_points": Pareto.seed_runtime_mismatch_points,
     "out_of_range_points": lambda pareto: pareto.out_of_range_points(pareto.regions()),
 }
 

@@ -50,6 +50,9 @@ benchmarking tool for LLM inference endpoints targeting 50k+ QPS.
 git clone https://github.com/<your-username>/endpoints.git
 cd endpoints
 
+# Initialize the pinned policy checkout
+git submodule update --init --recursive
+
 # Install with dev and test extras
 uv sync --extra dev --extra test
 

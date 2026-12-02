@@ -18,15 +18,17 @@
 from .rules import (
     CURRENT,
     EDGE_CURRENT,
-    ENDPOINTS_CURRENT,
     OptimizationPriority,
     RoundRuleset,
+    current_endpoint_ruleset,
+    endpoint_rulesets,
 )
 
 __all__ = [
     "CURRENT",
     "EDGE_CURRENT",
-    "ENDPOINTS_CURRENT",
     "OptimizationPriority",
     "RoundRuleset",
+    "current_endpoint_ruleset",
+    "endpoint_rulesets",
 ]

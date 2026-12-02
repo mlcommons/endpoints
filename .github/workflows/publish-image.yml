@@ -71,6 +71,7 @@ jobs:
           # dispatched branch/tag. Full history for `git rev-parse --short`.
           ref: ${{ inputs.ref || github.ref_name }}
           fetch-depth: 0
+          submodules: recursive
 
       # Registers QEMU binfmt handlers so the docker-container builder can build
       # the non-native arch when platforms includes linux/arm64.

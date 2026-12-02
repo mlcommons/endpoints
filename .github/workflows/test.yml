@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: recursive
 
       - name: Install uv
         uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
@@ -43,20 +45,73 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: recursive
 
       - name: Install uv
         uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
         with:
           python-version-file: .python-version
 
+      - name: Verify pinned policy checkout
+        run: |
+          EXPECTED=$(git ls-tree HEAD -- src/inference_endpoint/config/policies | awk '{print $3}')
+          ACTUAL=$(git -C src/inference_endpoint/config/policies rev-parse HEAD)
+          printf 'Expected policy revision %s, checked out %s\n' "$EXPECTED" "$ACTUAL"
+          test -n "$EXPECTED"
+          test "$EXPECTED" = "$ACTUAL"
+
       - name: Build wheel
         run: uv build
 
+      - name: Verify wheel policy payload
+        run: |
+          uv run --no-project python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheel = next(Path("dist").glob("*.whl"))
+          prefix = "inference_endpoint/config/policies/"
+          with ZipFile(wheel) as archive:
+              payload = {
+                  name
+                  for name in archive.namelist()
+                  if name.startswith(prefix) and not name.endswith("/")
+              }
+          expected = {prefix + "seedset.yaml"}
+          assert payload == expected, (
+              f"policy payload {sorted(payload)}, want {sorted(expected)}"
+          )
+          PY
+
       - name: Install from wheel and smoke test
         run: |
-          uv venv /tmp/smoke-test
-          uv pip install --python /tmp/smoke-test/bin/python dist/*.whl
-          /tmp/smoke-test/bin/inference-endpoint --help
+          SMOKE=$(mktemp -d)
+          cp dist/*.whl "$SMOKE/"
+          uv venv "$SMOKE/venv"
+          uv pip install --python "$SMOKE/venv/bin/python" "$SMOKE"/*.whl
+          "$SMOKE/venv/bin/inference-endpoint" --help
+          cd "$SMOKE"
+          uv run --python "$SMOKE/venv/bin/python" --no-project python -I - <<'PY'
+          import sys
+          from pathlib import Path
+          from inference_endpoint.config import seed_policy
+
+          environment = Path(sys.prefix).resolve()
+          module = Path(seed_policy.__file__).resolve()
+          manifest = seed_policy.POLICY_MANIFEST_PATH.resolve()
+
+          assert module.is_relative_to(environment), module
+          assert manifest.is_relative_to(environment), manifest
+          policy = seed_policy.load_seedset()
+          assert policy.seed_sets
+          print(
+              "Installed seed policy:",
+              policy.version,
+              [entry.id for entry in policy.seed_sets],
+          )
+          print("Loaded manifest:", manifest)
+          PY
 
   audit:
     runs-on: ubuntu-latest
@@ -100,6 +155,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
+          submodules: recursive
 
       - name: Install uv
         uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5

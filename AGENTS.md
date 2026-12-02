@@ -12,6 +12,7 @@ QPS. Python 3.12+, Apache 2.0 licensed.
 
 ```bash
 # Development setup
+git submodule update --init --recursive
 uv sync --extra dev --extra test
 uv run pre-commit install
 
@@ -40,6 +41,7 @@ uv run inference-endpoint benchmark from-config --config config.yaml
 Does not use `uv.lock` — dependency versions may differ from the lockfile.
 
 ```bash
+git submodule update --init --recursive
 python3.12 -m venv venv && source venv/bin/activate
 pip install -e ".[dev,test]"
 pre-commit install
@@ -484,10 +486,11 @@ src/inference_endpoint/
 │   ├── schema.py              # Declared YAML/CLI surface (pydantic): settings incl. Timeouts, workload (model_params/datasets), roots + audit: block
 │   ├── runtime_settings.py    # RuntimeSettings + SampleOrderSpec dataclasses
 │   ├── strict_yaml.py         # Shared duplicate-key- and alias-safe YAML loader
+│   ├── seed_policy.py         # Immutable pinned seed-policy parser, published identities, and shared loader
 │   ├── ruleset_base.py        # BenchmarkSuiteRuleset base
-│   ├── ruleset_registry.py    # Ruleset registry
+│   ├── ruleset_registry.py    # Policy-independent registry/discovery plus lazy reserved endpoint materialization
 │   ├── user_config.py         # UserConfig dataclass for ruleset user overrides
-│   ├── rulesets/mlcommons/    # MLCommons-specific rules, datasets, models
+│   ├── rulesets/mlcommons/    # MLCommons rules and cached policy-backed endpoint constructors
 │   └── templates/             # YAML config templates (_template.yaml minimal, _template_full.yaml all defaults)
 ├── openai/                    # OpenAI-compatible API types and adapters
 │   ├── types.py               # OpenAI response types (chat + text completion)
@@ -510,14 +513,15 @@ src/inference_endpoint/
 │   ├── __main__.py            # CLI entry: Cohort/Catalog loading + Finding.collect
 │   ├── accuracy.py            # Canonical accuracy documents and raw score/sample evidence
 │   ├── check.py               # Check block model + Cohort loading and identity propagation
-│   ├── catalog.py             # Catalog.from_ruleset (packaged round) / from_directory (development catalogs)
+│   ├── catalog.py             # Catalog loaders, original-cohort identity, and lazy memoized seed_policy access
 │   ├── compare.py             # Compare/Aggregate rows, Predicate resolution, Verdict boundary
 │   ├── operations.py          # Op family (eq/in/exists/...) + Predicate
 │   ├── ranges.py              # Interval (in-range literals, tolerance pairs)
 │   ├── refs.py                # Ref/RefTable: row fact names, required/default notes
 │   ├── regions.py             # Section 5.5 region kinds (coverage/by_kind)
 │   ├── point.py               # Immutable Point records and per-run declaration projection
-│   ├── pareto.py              # Pareto topology, shared declarations, and lazy derivations
+│   ├── pareto.py              # Pareto topology, shared declarations, catalog access, and 13 lazy derivations
+│   ├── seed_checks.py         # Published-set, original-cohort adoption, and dual-runtime-pair Pareto checks
 │   ├── sentinels.py           # The shared MISSING sentinel
 │   ├── submission.py          # Submission discovery and node-to-Pareto lookup
 │   ├── tree.py                # Node reads: bounded artifacts, scopes, name->nodes resolution
