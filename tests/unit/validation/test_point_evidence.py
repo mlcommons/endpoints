@@ -28,9 +28,7 @@ from inference_endpoint.validation.tree import Node, RuleScopes
 pytestmark = pytest.mark.unit
 
 
-def _load_point(
-    root: Path, config_extra: Mapping[str, Any] | None = None
-) -> Point:
+def _load_point(root: Path, config_extra: Mapping[str, Any] | None = None) -> Point:
     """Load one point directly from its three required run artifacts."""
     root.mkdir(parents=True, exist_ok=True)
     config = {"concurrency": "16", "offline": "none", **(config_extra or {})}
