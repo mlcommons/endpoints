@@ -119,9 +119,7 @@ def test_document_forms_preserve_order_names_and_canonical_layout(
 
 def test_direct_entry_projection_drops_non_mapping_entries_and_string_roots():
     assert _accuracy_entries("not entries") == []
-    assert _accuracy_entries([{"score": 1}, None, 2]) == [
-        (None, {"score": 1}, False)
-    ]
+    assert _accuracy_entries([{"score": 1}, None, 2]) == [(None, {"score": 1}, False)]
     assert _accuracy_entries({1: {"score": 1}}, canonical=True) == [
         (None, {"score": 1}, True)
     ]

@@ -7,14 +7,13 @@ maintainers and reviewers, not for check authors.
 
 ## 1. Module map
 
-Fifteen modules. Each entry is the role first, then the names you will grep for.
+Sixteen modules. Each entry is the role first, then the names you will grep for.
 
 - **`__main__.py`** — the user-facing CLI. `main(argv) -> exit code` (argparse)
-  wires `Cohort.from_directory` + `Catalog.from_ruleset` (the ruleset the
-  cohort's `cohort.yaml` names) + `Submission.from_directory` +
-  `Finding.collect`; `--audit` prints holds too. The report marks
-  `OK`/`FAIL`/`WARN`, prints `<id> ran at N instance(s)` per check and
-  `NEVER-RAN <id>` on stderr at zero, both worded from the check's own
+  wires `Cohort.from_directory` + `Cohort.catalog()` +
+  `Submission.from_directory` + `Finding.collect`; `--audit` prints holds too.
+  The report marks `OK`/`FAIL`/`WARN`, prints `<id> ran at N instance(s)` per
+  check and `NEVER-RAN <id>` on stderr at zero, both worded from the check's own
   `CheckRun` (its `when` gate, its `needs` chain, or both), and a closing
   `N finding(s), F failing (B blocking)` summary. A check with a `fail` severity
   that was skipped due to a dependency not passing reports
@@ -45,11 +44,15 @@ Fifteen modules. Each entry is the role first, then the names you will grep for.
     `check._checked_ref` via `map_refs`. Refused with `ValueError`: a file
     outside the known names, a missing ref table, an in-body `id`/`scope`, a
     duplicate `id`, a manifest that is not a manifest.
-  - `Cohort(checks, refs, ruleset, ruleset_dir)` carries `Cohort.refs` — the
-    `RefTable`, `None` for a hand-built `Cohort((check, ...))` — plus the
-    manifest's rule source: `Cohort.ruleset` (a registered name) or
-    `Cohort.ruleset_dir` (a resolved catalog directory), each `None` without a
-    manifest. `Severity` is the `warn`/`fail` wire-enum.
+  - `Cohort(checks, refs, ruleset, ruleset_dir, initial_cohort)` carries
+    `Cohort.refs` — the `RefTable`, `None` for a hand-built
+    `Cohort((check, ...))` — plus the manifest's rule source: `Cohort.ruleset`
+    (a registered name) or `Cohort.ruleset_dir` (a resolved catalog directory),
+    each `None` without a manifest. `Severity` is the `warn`/`fail` wire-enum.
+    `Cohort.from_directory` records the root directory name in `initial_cohort`.
+    `Cohort.catalog()` passes that identity to either catalog loader, or returns
+    `None` without a manifest. Hand-built cohorts and catalogs have no implicit
+    identity.
 
 - **`compare.py`** — the row model and the verdict boundary.
 
@@ -102,15 +105,18 @@ Fifteen modules. Each entry is the role first, then the names you will grep for.
     dispatches through `__new__`: `SubmissionNode`/`SystemNode`/`ParetoNode`/
     `PointNode`. `Node.scopes()` is the facts-projection map each ref namespace
     reads.
-  - `StrictLoader` refuses duplicate keys, `<<` merge keys and all YAML aliases
-    at parse time.
+  - `config.strict_yaml.StrictLoader` refuses duplicate keys, `<<` merge keys
+    and all YAML aliases at parse time for tree, cohort, catalog, and ref input.
   - `_read_artifact` is the single bounded, symlink-safe byte channel (see
     "Notable engineering calls"): fd-anchored per node directory, `O_NONBLOCK`
     - `S_ISREG` refusing FIFO/socket/device artifacts instantly, a byte cap
-      applied before decode (and charged to the tree budget before the size
-      refusal: an oversized artifact is still a read), and `UnicodeDecodeError`
-      funneled into `(value, error)`. An empty or non-mapping document reads as
-      `(None, "<name> parse error: ...")`.
+      applied before decode (and charged to the owning system or Pareto budget
+      before the size refusal: an oversized artifact is still a read), and
+      `UnicodeDecodeError` funneled into `(value, error)`. An empty or
+      non-mapping document reads as `(None, "<name> parse error: ...")`.
+  - `_ArtifactBudgetExceeded` refuses a tree that exceeds its cap. One system
+    and each `<system>/<model>` Pareto have independent artifact budgets.
+    Captured artifacts spend their budget once.
 
 - **`refs.py`** — references and the cohort's ref table.
 
@@ -161,15 +167,26 @@ Fifteen modules. Each entry is the role first, then the names you will grep for.
   the cohort's manifest names (`models.py`/`datasets.py`);
   `Catalog.from_directory` reads a development `models.yaml`/`datasets.yaml`
   pair into the same plain dicts. `Catalog.scopes()` is the `ruleset` root's
-  payload.
+  payload. `initial_cohort` carries explicit input identity without policy I/O.
+
+- **`accuracy.py`** — canonical and producer-shaped accuracy document readers.
+
+  - `load_accuracy_document_entries` reads sequence, dataset-mapping, and
+    canonical direct-field documents. Each item names its entry and retains a
+    canonical-layout flag. A present document `complete` value must be exactly
+    `True`. Invalid documents or entries do not invent evidence.
+  - `is_inline_accuracy_entry` applies typed performance/validation roles before
+    legacy aliases. Raw scores preserve present-null and undecodable evidence.
+    Sample metadata must be integral and respect its lower bound.
 
 - **`point.py`** — measurement-point normalization and the point-power
   calculation.
 
   - `normalize_offline` is Section 8.3's three-state `offline` normalization.
   - `Point` (frozen:
-    `offline`/`concurrency`/`system_tps`/`system_desc`/`node`/`model_name`) and
-    `Point.from_node`, which reads one `r<N>` run directory — `point.yaml`'s
+    `offline`/`concurrency`/`system_tps`/`system_desc`/`node`/`model_name`, plus
+    `load_pattern`/`dataset`/`seed_set`/`region`/`nodes_used`/`dp_shortfall`)
+    and `Point.from_node`, which reads one `r<N>` run directory — `point.yaml`'s
     `concurrency`/`offline`, its own `system_desc.json`, and
     `result_summary.json`'s `system_tps` (the read's Section 4.4 alias: the
     steady window's TPS where one holds, the whole-run `tps` otherwise;
@@ -179,7 +196,10 @@ Fifteen modules. Each entry is the role first, then the names you will grep for.
     derivation). A numeric string reads as the number it spells
     (`refs.decode_number`, the rule the ref table applies to its declared
     leaves). `Point.point_power_kw` derives `provisioned_power_kw x Y/N`
-    (Section 4.5.2/4.5.3, 2dp-rounded-once).
+    (Section 4.5.2/4.5.3, 2dp-rounded-once). `Point` excludes mutable
+    declaration containers from generated hashes. `nodes_used` accepts only a
+    list or null; `dp_shortfall` accepts only a mapping or null. Other non-null
+    containers raise `ValueError` at load.
 
 - **`pareto.py`** — the per-pareto derivation unit and its lazy derived fields.
 
@@ -309,8 +329,8 @@ flowchart LR
     TREE["SubmissionNode.from_directory → Submission/System/Pareto/PointNode. Node.read: _read_artifact probes the 7 known names per level"]
     SUB["Submission.from_directory → Submission(tree, paretos). Pareto.from_nodes per results/sys/model/ latches its regions. Point.from_node reads per r<N>/: point.yaml (concurrency, offline), system_desc.json (max_supported_concurrency), result_summary.json (system_tps)"]
   end
-  CAT["Catalog.from_ruleset → ruleset root"]
-  COH["Cohort.from_directory → RefTable.from_yaml (valid_refs.yaml first) + cohort.yaml ruleset, then Cohort((Check, …), refs, ruleset). id = key, scope = filename"]
+  CAT["Cohort.catalog() → selected catalog with input identity"]
+  COH["Cohort.from_directory → RefTable.from_yaml (valid_refs.yaml first) + cohort.yaml ruleset, then Cohort((Check, …), refs, ruleset, initial_cohort). id = key, scope = filename"]
   MAIN["__main__.main (CLI wiring)"]
   RUN["Finding.collect(cohort, submission). _validate_* refuse loud; _GateResolver; Verdict.evaluate"]
   OUT["(Finding, …) → report lines + exit 0 / 1 / 2"]
