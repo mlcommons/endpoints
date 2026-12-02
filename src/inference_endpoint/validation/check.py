@@ -69,9 +69,9 @@ from pydantic import (
 )
 
 from inference_endpoint.validation.compare import Aggregate, Compare
+from inference_endpoint.validation.pareto import DERIVATION_NAMES
 from inference_endpoint.validation.refs import Ref, RefTable
 from inference_endpoint.validation.regions import RegionKind
-from inference_endpoint.validation.submission import DERIVATION_NAMES
 from inference_endpoint.validation.tree import RuleScopes, StrictLoader
 
 _SCOPE_DEPTH = {
