@@ -42,6 +42,15 @@ source-exclude = [
     "inference_endpoint/evaluation/legacy_mlperf_deepseek_r1/**",
     # Isolated native uv service that owns SWE-bench Docker execution.
     "inference_endpoint/evaluation/swebench_service/**",
+    # Ship only the pinned runtime manifest. Policy prose, automation, tools,
+    # and nested checkout metadata are not package data.
+    "inference_endpoint/config/policies/.git",
+    "inference_endpoint/config/policies/.github/**",
+    "inference_endpoint/config/policies/.markdownlint.yaml",
+    "inference_endpoint/config/policies/.pre-commit-config.yaml",
+    "inference_endpoint/config/policies/*.md",
+    "inference_endpoint/config/policies/*.svg",
+    "inference_endpoint/config/policies/tools/**",
 ]
 
 [project]

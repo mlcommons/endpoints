@@ -652,6 +652,9 @@ class TestDerivedExposure:
             "point_count_min",
             "token_output",
             "uncovered_regions",
+            "unknown_seed_sets",
+            "seed_adoption_misses",
+            "seed_runtime_mismatch_points",
         }
 
     @pytest.mark.unit
