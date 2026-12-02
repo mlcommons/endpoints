@@ -38,6 +38,9 @@ from typing import Any, Literal
 from inference_endpoint.validation.refs import decode_number
 from inference_endpoint.validation.tree import Node
 
+# The schema default applies when the runtime block or its declaration is absent.
+_LOAD_PATTERN_DEFAULT = "concurrency"
+
 
 def normalize_offline(declared: Any) -> Any:
     """The `offline` declaration as `Point.offline` carries it.
@@ -156,6 +159,18 @@ class Point:
         model_name (str | None): The declared `model_name` (§8.3): the key the
             catalog's agentic flag is looked up by. `None` when the artifact omits it
             or spells another type. (Default: None)
+        load_pattern (str | None): The declared `runtime_settings.load_pattern`,
+            defaulted to `concurrency` where the block omits it. (Default: None)
+        dataset (str | None): The declared `dataset` id. (Default: None)
+        seed_set (str | None): The declared `seed_set` id. (Default: None)
+        region (str | None): The declared `region` (§8.3) verbatim. `None` when
+            the artifact omits it or spells another type. (Default: None)
+        nodes_used (tuple[Any, ...] | None): The raw per-point node declaration
+            entries. A list becomes a tuple without entry validation. A non-list
+            declaration raises during normalization. `None` means the declaration
+            was omitted or null. (Default: None)
+        dp_shortfall (Mapping[str, Any] | None): The raw shortfall declaration.
+            A non-mapping declaration raises during normalization. (Default: None)
     """
 
     offline: Literal["dedicated", "elected"] | None
@@ -166,6 +181,13 @@ class Point:
     # one without its point node.
     node: Node | None = None
     model_name: str | None = None
+    load_pattern: str | None = None
+    dataset: str | None = None
+    seed_set: str | None = None
+    region: str | None = None
+    # Raw declaration containers do not participate in generated hashes.
+    nodes_used: tuple[Any, ...] | None = field(default=None, hash=False)
+    dp_shortfall: Mapping[str, Any] | None = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
         if self.offline not in (None, "dedicated", "elected"):
@@ -208,6 +230,15 @@ class Point:
         system_tps = _finite_fact(
             summary, "system_tps", f"{node.dir}/result_summary.json"
         )
+        runtime_settings = config.get("runtime_settings")
+        settings = runtime_settings if isinstance(runtime_settings, Mapping) else {}
+        pattern = settings.get("load_pattern", _LOAD_PATTERN_DEFAULT)
+        nodes_used = config.get("nodes_used")
+        if nodes_used is not None and not isinstance(nodes_used, list):
+            raise ValueError(f"{node.dir}/point.yaml nodes_used needs a list")
+        dp_shortfall = config.get("dp_shortfall")
+        if dp_shortfall is not None and not isinstance(dp_shortfall, Mapping):
+            raise ValueError(f"{node.dir}/point.yaml dp_shortfall needs a mapping")
         return cls(
             offline=offline,
             concurrency=concurrency,
@@ -215,6 +246,22 @@ class Point:
             system_desc=system_desc,
             node=node,
             model_name=declared_name if isinstance(declared_name, str) else None,
+            load_pattern=pattern if isinstance(pattern, str) else None,
+            dataset=(
+                config.get("dataset")
+                if isinstance(config.get("dataset"), str)
+                else None
+            ),
+            seed_set=(
+                config.get("seed_set")
+                if isinstance(config.get("seed_set"), str)
+                else None
+            ),
+            region=(
+                config.get("region") if isinstance(config.get("region"), str) else None
+            ),
+            nodes_used=tuple(nodes_used) if nodes_used is not None else None,
+            dp_shortfall=dp_shortfall,
         )
 
     def point_power_kw(
