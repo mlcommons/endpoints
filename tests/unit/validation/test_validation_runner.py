@@ -27,9 +27,11 @@ from typing import Any
 
 import pytest
 from inference_endpoint.validation.check import Check, Cohort
+from inference_endpoint.validation.pareto import Pareto
+from inference_endpoint.validation.point import Point
 from inference_endpoint.validation.runner import CheckRun, Finding
 from inference_endpoint.validation.sentinels import MISSING
-from inference_endpoint.validation.submission import Pareto, Point, Submission
+from inference_endpoint.validation.submission import Submission
 from inference_endpoint.validation.tree import SubmissionNode
 from submission_helpers import (
     OMITTED,
