@@ -22,7 +22,6 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.check import Cohort, Severity
 from inference_endpoint.validation.runner import CheckRun, Finding
 from inference_endpoint.validation.submission import Submission
@@ -99,11 +98,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         cohort = Cohort.from_directory(args.cohort)
-        catalog: Catalog | None = None
-        if cohort.ruleset_dir is not None:
-            catalog = Catalog.from_directory(cohort.ruleset_dir)
-        elif cohort.ruleset:
-            catalog = Catalog.from_ruleset(cohort.ruleset)
+        catalog = cohort.catalog()
         submission = Submission.from_directory(args.submission, ruleset=catalog)
         collected = Finding.collect(cohort, submission)
     except (OSError, ValueError, OverflowError) as exc:

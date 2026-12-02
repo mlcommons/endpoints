@@ -68,11 +68,13 @@ from pydantic import (
     model_validator,
 )
 
+from inference_endpoint.config.strict_yaml import StrictLoader
+from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.compare import Aggregate, Compare
 from inference_endpoint.validation.pareto import DERIVATION_NAMES
 from inference_endpoint.validation.refs import Ref, RefTable
 from inference_endpoint.validation.regions import RegionKind
-from inference_endpoint.validation.tree import RuleScopes, StrictLoader
+from inference_endpoint.validation.tree import RuleScopes
 
 _SCOPE_DEPTH = {
     RuleScopes.SUBMISSION: 0,
@@ -251,9 +253,11 @@ class Cohort:
     fact reads), and its ruleset: the `cohort.yaml` manifest may either name a
     packaged ruleset (`ruleset: mlperf-inference-v6.1`, resolved through
     `config/ruleset_registry.py`) or carry its own catalog beside the checks
-    (`ruleset_dir: ruleset`, a directory `Catalog.from_directory` reads). A
-    hand-built `Cohort((check, ...))` carries no table (`refs is None`) and no
-    ruleset: its rows' names are checked only by resolution at run time.
+    (`ruleset_dir: ruleset`, a directory `Catalog.from_directory` reads). Its
+    `catalog()` method loads that catalog with the cohort directory's identity.
+    A hand-built `Cohort((check, ...))` carries no table (`refs is None`), no
+    ruleset, and no cohort identity: its rows' names are checked only by
+    resolution at run time.
 
     Args:
         checks (tuple[Check, ...]): The cohort's checks.
@@ -265,12 +269,14 @@ class Cohort:
         ruleset_dir (Path | None): The cohort-bundled catalog directory the
             manifest declares, relative to the cohort, or `None`.
             (Default: None)
+        initial_cohort (str | None): The directory identity used for initial seed
+            declarations, or `None` for a hand-built cohort. (Default: None)
     """
 
     MANIFEST_FILENAME: ClassVar[str] = "cohort.yaml"
     RULESET_DIRNAME: ClassVar[str] = "ruleset"
 
-    __slots__ = ("checks", "refs", "ruleset", "ruleset_dir")
+    __slots__ = ("checks", "refs", "ruleset", "ruleset_dir", "initial_cohort")
 
     def __init__(
         self,
@@ -278,11 +284,13 @@ class Cohort:
         refs: RefTable | None = None,
         ruleset: str | None = None,
         ruleset_dir: Path | None = None,
+        initial_cohort: str | None = None,
     ) -> None:
         self.checks = checks
         self.refs = refs
         self.ruleset = ruleset
         self.ruleset_dir = ruleset_dir
+        self.initial_cohort = initial_cohort
 
     @classmethod
     def from_directory(cls, root: Path) -> Cohort:
@@ -295,7 +303,8 @@ class Cohort:
                 manifest.
         Returns:
             Cohort: The cohort's checks, every row's names checked against the
-                table, and the manifest's ruleset name (`None` without a manifest).
+                table, the manifest's ruleset name (`None` without a manifest),
+                and `root`'s resolved directory name as `initial_cohort`.
         Raises:
             NotADirectoryError: When `root` is missing or is not a directory: the
                 message names which and the path.
@@ -367,7 +376,30 @@ class Cohort:
         for check in checks:
             for row in (*check.when, *check.assert_):
                 row.map_refs(partial(_checked_ref, check.scope, table=refs))
-        return cls(tuple(checks), refs, ruleset, ruleset_dir)
+        return cls(
+            tuple(checks),
+            refs,
+            ruleset,
+            ruleset_dir,
+            initial_cohort=root.resolve().name,
+        )
+
+    def catalog(self) -> Catalog | None:
+        """Load the manifest's catalog with this cohort's directory identity.
+
+        Returns:
+            Catalog | None: The declared catalog bound to `initial_cohort`, or
+                `None` when the cohort declares no catalog.
+        """
+        if self.ruleset_dir is not None:
+            return Catalog.from_directory(
+                self.ruleset_dir, initial_cohort=self.initial_cohort
+            )
+        if self.ruleset is not None:
+            return Catalog.from_ruleset(
+                self.ruleset, initial_cohort=self.initial_cohort
+            )
+        return None
 
     @classmethod
     def _read_manifest(cls, root: Path) -> tuple[str | None, Path | None]:

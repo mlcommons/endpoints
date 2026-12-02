@@ -37,18 +37,19 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import yaml
 
+from inference_endpoint.config.strict_yaml import StrictLoader
 from inference_endpoint.validation.regions import RegionKind, Regions
 from inference_endpoint.validation.sentinels import MISSING
 
-if TYPE_CHECKING:  # circular-avoidance: `StrictLoader` lives here, `catalog` borrows it
+if TYPE_CHECKING:  # circular-avoidance
     from inference_endpoint.validation.catalog import Catalog
 
 _MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 _POINT_DIR_PATTERN = re.compile(r"r(\d+)")
 
-# The whole tree's artifact bytes: the per-file cap times a generous fan-out
-# (32 points x 7 artifacts), so one upload cannot multiply the per-file cap by
-# its node count.
+# Each `<system, model>` tuple's artifact bytes: the per-file cap times a
+# generous fan-out (32 points x 7 artifacts). One upload's pool siblings spend
+# independent pots, so one tuple cannot exhaust the other tuples' read budget.
 _MAX_TREE_BYTES = 8 * _MAX_ARTIFACT_BYTES
 
 
@@ -129,43 +130,6 @@ def _with_system_tps(value: Any) -> Any:
     return {**value, **aliases} if aliases else value
 
 
-class StrictLoader(yaml.SafeLoader):
-    """SafeLoader for untrusted submission artifacts.
-
-    A key given twice, a `<<` merge key or any alias is a parse error: the
-    consumers of these documents (compare rows, message formatting) read a
-    value once per mention, so an alias fan-out costs 2**d re-walks of the
-    shared subtree, and a silent last-wins key hides data from the review.
-    """
-
-    def compose_node(self, parent: Any, index: int) -> Any:
-        if self.check_event(yaml.events.AliasEvent):
-            event = self.get_event()
-            raise yaml.constructor.ConstructorError(
-                None, None, "aliases are not allowed", event.start_mark
-            )
-        return super().compose_node(parent, index)
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> Any:
-        seen: set[Any] = set()
-        for key_node, _ in node.value:
-            if key_node.tag == "tag:yaml.org,2002:merge":
-                raise yaml.constructor.ConstructorError(
-                    None, None, "merge keys are not allowed", key_node.start_mark
-                )
-            key = self.construct_object(key_node, deep=deep)
-            try:
-                duplicate = key in seen
-            except TypeError:
-                continue  # an unhashable key: the base constructor rejects it
-            if duplicate:
-                raise yaml.constructor.ConstructorError(
-                    None, None, f"duplicate key {key!r}", key_node.start_mark
-                )
-            seen.add(key)
-        return super().construct_mapping(node, deep=deep)
-
-
 @dataclass(eq=False)
 class Node:
     """One directory of the tree: what it is, where it is, who contains it.
@@ -232,15 +196,19 @@ class Node:
         return node
 
     def _artifact_budget(self) -> _ArtifactBudget:
-        """The submission-wide artifact budget, created once on the root node."""
-        root = self.root()
-        budget = getattr(root, "_tree_budget", None)
+        """The current submission tuple's budget, created on its scope owner."""
+        owner = self
+        while (
+            owner.kind not in (RuleScopes.SYSTEM, RuleScopes.PARETO)
+            and owner.parent is not None
+        ):
+            owner = owner.parent
+        budget = getattr(owner, "_tree_budget", None)
         if budget is None:
             budget = _ArtifactBudget(_MAX_TREE_BYTES)
-            # Internal wiring, not a dataclass field: the root holds the pot
-            # every node's reads spend from (`object.__setattr__` keeps the
-            # type checker out of the undeclared attribute).
-            object.__setattr__(root, "_tree_budget", budget)
+            # Internal wiring, not a dataclass field: each pareto holds the pot
+            # its points spend from. System and root artifacts use their own pot.
+            object.__setattr__(owner, "_tree_budget", budget)
         return budget
 
     def read(self, name: str) -> tuple[Any, str | None]:
@@ -340,7 +308,7 @@ class SubmissionNode(Node, kind=RuleScopes.SUBMISSION):
             ValueError: When `root` is a symlink (artifact reads are
                 fd-anchored and refuse symlinked directories: one clear refusal
                 here instead of per-artifact `ELOOP` parse errors), or when the
-                artifact tree exceeds the submission-wide byte budget.
+                artifact tree exceeds its scope owner's byte budget.
         """
         if not root.exists():
             raise NotADirectoryError(f"the submission directory {root} does not exist")
@@ -426,11 +394,15 @@ def _walk(parent: Node, kind: RuleScopes, where: Path) -> tuple[Node, ...]:
     return tuple(children)
 
 
-class _ArtifactBudget:
-    """The submission-wide artifact budget: every read spends one pot.
+class _ArtifactBudgetExceeded(ValueError):
+    """One scope owner spent more than its artifact byte budget."""
 
-    `_MAX_ARTIFACT_BYTES` caps one artifact; without a tree budget a crafted
-    upload multiplies that cap by its node count.
+
+class _ArtifactBudget:
+    """One scope owner's artifact budget: every read spends one pot.
+
+    `_MAX_ARTIFACT_BYTES` caps one artifact; without an owner budget a crafted
+    upload multiplies that cap by its point count.
     """
 
     __slots__ = ("_left",)
@@ -444,11 +416,11 @@ class _ArtifactBudget:
         Args:
             size (int): The bytes this read cost.
         Raises:
-            ValueError: When the tree's artifact bytes exceed the budget.
+            ValueError: When the owner's artifact bytes exceed the budget.
         """
         self._left -= size
         if self._left < 0:
-            raise ValueError(
+            raise _ArtifactBudgetExceeded(
                 f"submission artifacts exceed the "
                 f"{_MAX_TREE_BYTES // (1024 * 1024)} MiB tree budget"
             )
@@ -469,7 +441,7 @@ def _read_artifact(
     Args:
         directory (Path): The node's directory.
         name (str): The artifact's file name.
-        budget (_ArtifactBudget | None): The submission-wide pot this read
+        budget (_ArtifactBudget | None): The scope owner's pot this read
             spends its bytes from. (Default: None)
     Returns:
         tuple[Any, str | None]: Present and null -> (None, None). Absent ->
