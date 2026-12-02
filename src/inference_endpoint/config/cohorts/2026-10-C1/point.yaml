@@ -44,41 +44,7 @@ point_target_cohort_shape:
   assert:
     - left: point.config.target_cohort
       op: matches
-      right: { literal: "[0-9]{4}-[0-9]{2}-C[01]" }
-
-point_seed_set_membership:
-  description: The declared seed set is one this cohort published (§4.6).
-  rule: "Endpoints Policy §4.6, Seeds."
-  fix: Set `seed_set` to a published set id (this cohort publishes A).
-  severity: fail
-  assert:
-    - { left: point.config.seed_set, op: in, right: [A] }
-
-point_seed_set_adoption:
-  description: The run's target cohort sits inside the set's four-cohort window.
-  rule: "Endpoints Policy §4.6, Seeds."
-  fix: Bind the run to a cohort where set A is still adoptable (through 2026-12-C0).
-  severity: fail
-  assert:
-    - left: point.config.target_cohort
-      op: in
-      right: [2026-10-C1, 2026-11-C0, 2026-11-C1, 2026-12-C0]
-
-# Set A also publishes a `model_seed`; the client never records one (its purpose
-# is undocumented in the policies), so no client artifact can carry it - a
-# server-side artifact would be needed to check it.
-point_seed_runtime_match:
-  description: The recorded runtime seeds equal the published set A values.
-  rule: "Endpoints Policy §2.1.1, Run Configuration; §4.6, Seeds."
-  fix: "Bind the run to the set A ruleset (`submission_ref.ruleset: endpoints-v1.0-2026-10-C1-A`) and re-run."
-  severity: fail
-  assert:
-    - left: point.config.runtime_settings.runtime.scheduler_random_seed
-      op: eq
-      right: 10487924139932647040
-    - left: point.config.runtime_settings.runtime.dataloader_random_seed
-      op: eq
-      right: 586478644936801402
+      right: { literal: "[0-9]{4}-(0[1-9]|1[0-2])-C[01]" }
 
 point_api_key_redacted:
   description: A present client API key carries no secret (empty or redacted).
