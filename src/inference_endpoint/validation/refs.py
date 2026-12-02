@@ -65,8 +65,8 @@ from typing import Any, ClassVar
 
 import yaml
 
+from inference_endpoint.config.strict_yaml import StrictLoader
 from inference_endpoint.validation.sentinels import MISSING
-from inference_endpoint.validation.tree import StrictLoader
 from inference_endpoint.validation.typo_checks import near_match
 
 # Numeric spellings: a string an artifact carries where a declaration expects a
