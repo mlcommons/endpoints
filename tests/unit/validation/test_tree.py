@@ -26,11 +26,11 @@ import os
 
 import pytest
 from inference_endpoint.validation.operations import Absent, Predicate
+from inference_endpoint.validation.point import Point
 from inference_endpoint.validation.ranges import Interval
 from inference_endpoint.validation.refs import Ref
 from inference_endpoint.validation.regions import Regions
 from inference_endpoint.validation.sentinels import MISSING
-from inference_endpoint.validation.submission import Point
 from inference_endpoint.validation.tree import (
     Node,
     ParetoNode,
