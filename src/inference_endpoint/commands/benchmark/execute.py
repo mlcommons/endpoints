@@ -65,6 +65,7 @@ from inference_endpoint.commands.benchmark.profiling import (
     ProfileController,
     write_profiling_section,
 )
+from inference_endpoint.commands.benchmark.prompt_parity import prompt_parity_for_report
 from inference_endpoint.commands.benchmark.watchdog import (
     RunWatchdog,
     SigintGovernor,
@@ -1331,10 +1332,28 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
         # Attach the per-dataset accuracy list so result_summary.json, the
         # console summary, and report.txt all carry it.
         if report is not None:
+            parity = None
+            settings = ctx.config.settings
+            if settings.prompt_parity in ("warn", "strict"):
+                parity = {"status": "unverified", "reason": "Interrupted benchmark"}
+                if not aborted:
+                    parity = prompt_parity_for_report(
+                        ctx.report_dir,
+                        ctx.tokenizer_name,
+                        settings.prompt_parity_absolute,
+                        settings.prompt_parity_relative,
+                        settings.prompt_parity_template_sha256,
+                    )
+                    if not report.complete and parity["status"] == "pass":
+                        parity["status"] = "unverified"
+                        parity["reason"] = "Incomplete performance report"
+                if parity["status"] != "pass":
+                    logger.warning("Prompt token parity: %s", parity)
             final_report = msgspec.structs.replace(
                 report,
                 accuracy=accuracy_scores,
                 output_sequence_lengths_full_run=full_run_osl,
+                isl_parity=parity,
             )
             _write_report_artifacts(ctx, final_report, bench.profiling)
             report = final_report
@@ -1412,6 +1431,13 @@ def run_benchmark(
                 raise ExecutionError("Benchmark produced no usable metrics report")
             if not bench.report.complete:
                 raise ExecutionError(bench.report.incomplete_reason())
+            if config.settings.prompt_parity == "strict" and (
+                bench.report.isl_parity is None
+                or bench.report.isl_parity["status"] != "pass"
+            ):
+                raise ExecutionError(
+                    "Strict prompt token parity failed; see result_summary.json"
+                )
         except KeyboardInterrupt:
             # Salvage results (finally), then propagate to main.py -> exit 130.
             logger.warning("Benchmark interrupted by user")

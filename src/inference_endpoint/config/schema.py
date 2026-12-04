@@ -1016,6 +1016,24 @@ class Settings(WithUpdatesMixin, BaseModel):
         True,
         description="Collect input sequence length (ISL) metrics (default: true).",
     )
+    prompt_parity: Literal["off", "warn", "strict"] = Field(
+        "off",
+        description="Compare full prompt token counts by request at finalize. Strict fails on mismatched or unverified results.",
+    )
+    prompt_parity_absolute: int = Field(
+        0, ge=0, description="Absolute allowance in prompt tokens per request."
+    )
+    prompt_parity_relative: float = Field(
+        0.02,
+        ge=0,
+        le=1,
+        description="Fractional allowance relative to the reference prompt length. The larger allowance applies.",
+    )
+    prompt_parity_template_sha256: str | None = Field(
+        None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="Optional SHA256 of the required chat template. An incompatible reference leaves a chat request unverified.",
+    )
     token_count_source: Annotated[
         TokenCountSource,
         cyclopts.Parameter(
