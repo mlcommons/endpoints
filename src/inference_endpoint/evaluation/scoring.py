@@ -1573,7 +1573,7 @@ class VBenchScorer(Scorer, scorer_id="vbench"):
     Runs the six MLPerf WAN2.2 dimensions (subject_consistency,
     background_consistency, motion_smoothness, dynamic_degree,
     appearance_style, scene) on the produced videos and returns the mean
-    of the per-dimension scores.
+    of the per-dimension scores on a 0-100 scale, like the MLPerf reference.
 
     VBench is invoked as a subprocess via `uv run --project <vbench_project_path>`
     so the main benchmark environment never imports vbench (which pins
@@ -1781,8 +1781,10 @@ class VBenchScorer(Scorer, scorer_id="vbench"):
         # Drop failed queries: Scorer.get_raw_outputs() emits "" when record.data
         # is None (workers set response_output=None on error). Passing "" to
         # _stage_videos would Path("").resolve() -> cwd and symlink the repo
-        # root as a "video", corrupting the entire VBench run. Failed samples
-        # still count toward the denominator via n_total below.
+        # root as a "video", corrupting the entire VBench run. The score then
+        # averages only the staged videos; failed samples count in n_repeats
+        # (via n_total below) and in the entry's response_counts, which the
+        # submission checker requires to cover the whole set.
         n_total = len(df)
         df = df[df["output"].astype(bool)]
         n_dropped = n_total - len(df)
@@ -1832,7 +1834,8 @@ class VBenchScorer(Scorer, scorer_id="vbench"):
         results_path = vbench_out / f"{run_name}_eval_results.json"
         results = msgspec.json.decode(results_path.read_bytes())
         per_dim_scores = self._extract_per_dim_scores(results)
-        mean_score = float(np.mean(per_dim_scores))
+        # VBench scores each dimension 0-1; report 0-100.
+        mean_score = 100.0 * float(np.mean(per_dim_scores))
         return mean_score, n_repeats
 
 

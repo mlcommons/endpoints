@@ -1,0 +1,105 @@
+# An audited point of a WAN 2.2 T2V curve (wan-2.2-t2v-a14b): the same run as
+# endpoints_point_wan22.yaml (performance, then VBench accuracy), then the
+# output-caching test. The same prompt always generates the
+# same clip (fixed latent, seed and settings), so a server that caches
+# responses would skip repeated prompts. Audit the two ends of the curve,
+# concurrency 1 and C_max: the replica width differs between them, so each is
+# its own server configuration.
+#
+# The main run issues the prompts the audit's reference phase draws from, so a
+# caching server would pass an audit that follows it directly. For a valid
+# audit, run the point with endpoints_point_wan22.yaml, restart the server, and
+# run this config with AUDIT_ONLY=true (the audit alone):
+#
+#   CONCURRENCY=1 AUDIT_SAMPLES=20 AUDIT_ONLY=true \
+#     inference-endpoint benchmark from-config \
+#       -c examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml
+#   CONCURRENCY=33 AUDIT_ONLY=true \
+#     inference-endpoint benchmark from-config \
+#       -c examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml
+#
+# Per-point rules this config is shaped for:
+#   - At least 248 generated clips when this point is the elected Offline
+#     (one full pass); 50 otherwise (6.4). 496 meets the 1200 s duration (6.2).
+#   - Performance runs draw each prompt once per pass, without replacement
+#     (see docs/t2v/README.md for the sample-order proposal to the WG).
+#   - Seeds come from the Endpoints round via submission_ref, not from this file.
+#   - stream_all_chunks is set (6.5 permits either value); it has no effect on
+#     the non-streaming videogen adapter.
+#   - model_params.streaming is off: the videogen adapter cannot stream, so the
+#     6.5 / 9.1 streaming check flags these points until the rules exempt
+#     non-streaming responses.
+
+name: "endpoints-wan22-audit-c${CONCURRENCY}"
+version: "1.0"
+type: "submission"
+# online for a concurrency point. A dedicated Offline run sets
+# BENCHMARK_MODE=offline and LOAD_PATTERN=max_throughput (see README.md).
+benchmark_mode: "${BENCHMARK_MODE:-online}"
+
+# Binds the run to a published Endpoints seed set (RULESET, default set C).
+# model names the benchmark; model_params.name below stays the served model name.
+submission_ref:
+  model: "wan-2.2-t2v-a14b"
+  ruleset: "${RULESET:-mlperf-endpoints-v1.0-2026-12-C0-C}"
+
+model_params:
+  name: "${SERVED_MODEL:-wan22}"
+  max_new_tokens: 1 # ignored by VideoGenAdapter
+  streaming: "off" # WAN 2.2 uses non-streaming HTTP POST/response
+
+datasets:
+  - name: wan22_perf
+    path: examples/09_Wan22_VideoGen_Example/wan22_prompts.jsonl
+    type: "performance" # all 248 prompts
+
+  - name: wan22_vbench
+    path: examples/09_Wan22_VideoGen_Example/wan22_prompts.jsonl
+    type: "accuracy"
+    accuracy_config:
+      eval_method: "vbench"
+      ground_truth: "prompt" # VBench input is (prompt, video), not a GT comparison
+      num_repeats: 1
+
+settings:
+  runtime:
+    # Min 248 as the elected Offline (one full pass), else 50 (6.4); each pass
+    # of 248 issues every prompt once.
+    n_samples_to_issue: "${N_SAMPLES:-496}"
+    # Runaway guard only, well above the expected run time. The 6.2 minimum
+    # duration (600 s at concurrency 1-32, 1200 s above) is met by count: size
+    # N_SAMPLES so the run lasts at least that long (README.md uses 496 above
+    # 32). A binding cap would stop the point short of N_SAMPLES (6.4).
+    max_issue_duration_ms: 10800000 # 3 hours
+
+  load_pattern:
+    type: "${LOAD_PATTERN:-concurrency}"
+    # Ignored by max_throughput, which issues every sample at once.
+    target_concurrency: "${CONCURRENCY}"
+
+  client:
+    stream_all_chunks: true
+
+endpoint_config:
+  endpoints:
+    - "${ENDPOINT:-http://localhost:8000}"
+  api_type: "videogen"
+  api_key: null
+
+# Output-caching test, after the run above: a reference phase
+# of distinct prompts, then an audit phase repeating one prompt. The audit
+# fails when the repeated prompt is served faster than the threshold allows.
+audit:
+  test: "output_caching_test"
+  only: "${AUDIT_ONLY:-false}" # true: skip the main run, audit only
+  # AUDIT_SAMPLES is the count of each phase. Min 20 (MLCommons audit.config
+  # min_query_count), used at concurrency 1; at C_max use at least C_max (one
+  # round). The default 33 fits C_max = 33.
+  samples: "${AUDIT_SAMPLES:-33}" # reference phase
+  audit_samples: "${AUDIT_SAMPLES:-33}" # audit (fixed-sample) phase
+  sample_index: 3 # MLCommons audit.config performance_issue_same_index=3
+  # Pass: each phase completes >= (1 - threshold) of its samples, and
+  # audit qps < reference qps * (1 + threshold).
+  threshold: 0.10
+
+report_dir: "logs/wan22_endpoints/audit_c${CONCURRENCY}"
