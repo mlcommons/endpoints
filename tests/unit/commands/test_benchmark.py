@@ -4484,3 +4484,59 @@ class TestRunBenchmarkAuditDispatch:
 
         benchmark_spy.assert_not_called()
         assert audit_calls == [tmp_path / "audit"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("policy", "status", "fails"),
+    [
+        ("off", None, False),
+        ("warn", "mismatch", False),
+        ("warn", "unverified", False),
+        ("strict", "pass", False),
+        ("strict", "mismatch", True),
+        ("strict", "unverified", True),
+    ],
+)
+def test_prompt_parity_reports_before_applying_exit_policy(
+    tmp_path, monkeypatch, caplog, policy, status, fails
+):
+    config = OfflineConfig(**_OFFLINE_KWARGS)
+    config = config.model_copy(
+        update={
+            "settings": config.settings.model_copy(update={"prompt_parity": policy})
+        }
+    )
+    ctx = _make_benchmark_context(config, tmp_path)
+    bench = _make_benchmark_result(tmp_path)
+    bench.report = make_report()
+    monkeypatch.setattr(execute_mod, "setup_benchmark", MagicMock(return_value=ctx))
+    monkeypatch.setattr(
+        execute_mod, "run_benchmark_async", MagicMock(return_value=bench)
+    )
+    check = MagicMock(
+        return_value={
+            "status": status,
+            "matched": 1,
+            "mismatched": int(status == "mismatch"),
+        }
+    )
+    monkeypatch.setattr(execute_mod, "prompt_parity_for_report", check)
+
+    if fails:
+        with pytest.raises(ExecutionError, match="Strict prompt token parity failed"):
+            execute_mod.run_benchmark(config, TestMode.PERF)
+    else:
+        assert execute_mod.run_benchmark(config, TestMode.PERF) == tmp_path
+
+    summary = json.loads((tmp_path / "performance" / "result_summary.json").read_text())
+    report = (tmp_path / "report.txt").read_text()
+    if policy == "off":
+        check.assert_not_called()
+        assert summary["isl_parity"] is None
+        assert "Prompt token parity" not in report
+    else:
+        check.assert_called_once()
+        assert summary["isl_parity"]["status"] == status
+        assert f"Prompt token parity: {status}" in report
+        assert ("Prompt token parity:" in caplog.text) == (status != "pass")

@@ -6,6 +6,8 @@ import pytest
 from inference_endpoint.commands.benchmark.prompt_parity import compare_prompt_counts
 from inference_endpoint.core.record import EventRecord, EventType, SampleEventType
 from inference_endpoint.core.types import PromptData, TextModelOutput
+from inference_endpoint.openai.accumulator import OpenAISSEAccumulator
+from inference_endpoint.openai.openai_msgspec_adapter import OpenAIMsgspecAdapter
 
 
 def issued(key, count):
@@ -155,3 +157,37 @@ def test_incompatible_template_is_unverified(tmp_path):
     )
     assert result["status"] == "unverified"
     assert result["missing_reference"] == result["unavailable"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("partial", [False, True])
+def test_repeated_stream_usage_keeps_one_full_prompt_count(tmp_path, partial):
+    usage = {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 80}}
+    if not partial:
+        usage["completion_tokens"] = 1
+    frames = [
+        {"choices": [{"delta": {"content": "answer"}}]},
+        {"choices": [], "usage": usage},
+        {"choices": [], "usage": usage},
+    ]
+    wire = (
+        b"".join(b"data: " + msgspec.json.encode(f) + b"\n\n" for f in frames)
+        + b"data: [DONE]\n\n"
+    )
+    stream = OpenAISSEAccumulator("a", stream_all_chunks=True)
+    for chunk in OpenAIMsgspecAdapter.parse_sse_chunk(wire, len(wire)):
+        stream.add_chunk(chunk)
+    response = stream.get_final_output()
+    terminal = EventRecord(
+        event_type=SampleEventType.COMPLETE,
+        sample_uuid="a",
+        data=response.response_output,
+        prompt_tokens=response.metadata.get("prompt_tokens", msgspec.UNSET),
+        completion_tokens=response.metadata.get("completion_tokens", msgspec.UNSET),
+    )
+    result = check(
+        tmp_path, issued("a", 100), terminal, issued("b", 10), completed("b", 10)
+    )
+    assert result["status"] == ("unverified" if partial else "pass")
+    assert result["matched"] == (1 if partial else 2)
+    assert result["missing_server"] == int(partial)
