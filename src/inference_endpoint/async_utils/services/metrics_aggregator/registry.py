@@ -151,6 +151,7 @@ class SeriesSampler(MetricSampler):
         "_max",
         "_warned_clamp",
         "_es_spec",
+        "_hdr_stat_cache",
     )
 
     def __init__(
@@ -196,6 +197,12 @@ class SeriesSampler(MetricSampler):
         self._min: int | float = math.inf
         self._max: int | float = -math.inf
         self._warned_clamp: bool = False
+        # Live (HDR) stat memo: (record count it was built at, stat). ``_count``
+        # is incremented by every ``record()`` and ``record()`` is the only
+        # writer of the HDR, min/max and sums, so an equal count means every
+        # input of ``_hdr_stat`` is unchanged and the cached (frozen) stat is
+        # the value a rebuild would produce. See ``_hdr_stat``.
+        self._hdr_stat_cache: tuple[int, SeriesStat] | None = None
 
     # -- hot path ----------------------------------------------------------
 
@@ -310,6 +317,20 @@ class SeriesSampler(MetricSampler):
         return self._hdr_stat()
 
     def _hdr_stat(self) -> SeriesStat:
+        # The live tick (publisher._tick, 4 Hz) rebuilds every series although
+        # events reach the aggregator in 1000-record batches, so most ticks see
+        # a series that did not change. The rebuild walks the pure-Python HDR
+        # iterator (cost set by the histogram's index range, not by the record
+        # count) and is the dominant aggregator CPU once the first batch
+        # arrives. Reuse the previous result while no record was added.
+        cached = self._hdr_stat_cache
+        if cached is not None and cached[0] == self._count:
+            return cached[1]
+        stat = self._build_hdr_stat()
+        self._hdr_stat_cache = (self._count, stat)
+        return stat
+
+    def _build_hdr_stat(self) -> SeriesStat:
         perc_dict: dict[str, float] = {
             str(p): float(self._hdr.get_value_at_percentile(p))
             for p in self._percentiles

@@ -443,3 +443,71 @@ class TestSeriesSamplerBoundaries:
         s1.record(5)
         assert s1._warned_clamp is True
         assert s2._warned_clamp is False
+
+
+@pytest.mark.unit
+class TestSeriesLiveStatMemo:
+    """The live (HDR) stat is memoized while no record is added (tick CPU)."""
+
+    @staticmethod
+    def _sampler(dtype=int):
+        return SeriesSampler(
+            "m",
+            hdr_low=1,
+            hdr_high=_NS_HIGH,
+            sig_figs=3,
+            n_histogram_buckets=30,
+            percentiles=(99.0, 50.0),
+            dtype=dtype,
+        )
+
+    @staticmethod
+    def _uncached(sampler):
+        return sampler._build_hdr_stat()
+
+    def test_repeated_build_reuses_unchanged_stat(self):
+        s = self._sampler()
+        for v in (10, 2_000, 3_000_000):
+            s.record(v)
+        a = s.build_stat(exact=False)
+        assert s.build_stat(exact=False) is a
+        assert a == self._uncached(s)
+
+    def test_record_invalidates(self):
+        s = self._sampler()
+        s.record(5)
+        a = s.build_stat(exact=False)
+        s.record(7_000_000_000)
+        b = s.build_stat(exact=False)
+        assert b is not a
+        assert b.count == 2 and b.max == 7_000_000_000
+        assert b == self._uncached(s)
+
+    def test_matches_uncached_after_every_record(self):
+        for dtype, scale in ((int, 1), (float, 1.5)):
+            s = self._sampler(dtype)
+            for i in (1, 2, 3, 8, 15, 32, 63, 128, 255, 299):
+                s.record(dtype(i * i * 997 * scale))
+                for _ in range(2):  # second call is served from the memo
+                    assert s.build_stat(exact=False) == self._uncached(s)
+
+    def test_empty_and_exact_paths_unchanged(self):
+        s = self._sampler()
+        assert s.build_stat(exact=False).count == 0
+        assert s._hdr_stat_cache is None
+        s.record(42)
+        s.build_stat(exact=False)
+        exact = s.build_stat(exact=True)
+        assert exact.count == 1 and exact.max == 42
+
+    def test_registry_snapshot_equal_with_and_without_memo(self):
+        reg = MetricsRegistry()
+        reg.register_series("lat", hdr_low=1, hdr_high=_NS_HIGH, dtype=int)
+        for v in (3, 99, 12_345_678):
+            reg.record("lat", v)
+        first = reg.build_snapshot(state=SessionState.LIVE, n_pending_tasks=0)
+        second = reg.build_snapshot(state=SessionState.LIVE, n_pending_tasks=0)
+        assert first.metrics == second.metrics
+        reg._series["lat"]._hdr_stat_cache = None
+        third = reg.build_snapshot(state=SessionState.LIVE, n_pending_tasks=0)
+        assert third.metrics == first.metrics
