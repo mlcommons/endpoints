@@ -4539,4 +4539,10 @@ def test_prompt_parity_reports_before_applying_exit_policy(
         check.assert_called_once()
         assert summary["isl_parity"]["status"] == status
         assert f"Prompt token parity: {status}" in report
-        assert ("Prompt token parity:" in caplog.text) == (status != "pass")
+        warnings = [
+            r
+            for r in caplog.records
+            if r.levelname == "WARNING"
+            and r.getMessage().startswith("Prompt token parity:")
+        ]
+        assert len(warnings) == int(status != "pass")
