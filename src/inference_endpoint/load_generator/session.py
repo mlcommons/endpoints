@@ -262,6 +262,15 @@ class PhaseIssuer:
             if conversation_id
             else {}
         )
+        expected = None
+        if isinstance(data, dict) and "expected_prompt_tokens" in data:
+            # Keep the recorded count out of the request and preserve the shared row.
+            data = data.copy()
+            value = data.pop("expected_prompt_tokens")
+            # DataFrame-backed datasets promote nullable integer columns to float.
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            expected = well_formed_count(value)
         query = Query(id=query_id, data=data, headers=headers)
         self.uuid_to_index[query_id] = sample_index
         self.uuid_to_conv_info[query_id] = (conversation_id, turn)
@@ -325,6 +334,9 @@ class PhaseIssuer:
                 conversation_id=conversation_id,
                 turn=turn,
                 data=prompt_data,
+                expected_prompt_tokens=expected
+                if expected is not None
+                else msgspec.UNSET,
             )
         )
         self._issuer.issue(query)

@@ -1016,6 +1016,10 @@ class Settings(WithUpdatesMixin, BaseModel):
         True,
         description="Collect input sequence length (ISL) metrics (default: true).",
     )
+    prompt_parity: Literal["off", "warn", "strict"] = Field(
+        "off",
+        description="Compare recorded expected_prompt_tokens with server usage exactly per request. Strict fails on mismatched or unverified results.",
+    )
     token_count_source: Annotated[
         TokenCountSource,
         cyclopts.Parameter(

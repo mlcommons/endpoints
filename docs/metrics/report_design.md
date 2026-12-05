@@ -203,3 +203,31 @@ markers inline in `content` versus a separate `reasoning_content` field); the
 client tokenizer count does, and that dependence is the divergence the paired
 OSL comparison exposes (the gap changes between two representations of the same
 responses).
+
+### Per-request prompt token check
+
+Set `settings.prompt_parity` to `warn` or `strict` to compare a dataset's
+recorded `expected_prompt_tokens` with final server `usage.prompt_tokens` for
+each performance request. The default is `off`. Each user or tool turn may carry
+a nonnegative integer for its entire input, including history, tools, chat
+framing, and cached tokens. For example:
+
+```json
+{
+  "conversation_id": "example",
+  "turn": 1,
+  "role": "user",
+  "content": "Hello",
+  "expected_prompt_tokens": 12
+}
+```
+
+The client records the count in the issued event and removes it from the
+outgoing request. At report time it joins issued and completed events by UUID.
+Any unequal pair is a mismatch. The JSON summary's `isl_parity.mismatches` lists
+the UUID, conversation, turn, expected count, reported count, and signed delta
+(reported minus expected). Missing counts or duplicate events leave a request
+unverified. Warn mode reports the outcome. Strict mode also returns a failure
+after writing the report for a mismatch or unverified coverage. This check
+requires no tokenizer. Dataset authors should document the model, tokenizer
+revision, and template used for their recorded counts.

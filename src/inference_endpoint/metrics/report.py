@@ -398,6 +398,7 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
     other_basis: OtherBasisMetrics
     # None when no sample was counted on both bases.
     osl_paired: OslPaired | None = None
+    isl_parity: dict[str, Any] | None = None
 
     @property
     def n_samples_succeeded(self) -> int:
@@ -917,6 +918,12 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
         fn(f"  Token count source: {primary.value}{newline}")
         if (other_tps := self.other_basis.tps) is not None:
             fn(f"  TPS ({other.value}): {other_tps:.2f}{newline}")
+        if (parity := self.isl_parity) is not None:
+            fn(
+                f"  Prompt token parity: {parity['status']} "
+                f"({parity.get('matched', 0)} matched, {parity.get('mismatched', 0)} mismatched, "
+                f"{parity.get('unavailable', 'unknown')} unavailable){newline}"
+            )
         if (paired := self.osl_paired) is not None:
             ratio_str = f"{paired.ratio:.4f}" if paired.ratio is not None else "N/A"
             fn(
