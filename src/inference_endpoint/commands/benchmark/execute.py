@@ -1337,18 +1337,12 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
             if settings.prompt_parity in ("warn", "strict"):
                 parity = {"status": "unverified", "reason": "Interrupted benchmark"}
                 if not aborted:
-                    parity = prompt_parity_for_report(
-                        ctx.report_dir,
-                        ctx.tokenizer_name,
-                        settings.prompt_parity_absolute,
-                        settings.prompt_parity_relative,
-                        settings.prompt_parity_template_sha256,
-                    )
+                    parity = prompt_parity_for_report(ctx.report_dir)
                     if not report.complete and parity["status"] == "pass":
                         parity["status"] = "unverified"
                         parity["reason"] = "Incomplete performance report"
                 if parity["status"] != "pass":
-                    logger.warning("Prompt token parity: %s", parity)
+                    logger.warning("Prompt token parity: %s", parity["status"])
             final_report = msgspec.structs.replace(
                 report,
                 accuracy=accuracy_scores,

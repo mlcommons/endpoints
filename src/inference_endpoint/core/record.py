@@ -170,6 +170,7 @@ class EventRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):  # type:
     worker_id: int | msgspec.UnsetType = msgspec.UNSET
     prompt_tokens: int | msgspec.UnsetType = msgspec.UNSET
     completion_tokens: int | msgspec.UnsetType = msgspec.UNSET
+    expected_prompt_tokens: int | msgspec.UnsetType = msgspec.UNSET
 
 
 EVENT_LINE_LEAD: Final[bytes] = b'{"event_type":"'

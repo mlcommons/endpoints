@@ -921,7 +921,7 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
         if (parity := self.isl_parity) is not None:
             fn(
                 f"  Prompt token parity: {parity['status']} "
-                f"({parity.get('matched', 0)} matched, {parity.get('mismatched', 0)} outside tolerance, "
+                f"({parity.get('matched', 0)} matched, {parity.get('mismatched', 0)} mismatched, "
                 f"{parity.get('unavailable', 'unknown')} unavailable){newline}"
             )
         if (paired := self.osl_paired) is not None:

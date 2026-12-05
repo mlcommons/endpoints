@@ -206,33 +206,28 @@ responses).
 
 ### Per-request prompt token check
 
-Set `settings.prompt_parity` to `warn` or `strict` to compare the reference
-length of each issued performance prompt with the server's final
-`usage.prompt_tokens`. The default is `off`. The check runs after the benchmark
-and adds an `isl_parity` block to the performance summary and a line to the text
-report. It uses the same request UUID on both sides. The primary token-count
-setting can be either client or server.
+Set `settings.prompt_parity` to `warn` or `strict` to compare a dataset's
+recorded `expected_prompt_tokens` with final server `usage.prompt_tokens` for
+each performance request. The default is `off`. Each user or tool turn may carry
+a nonnegative integer for its entire input, including history, tools, chat
+framing, and cached tokens. For example:
 
-Pin the reference tokenizer and chat template used for the measurement. Set
-`settings.prompt_parity_template_sha256` to the SHA256 of the required chat
-template to mark an incompatible reference unavailable. Chat prompts use the
-recorded message history, tools, template override, template arguments and tool
-choice, with the generation prompt enabled. Token-ID requests use their supplied
-length. Plain text uses the reference encoding without additional special
-tokens. The comparison uses total server prompt length including cached tokens.
-It consumes final COMPLETE events, so repeated streaming usage updates never add
-extra tokens.
+```json
+{
+  "conversation_id": "example",
+  "turn": 1,
+  "role": "user",
+  "content": "Hello",
+  "expected_prompt_tokens": 12
+}
+```
 
-For each pair, the absolute difference must be at most the larger of
-`settings.prompt_parity_absolute` tokens (default 0) and
-`settings.prompt_parity_relative` times the reference length (default 0.02).
-These are diagnostic settings. They do not establish an MLPerf acceptance
-threshold. Equal lengths can describe different token sequences.
-
-The report counts duplicate request events, missing references and missing
-usage. A template rendering failure leaves the reference unavailable. An
-out-of-tolerance pair produces `mismatch`; incomplete coverage without a
-mismatch produces `unverified`. Strict mode exits unsuccessfully for either
-outcome after writing the report. Warn mode preserves the ordinary benchmark
-exit status. The check reads the event log and renders prompts during
-finalization, which adds wall and CPU time outside inference.
+The client records the count in the issued event and removes it from the
+outgoing request. At report time it joins issued and completed events by UUID.
+Any unequal pair is a mismatch. The JSON summary's `isl_parity.mismatches` lists
+the UUID, conversation, turn, expected count, reported count, and signed delta
+(reported minus expected). Missing counts or duplicate events leave a request
+unverified. Warn mode reports the outcome. Strict mode also returns a failure
+after writing the report for a mismatch or unverified coverage. This check
+requires no tokenizer. Dataset authors should document the model, tokenizer
+revision, and template used for their recorded counts.
