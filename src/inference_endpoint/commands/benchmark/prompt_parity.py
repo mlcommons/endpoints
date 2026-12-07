@@ -6,30 +6,48 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from tempfile import NamedTemporaryFile
 
 import msgspec
 
 from inference_endpoint.commands.benchmark.full_run_osl import load_performance_uuids
 from inference_endpoint.core.record import (
+    ErrorEventType,
     EventRecord,
     EventType,
     SampleEventType,
     leading_event_topic,
 )
 from inference_endpoint.core.types import TextModelOutput
+from inference_endpoint.metrics.report import ParityStatus, PromptParity
 from inference_endpoint.metrics.token_count_basis import (
     ServerUsage,
     classify_server_usage,
 )
 
 
-def compare_prompt_counts(path: Path, population: set[str]) -> dict[str, Any]:
+class _Issued(msgspec.Struct):
+    """Skip decoding the full conversation on the common ISSUED path."""
+
+    sample_uuid: str
+    conversation_id: str = ""
+    turn: int | None = None
+    expected_prompt_tokens: int | None = None
+
+
+def compare_prompt_counts(path: Path, population: set[str]) -> PromptParity:
     issued: dict[str, tuple[str, int | None, int | None]] = {}
     reported: dict[str, int | None] = {}
     duplicates: set[str] = set()
     malformed = 0
-    topics = {SampleEventType.ISSUED.topic_bytes, SampleEventType.COMPLETE.topic_bytes}  # type: ignore[attr-defined]
+    failed: set[str] = set()
+    issue_topic = SampleEventType.ISSUED.topic_bytes  # type: ignore[attr-defined]
+    topics = {
+        issue_topic,
+        SampleEventType.COMPLETE.topic_bytes,  # type: ignore[attr-defined]
+        ErrorEventType.GENERIC.topic_bytes,  # type: ignore[attr-defined]
+    }
+    issue_decoder = msgspec.json.Decoder(_Issued)
     decoder = msgspec.json.Decoder(type=EventRecord, dec_hook=EventType.decode_hook)
     with path.open("rb") as events:
         for line in events:
@@ -37,23 +55,43 @@ def compare_prompt_counts(path: Path, population: set[str]) -> dict[str, Any]:
             if topic is not None and topic not in topics:
                 continue
             try:
-                record = decoder.decode(line)
+                if topic == issue_topic:
+                    issue = issue_decoder.decode(line)
+                    record = None
+                else:
+                    record = decoder.decode(line)
+                    if record.event_type == SampleEventType.ISSUED:
+                        value = record.expected_prompt_tokens
+                        issue = _Issued(
+                            record.sample_uuid,
+                            record.conversation_id,
+                            record.turn,
+                            value if isinstance(value, int) else None,
+                        )
+                        record = None
             except msgspec.DecodeError:
-                malformed += 1
+                if line.strip():
+                    malformed += 1
+                continue
+            if record is None:
+                key = issue.sample_uuid
+                if key in population:
+                    if key in issued:
+                        duplicates.add(key)
+                    issued[key] = (
+                        issue.conversation_id,
+                        issue.turn,
+                        issue.expected_prompt_tokens,
+                    )
                 continue
             key = record.sample_uuid
             if key not in population:
                 continue
-            if record.event_type == SampleEventType.ISSUED:
-                if key in issued:
-                    duplicates.add(key)
-                count = record.expected_prompt_tokens
-                issued[key] = (
-                    record.conversation_id,
-                    record.turn,
-                    count if isinstance(count, int) else None,
-                )
+            if record.event_type == ErrorEventType.GENERIC:
+                failed.add(key)
             elif record.event_type == SampleEventType.COMPLETE:
+                if record.data is None:
+                    failed.add(key)
                 if key in reported:
                     duplicates.add(key)
                 reported[key] = None
@@ -66,61 +104,82 @@ def compare_prompt_counts(path: Path, population: set[str]) -> dict[str, Any]:
                     if usage is not ServerUsage.MISSING:
                         reported[key] = record.prompt_tokens
 
-    mismatches = []
-    matched = 0
-    missing_reference = 0
-    missing_server = 0
-    for key in sorted(population):
-        conversation, turn, expected = issued.get(key, ("", None, None))
-        server = reported.get(key)
-        missing_reference += expected is None
-        missing_server += server is None
-        if key in duplicates or expected is None or server is None:
-            continue
-        matched += 1
-        if server != expected:
-            mismatches.append(
-                {
-                    "sample_uuid": key,
-                    "conversation_id": conversation,
-                    "turn": turn,
-                    "expected": expected,
-                    "reported": server,
-                    "delta": server - expected,
-                }
-            )
-    unavailable = len(population) - matched
-    status = "pass"
-    if mismatches:
-        status = "mismatch"
-    elif unavailable or malformed or not matched:
-        status = "unverified"
-    return {
-        "status": status,
-        "expected_requests": len(population),
-        "matched": matched,
-        "mismatched": len(mismatches),
-        "unavailable": unavailable,
-        "missing_reference": missing_reference,
-        "missing_server": missing_server,
-        "duplicate_requests": len(duplicates),
-        "malformed_events": malformed,
-        "mismatches": mismatches,
-    }
+    compared = mismatched = missing_reference = missing_server = 0
+    minimum: int | None = None
+    maximum: int | None = None
+    detail = path.with_name("prompt_parity_mismatches.jsonl")
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+    try:
+        with temp.open("wb") as details:
+            for key in sorted(population - failed):
+                conversation, turn, expected = issued.get(key, ("", None, None))
+                server = reported.get(key)
+                missing_reference += expected is None
+                missing_server += server is None
+                if key in duplicates or expected is None or server is None:
+                    continue
+                compared += 1
+                delta = server - expected
+                if delta:
+                    mismatched += 1
+                    minimum = delta if minimum is None else min(minimum, delta)
+                    maximum = delta if maximum is None else max(maximum, delta)
+                    details.write(
+                        msgspec.json.encode(
+                            {
+                                "sample_uuid": key,
+                                "conversation_id": conversation,
+                                "turn": turn,
+                                "expected": expected,
+                                "reported": server,
+                                "delta": delta,
+                            }
+                        )
+                        + b"\n"
+                    )
+        if mismatched:
+            temp.replace(detail)
+        else:
+            detail.unlink(missing_ok=True)
+    finally:
+        temp.unlink(missing_ok=True)
+    unavailable = len(population) - compared
+    status = ParityStatus.PASS
+    if mismatched:
+        status = ParityStatus.MISMATCH
+    elif unavailable or malformed or not compared:
+        status = ParityStatus.UNVERIFIED
+    return PromptParity(
+        status=status,
+        expected_requests=len(population),
+        compared=compared,
+        mismatched=mismatched,
+        unavailable=unavailable,
+        missing_reference=missing_reference,
+        missing_server=missing_server,
+        duplicate_requests=len(duplicates),
+        failed_or_skipped=len(failed),
+        malformed_events=malformed,
+        min_delta=minimum,
+        max_delta=maximum,
+        mismatch_file=detail.name if mismatched else None,
+    )
 
 
-def prompt_parity_for_report(report_dir: Path) -> dict[str, Any]:
+def prompt_parity_for_report(report_dir: Path) -> PromptParity:
     population = load_performance_uuids(report_dir)
     if not population:
-        return {
-            "status": "unverified",
-            "reason": "Performance request identities unavailable",
-        }
+        return PromptParity(
+            status=ParityStatus.UNVERIFIED,
+            reason="Performance request identities unavailable",
+        )
     try:
         return compare_prompt_counts(report_dir / "events.jsonl", population)
     except OSError as exc:
-        return {
-            "status": "unverified",
-            "reason": str(exc),
-            "unavailable": len(population),
-        }
+        return PromptParity(
+            status=ParityStatus.UNVERIFIED,
+            reason=str(exc),
+            expected_requests=len(population),
+            unavailable=len(population),
+        )

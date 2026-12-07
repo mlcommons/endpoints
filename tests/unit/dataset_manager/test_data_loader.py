@@ -59,6 +59,17 @@ def _agentic_sample() -> dict:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("preset", [False, True])
+def test_recorded_count_survives_real_openai_transforms(preset):
+    dataset = Dataset(
+        pd.DataFrame([{"prompt": "hi", "expected_prompt_tokens": 12}]),
+        transforms=[ColumnFilter(["prompt"])] if preset else None,
+    )
+    dataset.load(api_type=APIType.OPENAI, model_params=_STREAMING)
+    assert dataset.load_sample(0)["expected_prompt_tokens"] == 12
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "load", [_plain_sample, _agentic_sample], ids=["dataset", "agentic"]
 )

@@ -41,6 +41,7 @@ from ..config.schema import (
     AuditConfig,
     BenchmarkConfig,
     DatasetType,
+    PromptParityMode,
     SteadyStateConfig,
 )
 from ..exceptions import CLIError, ExecutionError, SetupError
@@ -151,7 +152,9 @@ def _run_phases(
             report_dir=phase_dir,
             audit=None,
             datasets=phase_datasets,
-            settings=config.settings.with_updates(steady_state=SteadyStateConfig()),
+            settings=config.settings.with_updates(
+                steady_state=SteadyStateConfig(), prompt_parity=PromptParityMode.OFF
+            ),
         )
 
         bench: BenchmarkResult | None = None

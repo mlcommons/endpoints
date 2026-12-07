@@ -21,6 +21,7 @@ import logging
 import math
 import os
 from collections.abc import Callable, Iterable
+from enum import Enum
 from pathlib import Path
 from typing import Any, Final, NamedTuple
 
@@ -270,6 +271,31 @@ class OtherBasisMetrics(msgspec.Struct, frozen=True, kw_only=True):  # type: ign
         )
 
 
+class ParityStatus(str, Enum):
+    PASS = "pass"
+    MISMATCH = "mismatch"
+    UNVERIFIED = "unverified"
+
+
+class PromptParity(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-arg]
+    """Per-request coverage. compared=None means the scan did not complete."""
+
+    status: ParityStatus
+    reason: str | None = None
+    expected_requests: int | None = None
+    compared: int | None = None
+    mismatched: int = 0
+    unavailable: int = 0
+    failed_or_skipped: int = 0
+    missing_reference: int = 0
+    missing_server: int = 0
+    duplicate_requests: int = 0
+    malformed_events: int = 0
+    min_delta: int | None = None
+    max_delta: int | None = None
+    mismatch_file: str | None = None
+
+
 class OslPaired(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-arg]
     """OSL over the samples counted on both bases.
 
@@ -398,7 +424,7 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
     other_basis: OtherBasisMetrics
     # None when no sample was counted on both bases.
     osl_paired: OslPaired | None = None
-    isl_parity: dict[str, Any] | None = None
+    prompt_parity: PromptParity | None = None
 
     @property
     def n_samples_succeeded(self) -> int:
@@ -692,6 +718,8 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
             payload[basis_key(name, primary.other, primary=primary)] = value
         payload["n_samples_succeeded"] = self.n_samples_succeeded
         payload["n_samples_dropped"] = self.n_samples_dropped
+        if self.prompt_parity is None:
+            payload.pop("prompt_parity")
         payload.pop("accuracy")
         json_bytes = msgspec.json.format(msgspec.json.encode(payload), indent=2)
         if save_to is not None:
@@ -918,12 +946,6 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
         fn(f"  Token count source: {primary.value}{newline}")
         if (other_tps := self.other_basis.tps) is not None:
             fn(f"  TPS ({other.value}): {other_tps:.2f}{newline}")
-        if (parity := self.isl_parity) is not None:
-            fn(
-                f"  Prompt token parity: {parity['status']} "
-                f"({parity.get('matched', 0)} matched, {parity.get('mismatched', 0)} mismatched, "
-                f"{parity.get('unavailable', 'unknown')} unavailable){newline}"
-            )
         if (paired := self.osl_paired) is not None:
             ratio_str = f"{paired.ratio:.4f}" if paired.ratio is not None else "N/A"
             fn(
@@ -933,6 +955,16 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
             )
         if (partial_reason := self.other_basis_partial_reason()) is not None:
             fn(f"  {partial_reason}{newline}")
+
+        if (parity := self.prompt_parity) is not None:
+            fn(f"Prompt token parity: {parity.status.value}{newline}")
+            if parity.reason:
+                fn(f"  {parity.reason}{newline}")
+            if parity.compared is not None:
+                fn(
+                    f"  {parity.compared} compared, {parity.mismatched} mismatched, "
+                    f"{parity.unavailable} unavailable{newline}"
+                )
 
         if summary_only:
             fn(f"----------------- End of Summary -----------------{newline}")

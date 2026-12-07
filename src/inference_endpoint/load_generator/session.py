@@ -262,15 +262,25 @@ class PhaseIssuer:
             if conversation_id
             else {}
         )
-        expected = None
+        expected: int | msgspec.UnsetType = msgspec.UNSET
         if isinstance(data, dict) and "expected_prompt_tokens" in data:
             # Keep the recorded count out of the request and preserve the shared row.
-            data = data.copy()
+            if data_override is None:
+                data = data.copy()
             value = data.pop("expected_prompt_tokens")
             # DataFrame-backed datasets promote nullable integer columns to float.
             if isinstance(value, float) and value.is_integer():
                 value = int(value)
-            expected = well_formed_count(value)
+            count = well_formed_count(value)
+            if count is not None:
+                expected = count
+            elif value is not None and not (
+                isinstance(value, float) and value != value
+            ):
+                self._warn_prompt_once(
+                    "expected_prompt_tokens",
+                    "Ignoring malformed dataset expected_prompt_tokens",
+                )
         query = Query(id=query_id, data=data, headers=headers)
         self.uuid_to_index[query_id] = sample_index
         self.uuid_to_conv_info[query_id] = (conversation_id, turn)
@@ -334,9 +344,7 @@ class PhaseIssuer:
                 conversation_id=conversation_id,
                 turn=turn,
                 data=prompt_data,
-                expected_prompt_tokens=expected
-                if expected is not None
-                else msgspec.UNSET,
+                expected_prompt_tokens=expected,
             )
         )
         self._issuer.issue(query)

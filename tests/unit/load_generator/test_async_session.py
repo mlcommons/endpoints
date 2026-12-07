@@ -199,10 +199,12 @@ class TestPhaseIssuer:
         publisher = FakePublisher()
         issuer = FakeIssuer()
         phase = PhaseIssuer(RecordedDataset(1), issuer, publisher, lambda: False)
-        phase.issue(0, conversation_id="conv", turn=1)
+        phase.issue(
+            0, conversation_id="conv", turn=1, data_override={"prompt": "override"}
+        )
         event = publisher.events_of_type(SampleEventType.ISSUED)[0]
         assert event.expected_prompt_tokens == expected
-        assert issuer.issued_queries[0].data == {"prompt": "test"}
+        assert issuer.issued_queries[0].data == {"prompt": "override"}
         assert row["expected_prompt_tokens"] == value
 
     def test_inflight_started_timestamp_tracks_outstanding_work(self):

@@ -222,12 +222,28 @@ framing, and cached tokens. For example:
 }
 ```
 
-The client records the count in the issued event and removes it from the
-outgoing request. At report time it joins issued and completed events by UUID.
-Any unequal pair is a mismatch. The JSON summary's `isl_parity.mismatches` lists
-the UUID, conversation, turn, expected count, reported count, and signed delta
-(reported minus expected). Missing counts or duplicate events leave a request
-unverified. Warn mode reports the outcome. Strict mode also returns a failure
-after writing the report for a mismatch or unverified coverage. This check
-requires no tokenizer. Dataset authors should document the model, tokenizer
-revision, and template used for their recorded counts.
+Both ordinary and agentic dataset loaders retain this field through column
+filtering. The client records it on issue and strips it from the request sent to
+the endpoint. The primary token-count basis does not affect this check. Every
+unequal count is a mismatch. The optional `prompt_parity` summary records the
+number compared, mismatch count and signed delta range. For mismatches the
+report-root file `prompt_parity_mismatches.jsonl` lists each UUID, conversation,
+turn, expected count, reported count and delta.
+
+Missing references or usable final usage, duplicate records, failed or skipped
+requests, an unreadable event log, nonblank malformed records, or an interrupted
+or incomplete run prevent a pass. Failed or skipped turns have a separate count.
+Blank lines are ignored. A known mismatch takes precedence over missing
+coverage. Server usage must have usable prompt and completion counts under the
+shared usage rules. Configurations with strict checking require a performance
+phase, unsalted prompts, and a server that can return prompt usage. Streaming
+OpenAI requests must request usage. Salt changes the prompt after the reference
+was recorded. TEST04 audit phases disable parity. In the ordinary benchmark,
+interruption, timeout and incomplete-run errors take precedence over the strict
+parity exit (code 4); a failing main benchmark stops before subsequent audit
+phases.
+
+Warn mode records the outcome and continues. Strict mode fails after writing the
+report for a mismatch or unverified result. The check uses no tokenizer. Dataset
+authors should document the model, tokenizer revision and template used to
+produce their recorded counts.
