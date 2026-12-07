@@ -558,8 +558,8 @@ def test_resolve_git_sha_uses_env_for_installed_package(monkeypatch):
     assert version_mod.resolve_git_sha() == ("def5678", "env")
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
+# A bind-mounted checkout whose ``.git`` points outside the mount.
+_UNREADABLE_GIT = pytest.mark.parametrize(
     "make_git",
     [
         lambda git: git.write_text("gitdir: /nonexistent/.git/worktrees/x\n"),
@@ -567,18 +567,27 @@ def test_resolve_git_sha_uses_env_for_installed_package(monkeypatch):
     ],
     ids=["gitfile-outside-mount", "dangling-symlink"],
 )
+
+
+def _unreadable_checkout(tmp_path: Path, monkeypatch, make_git) -> Path:
+    """A source layout whose ``.git`` git can't read, set as the source root."""
+    root = tmp_path / "mnt"
+    (root / "src" / "inference_endpoint").mkdir(parents=True)
+    make_git(root / ".git")
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", root.resolve())
+    return root
+
+
+@pytest.mark.unit
+@_UNREADABLE_GIT
 def test_unreadable_checkout_reports_none_not_env(
     tmp_path, monkeypatch, caplog, make_git
 ):
     """A checkout git can't read reports no SHA; the env SHA describes other code.
 
-    Models a bind-mounted checkout whose ``.git`` points outside the mount: the
-    image's ENDPOINTS_GIT_SHA names the image's commit, not this tree's.
+    The image's ENDPOINTS_GIT_SHA names the image's commit, not this tree's.
     """
-    root = tmp_path / "mnt"
-    (root / "src" / "inference_endpoint").mkdir(parents=True)
-    make_git(root / ".git")
-    monkeypatch.setattr(version_mod, "_REPO_ROOT", root.resolve())
+    root = _unreadable_checkout(tmp_path, monkeypatch, make_git)
     monkeypatch.setenv("ENDPOINTS_GIT_SHA", "def5678")
 
     with caplog.at_level("WARNING", logger=version_mod.__name__):
@@ -720,6 +729,35 @@ def test_version_falls_back_to_metadata_outside_source_layout(monkeypatch):
     monkeypatch.setattr(version_mod, "_REPO_ROOT", None)
     assert version_mod.get_git_version() is None
     assert version_mod.get_version() == __version__
+
+
+@pytest.mark.unit
+def test_source_tree_without_git_reports_metadata_version(tmp_path, monkeypatch):
+    """A source layout with no .git (an image's COPY of src/) is the installed build."""
+    root = tmp_path / "image"
+    (root / "src" / "inference_endpoint").mkdir(parents=True)
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", root.resolve())
+    assert version_mod.get_version() == __version__
+    assert version_mod.get_version_info()["version"] == __version__
+
+
+@pytest.mark.unit
+@_UNREADABLE_GIT
+def test_unreadable_checkout_reports_unknown_version(tmp_path, monkeypatch, make_git):
+    """The install metadata describes the image's build, not the mounted checkout."""
+    _unreadable_checkout(tmp_path, monkeypatch, make_git)
+    assert version_mod.get_version() == "0+unknown"
+    assert version_mod.get_version_info()["version"] == "0+unknown"
+
+
+@pytest.mark.unit
+def test_checkout_with_malformed_describe_reports_unknown_version(
+    monkeypatch, tmp_path
+):
+    _live_repo(monkeypatch, tmp_path)
+    monkeypatch.setattr(version_mod, "_git_output", lambda *args: "not-a-describe")
+    assert version_mod.get_git_version() is None
+    assert version_mod.get_version() == "0+unknown"
 
 
 @pytest.mark.unit

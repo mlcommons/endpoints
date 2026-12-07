@@ -39,8 +39,9 @@ logger = logging.getLogger(__name__)
 RELEASE_TAG_MATCH = "v[0-9]*"
 RELEASE_TAG_EXCLUDE = "v*[!0-9.]*"
 
-# Base version of a checkout with no release tag, as setuptools-scm computes it:
-# the pyproject `fallback_version`, whose local segment stays in the result.
+# The pyproject `fallback_version`. It is the version of a checkout whose
+# version git can't determine, and the base setuptools-scm counts from in a
+# checkout with no release tag (its local segment stays in the result).
 UNTAGGED_BASE_VERSION = "0+unknown"
 
 _DESCRIBE_RE = re.compile(r"(?P<tag>.+)-(?P<distance>\d+)-g(?P<sha>[0-9a-f]{40,64})")
@@ -376,23 +377,32 @@ def _process_git_sha() -> tuple[str | None, str]:
 
 @functools.cache
 def _process_version() -> str:
-    return get_git_version() or __version__
+    live_version = get_git_version()
+    if live_version is not None:
+        return live_version
+    # The install metadata describes whichever build installed the package (in
+    # the dev image, the image's own), not a checkout git can't read.
+    return UNTAGGED_BASE_VERSION if _in_git_checkout() else __version__
 
 
 def get_version() -> str:
-    """Version of the running code: live from git in a source checkout, else the
-    installed metadata. Resolved once per process."""
+    """Version of the running code, resolved once per process.
+
+    Live from git in a source checkout; ``UNTAGGED_BASE_VERSION`` (``0+unknown``)
+    for a checkout git can't read or describe; the installed metadata outside a
+    checkout.
+    """
     return _process_version()
 
 
 def get_version_info() -> dict[str, str | None]:
     """Get version and git provenance information.
 
-    The SHA is resolved once per process, on the first call (``setup_benchmark``
-    makes it before the run starts), so every report the process writes
-    describes the checkout as it was at setup rather than whenever a report is
-    built. Subprocesses started later (e.g. audit-phase services) import
-    whatever the checkout holds then.
+    The version and SHA are each resolved once per process, on the first call
+    (``setup_benchmark`` makes it before the run starts), so every report the
+    process writes describes the checkout as it was at setup rather than
+    whenever a report is built. Subprocesses started later (e.g. audit-phase
+    services) import whatever the checkout holds then.
 
     Returns:
         Dictionary with 'version', 'git_sha', and 'git_sha_source' keys.
