@@ -184,10 +184,9 @@ def test_tree_without_git_reports_unknown_with_same_files(build_tree, tmp_path):
     assert wheel_names(plain) == wheel_names(with_git)
 
 
-@pytest.mark.parametrize("ref", [TAG, LAUNCH], ids=["tag", "past-tag"])
-def test_live_version_matches_setuptools_scm(build_tree, monkeypatch, ref):
-    git("checkout", "-q", "--detach", ref, cwd=build_tree)
-    expected = subprocess.run(
+def scm_version(tree: Path) -> str:
+    """The version the pinned setuptools-scm computes for ``tree``."""
+    return subprocess.run(
         [
             "uvx",
             "--from",
@@ -198,11 +197,33 @@ def test_live_version_matches_setuptools_scm(build_tree, monkeypatch, ref):
             "-m",
             "setuptools_scm",
         ],
-        cwd=build_tree,
+        cwd=tree,
         env=hermetic_git_env(),
         capture_output=True,
         text=True,
         check=True,
     ).stdout.strip()
+
+
+@pytest.mark.parametrize("ref", [TAG, LAUNCH], ids=["tag", "past-tag"])
+def test_live_version_matches_setuptools_scm(build_tree, monkeypatch, ref):
+    git("checkout", "-q", "--detach", ref, cwd=build_tree)
     monkeypatch.setattr(version_mod, "_REPO_ROOT", build_tree.resolve())
-    assert version_mod.get_git_version() == expected
+    assert version_mod.get_git_version() == scm_version(build_tree)
+
+
+@pytest.mark.parametrize("dirty", [False, True], ids=["clean", "dirty"])
+def test_live_version_matches_setuptools_scm_without_tags(tmp_path, monkeypatch, dirty):
+    tree = tmp_path / "untagged"
+    source = tree / "src/inference_endpoint/mod.py"
+    source.parent.mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "pyproject.toml", tree / "pyproject.toml")
+    source.write_text("x = 1\n")
+    git("init", "-q", "-b", "main", cwd=tree)
+    git("add", "-A", cwd=tree)
+    git("commit", "-q", "-m", "init", cwd=tree)
+    git("commit", "-q", "--allow-empty", "-m", "second", cwd=tree)
+    if dirty:
+        source.write_text("x = 2\n")
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", tree.resolve())
+    assert version_mod.get_git_version() == scm_version(tree)

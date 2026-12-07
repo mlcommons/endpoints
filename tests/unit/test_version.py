@@ -650,7 +650,8 @@ _SRC_FILE = "src/inference_endpoint/mod.py"
         ("2026.12.0.0", 3, True, "2026.12.0.1.dev3+ga83b4697e.d20261207"),
         ("2026.12.0.0", 0, True, "2026.12.0.1.dev0+ga83b4697e.d20261207"),
         ("0.5", 94, False, "0.6.dev94+ga83b4697e"),
-        ("0.0", 1, False, "0.1.dev1+ga83b4697e"),
+        ("0+unknown", 1, False, "1.dev1+unknown.ga83b4697e"),
+        ("0+unknown", 1, True, "1.dev1+unknown.ga83b4697e.d20261207"),
     ],
 )
 def test_dev_version_matches_setuptools_scm_rules(tag, distance, dirty, expected):
@@ -698,7 +699,9 @@ def test_live_version_ignores_launch_tag(monkeypatch, tmp_path):
 def test_live_version_without_tags(monkeypatch, tmp_path):
     repo = _live_repo(monkeypatch, tmp_path)
     _empty_commit(repo, 2)
-    assert re.fullmatch(r"0\.1\.dev3\+g[0-9a-f]{9}", version_mod.get_git_version())
+    assert re.fullmatch(
+        r"1\.dev3\+unknown\.g[0-9a-f]{9}", version_mod.get_git_version()
+    )
 
 
 @pytest.mark.unit
@@ -717,6 +720,13 @@ def test_version_falls_back_to_metadata_outside_source_layout(monkeypatch):
     monkeypatch.setattr(version_mod, "_REPO_ROOT", None)
     assert version_mod.get_git_version() is None
     assert version_mod.get_version() == __version__
+
+
+@pytest.mark.unit
+def test_untagged_base_matches_pyproject():
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    scm = tomllib.loads(pyproject.read_text())["tool"]["setuptools_scm"]
+    assert version_mod.UNTAGGED_BASE_VERSION == scm["fallback_version"]
 
 
 @pytest.mark.unit

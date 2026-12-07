@@ -39,6 +39,10 @@ logger = logging.getLogger(__name__)
 RELEASE_TAG_MATCH = "v[0-9]*"
 RELEASE_TAG_EXCLUDE = "v*[!0-9.]*"
 
+# Base version of a checkout with no release tag, as setuptools-scm computes it:
+# the pyproject `fallback_version`, whose local segment stays in the result.
+UNTAGGED_BASE_VERSION = "0+unknown"
+
 _DESCRIBE_RE = re.compile(r"(?P<tag>.+)-(?P<distance>\d+)-g(?P<sha>[0-9a-f]{40,64})")
 
 # Attestation for code running outside a git checkout, e.g. a container image
@@ -220,11 +224,13 @@ def _dev_version(
     bumped and ``.dev<distance>+g<sha9>`` appended, plus ``.d<YYYYMMDD>`` when the
     tree is dirty.
     """
-    numbers = [int(part) for part in tag_version.split(".")]
+    base, _, local = tag_version.partition("+")
+    numbers = [int(part) for part in base.split(".")]
     if distance == 0 and not dirty:
         return ".".join(map(str, numbers))
     numbers[-1] += 1
-    version = f"{'.'.join(map(str, numbers))}.dev{distance}+g{sha[:9]}"
+    local_prefix = f"{local}." if local else ""
+    version = f"{'.'.join(map(str, numbers))}.dev{distance}+{local_prefix}g{sha[:9]}"
     return f"{version}.d{today:%Y%m%d}" if dirty else version
 
 
@@ -250,7 +256,8 @@ def get_git_version() -> str | None:
 
     Applies the setuptools-scm rule (``_dev_version``) to the nearest release
     tag, so it never lags behind the checkout like install-time metadata does.
-    A checkout with no release tag reports as ``0.0`` plus the commit count.
+    A checkout with no release tag starts from ``UNTAGGED_BASE_VERSION`` plus the
+    commit count.
 
     Returns:
         The version string; or None when ``get_git_sha`` can't resolve (not a
@@ -280,7 +287,7 @@ def get_git_version() -> str | None:
         head = _git_output("rev-parse", "HEAD")
         if count is None or head is None or not count.isdigit():
             return None
-        tag, distance, full_sha = "0.0", int(count), head
+        tag, distance, full_sha = UNTAGGED_BASE_VERSION, int(count), head
     try:
         return _dev_version(
             tag.removeprefix("v"),
