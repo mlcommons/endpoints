@@ -288,7 +288,10 @@ Pushing a `v*` tag runs `.github/workflows/release.yml`. It builds, then
 and commit, that the tag sits on `origin/main` (`.0`) or the cohort branch
 (`.F`), and that the cohort numbering is consistent. It smoke-tests the wheel
 and uploads the `dist` artifact. It then publishes the image, tagged with the
-tag name (for example `ghcr.io/mlcommons/endpoints:v2026.12.0.0`).
+tag name (for example `ghcr.io/mlcommons/endpoints:v2026.12.0.0`). If the image
+job fails because the commit's `:<sha>` image already exists (e.g. `main`'s tip
+was published by hand before tagging), re-run it by dispatching
+`publish-image.yml` with `ref=<tag>` and `force=true`.
 
 How the version is reported (`inference-endpoint --version`):
 

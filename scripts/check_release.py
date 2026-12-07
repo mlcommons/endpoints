@@ -57,6 +57,8 @@ def _version_assignments(source: str) -> dict[str, object]:
         try:
             value = ast.literal_eval(node.value)
         except ValueError:
+            # Not a literal (e.g. a computed value), so there is no fixed value
+            # to record; a checked name left out of the result fails _check_dist.
             continue
         for target in node.targets:
             if isinstance(target, ast.Name):

@@ -1,4 +1,5 @@
-# Manually-triggered build+push of the endpoints client image to GHCR.
+# Build+push of the endpoints client image to GHCR, run by hand or called by
+# release.yml (workflow_call) for a pushed release tag.
 #
 # Run it from the Actions tab ("Run workflow"): pick the branch/tag in the UI (that
 # selection is github.sha), or type an explicit SHA/branch/tag in the `ref` input.

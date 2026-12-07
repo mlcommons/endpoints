@@ -300,15 +300,42 @@ def main(argv: list[str] | None = None) -> int:
         ".F tag (on a release/YYYY-MM-CN branch). Never pushes."
     )
     parser.add_argument(
-        "--repo", type=Path, default=Path(__file__).resolve().parents[1]
+        "--repo",
+        type=Path,
+        default=Path(__file__).resolve().parents[1],
+        help="repository to tag (default: the one holding this script)",
     )
-    parser.add_argument("--cohort", type=Cohort.parse, metavar="YYYY-MM-CN")
     parser.add_argument(
-        "--today", type=datetime.date.fromisoformat, metavar="YYYY-MM-DD"
+        "--cohort",
+        type=Cohort.parse,
+        metavar="YYYY-MM-CN",
+        help="cohort to start on main (default: the cohort of --today)",
     )
-    parser.add_argument("--remote", default="origin", metavar="NAME")
-    parser.add_argument("--allow-merged-release", action="store_true")
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--today",
+        type=datetime.date.fromisoformat,
+        metavar="YYYY-MM-DD",
+        help="date whose cohort a run on main starts (default: today in "
+        "America/Los_Angeles)",
+    )
+    parser.add_argument(
+        "--remote",
+        default="origin",
+        metavar="NAME",
+        help="remote whose refs/remotes/NAME/<branch> HEAD must equal, and the "
+        "one the printed push command names (default: origin)",
+    )
+    parser.add_argument(
+        "--allow-merged-release",
+        action="store_true",
+        help="tag a new cohort on main even though a release branch was merged "
+        "into it",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show the tag (and branch) a run would create, without creating them",
+    )
     args = parser.parse_args(argv)
 
     try:
