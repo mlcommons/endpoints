@@ -213,3 +213,4 @@ CLAUDE.local.md
 # Generated dataset cache (created by Dataset.get_dataloader())
 dataset_cache/
 .agents/devdocs/
+src/inference_endpoint/_version.py

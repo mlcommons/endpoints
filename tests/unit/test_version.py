@@ -15,6 +15,7 @@
 
 """Tests for version utilities."""
 
+import importlib.metadata
 import os
 import shutil
 import subprocess
@@ -23,6 +24,8 @@ from pathlib import Path
 import pytest
 from inference_endpoint import __version__
 from inference_endpoint.utils import version as version_mod
+
+from tests.test_helpers import git
 
 # Fixed mtime for files committed by _commit_tree. Keeping it well before the
 # index write means no entry is "racily clean", so git trusts the index stat data.
@@ -36,49 +39,19 @@ def _fresh_process_provenance():
     version_mod._process_git_sha.cache_clear()
 
 
-def _hermetic_git_env() -> dict[str, str]:
-    """Env for git calls that build throwaway repos.
-
-    Drops every ambient ``GIT_*`` variable (a stray ``GIT_DIR`` would redirect
-    commits into a foreign repo) and the user's global/system config (commit
-    signing, hooks, templates), and supplies an identity.
-    """
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_AUTHOR_NAME="t",
-        GIT_AUTHOR_EMAIL="t@t.co",
-        GIT_COMMITTER_NAME="t",
-        GIT_COMMITTER_EMAIL="t@t.co",
-    )
-    return env
-
-
-def _git(*args: str, cwd: Path) -> str:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        env=_hermetic_git_env(),
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-
-
 def _commit_tree(repo: Path, files: dict[str, str], *add_flags: str) -> Path:
     """Create a repo at ``repo`` holding ``files`` in one commit."""
     if shutil.which("git") is None:
         pytest.skip("git not available")
     repo.mkdir(parents=True)
-    _git("init", "-q", cwd=repo)
+    git("init", "-q", cwd=repo)
     for rel, content in files.items():
         path = repo / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
         os.utime(path, (_PAST_MTIME, _PAST_MTIME))
-    _git(*add_flags, "add", "-A", cwd=repo)
-    _git("commit", "-q", "-m", "init", cwd=repo)
+    git(*add_flags, "add", "-A", cwd=repo)
+    git("commit", "-q", "-m", "init", cwd=repo)
     return repo
 
 
@@ -322,7 +295,7 @@ def test_get_git_sha_is_endpoints_repo_not_cwd(tmp_path, monkeypatch):
     """Launching from an unrelated repo must not record that repo's SHA."""
     expected = _real_checkout_sha()
     other = _commit_tree(tmp_path / "other_repo", {"f.txt": "unrelated\n"})
-    other_sha = _git("rev-parse", "--short=7", "HEAD", cwd=other)
+    other_sha = git("rev-parse", "--short=7", "HEAD", cwd=other)
     assert other_sha != expected
 
     monkeypatch.chdir(other)
@@ -384,7 +357,7 @@ def test_get_git_sha_ignores_stray_git_dir(tmp_path, monkeypatch):
     """
     our_sha = _real_checkout_sha()
     foreign = _commit_tree(tmp_path / "foreign", {"f.txt": "foreign\n"})
-    foreign_sha = _git("rev-parse", "--short=7", "HEAD", cwd=foreign)
+    foreign_sha = git("rev-parse", "--short=7", "HEAD", cwd=foreign)
     assert foreign_sha != our_sha
 
     monkeypatch.setenv("GIT_DIR", str(foreign / ".git"))
@@ -637,3 +610,8 @@ def test_resolve_repo_root_in_source_layout(monkeypatch):
 def test_resolve_repo_root_none_outside_source_layout(monkeypatch, module_path):
     monkeypatch.setattr(version_mod, "__file__", module_path)
     assert version_mod._resolve_repo_root() is None
+
+
+@pytest.mark.unit
+def test_version_is_installed_metadata():
+    assert __version__ == importlib.metadata.version("inference-endpoint")

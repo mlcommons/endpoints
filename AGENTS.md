@@ -635,10 +635,12 @@ the marker — it's not a valid argument.
 
 **Test helpers** (`tests/test_helpers.py`): `parse_sse_frames` (SSE `data:`
 frames from raw, chunked or decoded bytes), `make_report` (a complete `Report`
-with field overrides) and `DEFAULT_SOURCE` (the schema's primary basis; tests
-that depend on the basis parametrize over `TokenCountSource` or use
-`DEFAULT_SOURCE` and `DEFAULT_SOURCE.other`, and only `test_schema.py` pins the
-literal default). Stub-server usage contract tests: the echo server in
+with field overrides), `hermetic_git_env()` and `git(*args, cwd)` (git calls
+that ignore ambient `GIT_*` variables and user config, for throwaway repos) and
+`DEFAULT_SOURCE` (the schema's primary basis; tests that depend on the basis
+parametrize over `TokenCountSource` or use `DEFAULT_SOURCE` and
+`DEFAULT_SOURCE.other`, and only `test_schema.py` pins the literal default).
+Stub-server usage contract tests: the echo server in
 `tests/unit/testing/test_echo_server_usage.py`, the max- and variable-throughput
 servers in `tests/unit/testing/test_stub_servers.py` (the variable one also over
 a socket in `tests/integration/test_variable_server_usage.py`).
