@@ -131,9 +131,19 @@ def hermetic_process_env(monkeypatch):
     monkeypatch.setattr(os, "environ", hermetic_git_env())
 
 
+def push_all(repo: Path) -> None:
+    git("push", "origin", "--all", cwd=repo)
+
+
 @pytest.fixture
 def repo(tmp_path) -> Path:
-    return make_repo(tmp_path / "repo")
+    """A repo whose ``origin`` (a bare repo) holds its ``main``."""
+    path = make_repo(tmp_path / "repo")
+    origin = tmp_path / "origin.git"
+    git("init", "--bare", "-b", "main", str(origin), cwd=tmp_path)
+    git("remote", "add", "origin", str(origin), cwd=path)
+    push_all(path)
+    return path
 
 
 def run(repo: Path, today: str = "2026-12-06", *argv: str) -> int:
@@ -175,6 +185,7 @@ def test_later_release_on_cohort_branch(repo, capsys):
     assert run(repo) == 0
     git("checkout", "release/2026-12-C0", cwd=repo)
     commit(repo, "fix1")
+    push_all(repo)
     capsys.readouterr()
     assert run(repo) == 0
     assert capsys.readouterr().out.splitlines() == [
@@ -189,6 +200,7 @@ def test_later_release_on_cohort_branch(repo, capsys):
     )
     assert git("branch", "--format=%(refname)", cwd=repo).count("release/") == 1
     commit(repo, "fix2")
+    push_all(repo)
     assert run(repo) == 0
     assert git("cat-file", "-t", "v2026.12.0.2", cwd=repo) == "tag"
 
@@ -196,9 +208,11 @@ def test_later_release_on_cohort_branch(repo, capsys):
 def test_earlier_cohort_branch_still_releases(repo):
     assert run(repo) == 0
     commit(repo, "more")
+    push_all(repo)
     assert run(repo, "2026-12-20") == 0
     git("checkout", "release/2026-12-C0", cwd=repo)
     commit(repo, "fix")
+    push_all(repo)
     assert run(repo, "2026-12-20") == 0
     assert git("cat-file", "-t", "v2026.12.0.1", cwd=repo) == "tag"
 
@@ -214,27 +228,55 @@ def detach_head(repo):
 
 
 def behind_upstream(repo):
-    origin = repo.parent / "origin.git"
-    git("init", "--bare", "-b", "main", str(origin), cwd=repo)
-    git("remote", "add", "origin", str(origin), cwd=repo)
-    git("push", "-u", "origin", "main", cwd=repo)
     other = repo.parent / "other-clone"
-    git("clone", str(origin), str(other), cwd=repo.parent)
+    git("clone", str(repo.parent / "origin.git"), str(other), cwd=repo.parent)
     commit(other, "upstream-only")
     git("push", "origin", "main", cwd=other)
     git("fetch", "origin", cwd=repo)
     return []
 
 
+def ahead_of_remote(repo):
+    commit(repo, "unpushed")
+    return []
+
+
+def branch_missing_on_remote(repo):
+    git("remote", "remove", "origin", cwd=repo)
+    return []
+
+
+def stale_release_branch(repo):
+    """Another clone pushed a fix to the release branch; this one is stale."""
+    assert rt.main(["--repo", str(repo), "--today", "2026-12-06"]) == 0
+    push_all(repo)
+    other = repo.parent / "other-clone"
+    git("clone", str(repo.parent / "origin.git"), str(other), cwd=repo.parent)
+    git("checkout", "release/2026-12-C0", cwd=other)
+    commit(other, "remote-fix")
+    git("push", "origin", "release/2026-12-C0", cwd=other)
+    git("fetch", "origin", cwd=repo)
+    git("checkout", "release/2026-12-C0", cwd=repo)
+    commit(repo, "local-fix")
+    return []
+
+
+def branch_already_exists(repo):
+    git("branch", "release/2026-12-C1", cwd=repo)
+    return []
+
+
 def cohort_already_tagged(repo):
     git("tag", "-a", "v2026.12.1.0", "-m", "x", cwd=repo)
     commit(repo, "later")
+    push_all(repo)
     return []
 
 
 def older_than_tagged_cohort(repo):
     git("tag", "-a", "v2027.1.0.0", "-m", "x", cwd=repo)
     commit(repo, "later")
+    push_all(repo)
     return []
 
 
@@ -246,6 +288,7 @@ def head_already_tagged(repo):
 def fix_tag_merged_into_main(repo):
     git("tag", "-a", "v2026.12.0.1", "-m", "x", cwd=repo)
     commit(repo, "later")
+    push_all(repo)
     return []
 
 
@@ -258,14 +301,17 @@ def cohort_flag_on_branch(repo):
 
 def branch_without_dot_zero(repo):
     git("checkout", "-b", "release/2026-12-C0", cwd=repo)
+    push_all(repo)
     return []
 
 
 def branch_not_from_dot_zero(repo):
     commit(repo, "later")
+    push_all(repo)
     git("tag", "-a", "v2026.12.0.0", "-m", "x", cwd=repo)
     git("checkout", "-b", "release/2026-12-C0", "HEAD~1", cwd=repo)
     commit(repo, "fix")
+    push_all(repo)
     return []
 
 
@@ -275,6 +321,10 @@ def branch_not_from_dot_zero(repo):
         (dirty_tracked_file, "uncommitted"),
         (detach_head, "main or a release/"),
         (behind_upstream, "behind"),
+        (ahead_of_remote, "ahead"),
+        (branch_missing_on_remote, "not on origin"),
+        (stale_release_branch, "ahead"),
+        (branch_already_exists, "already exists"),
         (cohort_already_tagged, "already has"),
         (older_than_tagged_cohort, "not newer"),
         (head_already_tagged, "already carries"),
@@ -299,3 +349,35 @@ def test_ignores_stray_git_location_env(repo, tmp_path, monkeypatch):
     assert run(repo) == 0
     assert git("tag", cwd=other) == ""
     assert git("tag", cwd=repo) == "v2026.12.0.0"
+
+
+def test_allow_merged_release_overrides_cherry_pick_refusal(repo):
+    fix_tag_merged_into_main(repo)
+    push_all(repo)
+    assert run(repo, "2026-12-20") == 1
+    assert run(repo, "2026-12-20", "--allow-merged-release") == 0
+    assert git("cat-file", "-t", "v2026.12.1.0", cwd=repo) == "tag"
+    assert git("rev-parse", "release/2026-12-C1", cwd=repo)
+
+
+def test_remote_flag_names_the_remote(repo, capsys):
+    git("remote", "rename", "origin", "upstream", cwd=repo)
+    assert run(repo, "2026-12-06", "--remote", "upstream") == 0
+    assert "push: git push upstream v2026.12.0.0 release/2026-12-C0" in (
+        capsys.readouterr().out
+    )
+
+
+def test_branch_failure_rolls_back_the_tag(repo, monkeypatch):
+    plan = rt.plan_release(repo, today=date(2026, 12, 6))
+    real_git = rt.git
+
+    def failing_git(repo_path, *args):
+        if args[0] == "branch":
+            raise rt.ReleaseError("branch creation failed")
+        return real_git(repo_path, *args)
+
+    monkeypatch.setattr(rt, "git", failing_git)
+    with pytest.raises(rt.ReleaseError, match="branch creation failed"):
+        rt.create_release(repo, plan)
+    assert git("tag", cwd=repo) == ""

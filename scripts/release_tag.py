@@ -20,7 +20,10 @@ Stdlib only (usable before ``uv sync``): map a Pacific-time date to its cohort,
 build and parse ``vYYYY.M.<C idx>.<release>`` tags, and number the next release
 of a cohort. Run on ``main`` it creates a new cohort's ``.0`` tag and
 ``release/YYYY-MM-CN`` branch; run on a cohort branch it creates the next
-``.F`` tag. It refuses anything CI would reject and never pushes.
+``.F`` tag. It refuses a dirty tree, a branch whose HEAD is not exactly the
+tip of ``<remote>/<branch>`` as of the last fetch (CI only accepts tags on
+commits that are on that branch), and tag numbering that would break the
+cohort rules. It never pushes.
 """
 
 from __future__ import annotations
@@ -173,14 +176,33 @@ def _tags(repo: Path, *args: str) -> list[str]:
     return git(repo, "tag", *args).splitlines()
 
 
-def _behind_upstream(repo: Path) -> bool:
-    if _run_git(repo, "rev-parse", "--abbrev-ref", "@{upstream}").returncode != 0:
-        return False  # no upstream configured: nothing to be behind
-    return int(git(repo, "rev-list", "--count", "HEAD..@{upstream}")) > 0
+def _require_at_remote_tip(repo: Path, remote: str, branch: str) -> None:
+    ref = f"refs/remotes/{remote}/{branch}"
+    if _run_git(repo, "rev-parse", "--verify", "--quiet", ref).returncode != 0:
+        raise ReleaseError(
+            f"{branch} is not on {remote} as of the last fetch; push it, or run "
+            f"`git fetch {remote}`"
+        )
+    if git(repo, "rev-parse", "HEAD") == git(repo, "rev-parse", ref):
+        return
+    if _run_git(repo, "merge-base", "--is-ancestor", "HEAD", ref).returncode == 0:
+        raise ReleaseError(
+            f"{branch} is behind {remote}/{branch}; fetch and fast-forward first"
+        )
+    raise ReleaseError(
+        f"{branch} is ahead of (or has diverged from) {remote}/{branch}; push or "
+        "merge through a PR first, because CI only accepts tags on commits that "
+        f"are on {remote}/{branch}"
+    )
 
 
 def plan_release(
-    repo: Path, *, today: datetime.date, cohort: Cohort | None = None
+    repo: Path,
+    *,
+    today: datetime.date,
+    cohort: Cohort | None = None,
+    remote: str = "origin",
+    allow_merged_release: bool = False,
 ) -> ReleasePlan:
     """Work out the next tag, refusing anything CI would reject."""
     if git(repo, "status", "--porcelain", "--untracked-files=no"):
@@ -198,8 +220,7 @@ def plan_release(
         raise ReleaseError(
             "--cohort only applies on main; a cohort branch fixes its own cohort"
         )
-    if _behind_upstream(repo):
-        raise ReleaseError(f"{branch_name} is behind its upstream; pull first")
+    _require_at_remote_tip(repo, remote, branch_name)
 
     new_cohort = branch_cohort is None
     target = cohort or branch_cohort or cohort_for(today)
@@ -209,6 +230,13 @@ def plan_release(
     if new_cohort:
         if target.tag(0) in all_tags:
             raise ReleaseError(f"cohort {target} already has a .0 tag")
+        if (
+            _run_git(
+                repo, "show-ref", "--verify", "--quiet", f"refs/heads/{target.branch}"
+            ).returncode
+            == 0
+        ):
+            raise ReleaseError(f"branch {target.branch} already exists")
         tagged = [p[0] for t in all_tags if (p := parse_calver_tag(t))]
         if tagged and target <= max(tagged):
             raise ReleaseError(
@@ -220,10 +248,11 @@ def plan_release(
             for t in _tags(repo, "--merged", "HEAD")
             if (p := parse_calver_tag(t)) and p[1] >= 1
         ]
-        if merged_fixes:
+        if merged_fixes and not allow_merged_release:
             raise ReleaseError(
-                f"{merged_fixes[0]} is reachable from HEAD; a release-branch fix "
-                "was merged or cherry-pick'd into main by mistake"
+                f"{merged_fixes[0]} is reachable from HEAD: a release branch was "
+                "merged into main. Fixes reach main by cherry-pick, not by merge. "
+                "Pass --allow-merged-release to tag anyway once that is understood"
             )
     else:
         zero = target.tag(0)
@@ -258,7 +287,11 @@ def create_release(repo: Path, plan: ReleasePlan) -> None:
     )
     git(repo, "tag", "-a", plan.tag, plan.commit, "-m", message)
     if plan.release == 0 and plan.branch is not None:
-        git(repo, "branch", plan.branch, plan.commit)
+        try:
+            git(repo, "branch", plan.branch, plan.commit)
+        except ReleaseError:
+            git(repo, "tag", "-d", plan.tag)  # leave no tag without its branch
+            raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -273,12 +306,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--today", type=datetime.date.fromisoformat, metavar="YYYY-MM-DD"
     )
+    parser.add_argument("--remote", default="origin", metavar="NAME")
+    parser.add_argument("--allow-merged-release", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
     try:
         plan = plan_release(
-            args.repo, today=args.today or pacific_today(), cohort=args.cohort
+            args.repo,
+            today=args.today or pacific_today(),
+            cohort=args.cohort,
+            remote=args.remote,
+            allow_merged_release=args.allow_merged_release,
         )
         if not args.dry_run:
             create_release(args.repo, plan)
@@ -291,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"branch: {plan.branch}")
     print(f"version: {plan.tag.removeprefix('v')}")
     refs = " ".join([plan.tag, *([plan.branch] if plan.branch else [])])
-    print(f"push: git push origin {refs}")
+    print(f"push: git push {args.remote} {refs}")
     return 0
 
 
