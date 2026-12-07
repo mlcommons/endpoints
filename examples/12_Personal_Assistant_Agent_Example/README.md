@@ -1,0 +1,215 @@
+# Personal assistant agent example: MiniMax-M3.1-Flash on OSWorld (CUA-Lite)
+
+One benchmark run measures the server's performance and then, back to back on
+the same server, how well the model completes OSWorld computer-use tasks. The
+OSWorld part is run by the CUA-Lite service
+([`src/inference_endpoint/evaluation/cua_lite_service/`](../../src/inference_endpoint/evaluation/cua_lite_service/README.md)):
+CUA-Lite's `lite.osworld` env, its MiniMax-M3.1 agent and the OSWorld
+evaluators, one unprivileged desktop container per task on a CPU node (x86_64 or
+aarch64).
+
+| File                    | What                                                                                                       |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `minimax_osworld.yaml`  | Performance phase on a prompt JSONL, then the 216-task `cua_lite_osworld_216` eval (`--mode both` / `acc`) |
+| `serve_minimax_vllm.sh` | MiniMax-M3.1-Flash on vLLM (vLLM defaults, tool-call and reasoning parsers, DSpark, image input)           |
+
+## Task set
+
+`cua_lite_osworld_216` is the task list, run at 100 steps per task: OSWorld
+tasks whose score depends neither on the open internet nor on the desktop's CPU
+architecture, and that the agent finishes within 100 steps. It is CUA-Lite's 328
+scored `lite.osworld` tasks minus 49 that reach a live website at setup or
+grading, minus 4 whose results split between x86_64 and arm64 desktops, minus 59
+that hit the 100-step limit in at least 15 of 30 x86_64 passes (10 passes each
+with NVFP4, FP8 and BF16 KV caches). In those passes the 59 ran out of steps in
+78% of their episodes, and dropping them cut a pass from 53-55 min to about 33
+min. The split is clean: every dropped task hit the limit in 15 or more of the
+30 passes, every kept task in 14 or fewer.
+
+The dataset file's `method` text has the details, and
+`cua_lite_osworld_216.json` lists the 59 under `excluded`. CUA-Lite ships the
+same set as `lite/gym/envs/lite/osworld/data/eval_216.prompt_data.parquet`.
+
+## Requirements
+
+- **GPU node** for the model server: 4 GPUs that hold the MiniMax-M3.1-Flash
+  checkpoint (about 240 GB of weights) and run the vLLM image with MiniMax-M3.1
+  support (`vllm/vllm-openai:minimax-m31-flash`, vLLM 0.33 or later), and Docker
+  with GPU access.
+- **CPU node** for the desktops: another node, or the GPU node itself. The
+  desktops are unprivileged Enroot containers that the service starts, so they
+  need no Docker daemon and no root. The node needs:
+  - `enroot`, `nsenter`, `mksquashfs` and `slirp4netns`, or its static release
+    binary (see below);
+  - a `/dev/net/tun` its user can open;
+  - outbound HTTPS, because task setup downloads the tasks' files;
+  - for 32 desktops, about 48 cores and 180 GB of memory.
+- **A shared work directory** `W` on both nodes, built once as below.
+- **Fast storage for the checkpoint.** Keep `MODEL_DIR` on node-local disk or a
+  fast filesystem. In one test, vLLM loaded the weights in 34 s from local disk,
+  but took almost 4 hours from a slow NFS mount. Step 2 also copies the 5.5 GB
+  desktop image out of `W`.
+
+## Build the CUA-Lite service and its desktop image (once)
+
+The service runs on the CPU node's host, not in a container: it starts one
+desktop container per task. It needs this checkout with the service's venv, a
+CUA-Lite checkout at the pinned commit with its `lite.osworld` env provisioned,
+and the desktop image as an Enroot squashfs. Run these on a node of the CPU
+node's architecture, with [uv](https://docs.astral.sh/uv/) installed and the
+caches (`UV_CACHE_DIR`, `XDG_CACHE_HOME`, `TMPDIR`) on a filesystem with a few
+tens of GB free:
+
+```bash
+W=/shared/cua-lite; mkdir -p "$W"/{bin,hf_home,images,perf,runs}
+
+# Only if the CPU node has no slirp4netns: its static release binary
+# (slirp4netns-aarch64 on aarch64), checked against the release's SHA256SUMS
+R=https://github.com/rootless-containers/slirp4netns/releases/download/v1.3.1
+(cd "$W/bin" && curl -fLO "$R/slirp4netns-x86_64" && curl -fLO "$R/SHA256SUMS" &&
+  grep ' slirp4netns-x86_64$' SHA256SUMS | sha256sum -c - &&
+  mv slirp4netns-x86_64 slirp4netns && chmod +x slirp4netns)
+
+# This checkout, its venv and the service's venv
+git clone -b feat/cua-lite-osworld-eval https://github.com/CentML/mlperf-endpoints "$W/endpoints"
+EP=$W/endpoints; SVC=$EP/src/inference_endpoint/evaluation/cua_lite_service
+python3.12 -m venv "$EP/.venv" && "$EP/.venv/bin/pip" install -e "$EP"
+(cd "$SVC" && uv sync --frozen)
+
+# CUA-Lite at the commit the service pins, with the lite.osworld env provisioned
+PIN=$(sed -n 's/^CUA_LITE_COMMIT = "\(.*\)"/\1/p' "$SVC/cua_lite_service/pins.py")
+git clone -b minimax-m3.1-osworld https://github.com/CentML/cua-lite "$W/cua-lite"
+cd "$W/cua-lite" && git checkout "$PIN"
+uv sync --extra gym --extra data        # x86_64; for aarch64 see the service README
+uv run --no-sync bash lite/gym/envs/lite/osworld/scripts/install.sh provision
+uv pip install --python .venv/bin/python --reinstall --no-deps "opencv-python-headless==5.1.0.95"
+
+# The desktop image: x86_64 imports CUA-Lite's published image (needs enroot);
+# aarch64 builds it with docker/arm64/build_osworld_arm64.sh (docker/README.md)
+OUT=$W bash "$SVC/docker/x86/import_osworld_x86.sh"   # -> $W/images/osworld_x86.sqsh
+```
+
+**Where the desktop image comes from.** The x86_64 image is not built here.
+CUA-Lite builds it with its own `lite/gym/envs/lite/osworld/scripts/install.sh`
+and publishes it as `ghcr.io/cua-lite/lite.osworld`. `import_osworld_x86.sh`
+pulls that image by digest (`sha256:2d51f12e…`) and converts it to an Enroot
+squashfs. It needs enroot and access to ghcr.io, but no Docker.
+
+How the image is checked:
+
+- The service checks the image record (`--image-json`, from `docker/images/`)
+  against the Docker image id in `pins.py`.
+- The squashfs file itself is not pinned. `enroot import` stamps the import time
+  on the entries it writes, so every import has other bytes, with the same
+  files. The service records the squashfs's sha256 in each run's records.
+- CUA-Lite refuses an image whose `lite.src_hash` label differs from the
+  env-source hash of the pinned CUA-Lite checkout.
+
+Rebuilding the x86_64 image yourself with CUA-Lite's `install.sh` gives the same
+desktop under another image id; import the published one instead. CUA-Lite
+publishes no aarch64 image, so `docker/arm64/build_osworld_arm64.sh` builds one
+from the same CUA-Lite source, with the x86_64 image's package versions. That
+image has its own pins.
+
+Put the performance prompts in `$W/perf/`: any JSONL with a `prompt` column, for
+example CNN articles to summarize. The performance phase sends every row once.
+The service README ("Node setup") and
+[`docker/README.md`](../../src/inference_endpoint/evaluation/cua_lite_service/docker/README.md)
+explain each step, the pins and the aarch64 build.
+
+## Run
+
+### 1. Start the model server (GPU node)
+
+```bash
+W=/shared/cua-lite; EP=$W/endpoints
+MODEL_DIR=/models/MiniMax-M3.1-Flash
+VLLM_IMAGE=vllm/vllm-openai:minimax-m31-flash
+docker run -d --name m31 --gpus '"device=0,1,2,3"' --ipc=host --network host \
+  -v "$MODEL_DIR:$MODEL_DIR:ro" \
+  -v "$EP/examples/12_Personal_Assistant_Agent_Example/serve_minimax_vllm.sh:/serve.sh:ro" \
+  -e MODEL_DIR="$MODEL_DIR" -e TP=4 -e PORT=8000 -e VLLM_HTTP_TIMEOUT_KEEP_ALIVE=600 \
+  --entrypoint bash "$VLLM_IMAGE" /serve.sh \
+  --limit-mm-per-prompt '{"image":100,"video":0}' --logprobs-mode processed_logprobs
+until curl -sf localhost:8000/v1/models >/dev/null; do sleep 10; done
+```
+
+### 2. Start the CUA-Lite service (CPU node)
+
+```bash
+W=/shared/cua-lite; EP=$W/endpoints; SVC=$EP/src/inference_endpoint/evaluation/cua_lite_service
+IMG=osworld_x86; [ "$(uname -m)" = aarch64 ] && IMG=osworld_arm64
+LOCAL=/tmp/$USER-cualite                 # node-local disk
+mkdir -p "$LOCAL" && cp -L "$W/images/$IMG.sqsh" "$LOCAL/desktop.sqsh"
+ulimit -n "$(ulimit -Hn)"; ulimit -u "$(ulimit -Hu)"
+export PATH=$W/bin:$PATH                 # a static slirp4netns, if the build step added one
+# Nodes without squashfuse: keep the desktops' rootfs in RAM
+# command -v squashfuse >/dev/null || export CUALITE_ROOTFS_DIR=/dev/shm/$USER-cualite
+export CUA_LITE_SERVICE_TOKEN=$(openssl rand -hex 16) CUA_LITE_SERVICE_URL=http://127.0.0.1:18091
+(cd "$SVC" && exec .venv/bin/python -m cua_lite_service --host 127.0.0.1 --port 18091 \
+   --auth-token "$CUA_LITE_SERVICE_TOKEN" --artifact-root "$W/runs/service" \
+   --cua-lite-dir "$W/cua-lite" --image-sqsh "$LOCAL/desktop.sqsh" \
+   --image-json "docker/images/$IMG.image.json" --hf-home "$W/hf_home" \
+   --work-root "$LOCAL/work") > service.log 2>&1 &
+until curl -sf "$CUA_LITE_SERVICE_URL/health" >/dev/null; do sleep 2; done
+
+export ENDPOINT_URL=http://<gpu node>:8000
+curl -s "$CUA_LITE_SERVICE_URL/health?endpoint=$ENDPOINT_URL"; echo      # the service can reach the server
+```
+
+### 3. Performance, then OSWorld, back to back
+
+```bash
+PERF_DATASET=$W/perf/cnn.jsonl TOKENIZER=$MODEL_DIR REPORT_DIR=$W/runs/report \
+  "$EP/.venv/bin/inference-endpoint" benchmark from-config \
+  -c "$EP/examples/12_Personal_Assistant_Agent_Example/minimax_osworld.yaml" --mode both
+```
+
+`--mode acc` runs OSWorld only. `--mode perf` runs the performance phase only
+and doesn't need the service. Run more OSWorld passes against the same server
+and service with `--mode acc` and a new `REPORT_DIR` each time.
+
+### 4. Clean up
+
+```bash
+kill %1                                             # the service stops its desktops
+pkill -u "$USER" -f 'capagent2.py|capool.py|slirp4netns|enroot-nsenter'
+chmod -R u+rwx "$LOCAL" ${CUALITE_ROOTFS_DIR:-}; rm -rf "$LOCAL" ${CUALITE_ROOTFS_DIR:-}
+docker rm -f m31                                    # on the GPU node
+```
+
+If the server and the desktops share one node, keep them on separate CPUs, for
+example with `docker run --cpuset-cpus` and `taskset` for the service. The
+desktops start only after the performance phase, so they never affect it.
+
+## Settings and results
+
+The performance phase uses `model_params`: temperature 1.0, top_p 0.95 and
+`PERF_MAX_NEW_TOKENS`. On every turn the OSWorld agent sends:
+
+- temperature 1.0, top_p 0.95 and 8192 max tokens;
+- up to 100 steps per task (`OSWORLD_MAX_TURNS`; CUA-Lite's own `lite.osworld`
+  recipe says 30).
+
+It also waits 0.5 s after each action before the screenshot
+(`OSWORLD_POST_ACTION_DELAY_S`; the env's own config says 2.0 s). The other
+knobs are environment variables listed at the top of `minimax_osworld.yaml`.
+
+Results land in `REPORT_DIR`:
+
+- `accuracy/accuracy_results.json`: the mean reward, per-app means and timing;
+- `osworld_runs/<id>/`: the service's `trials.tsv`, `rollout.log` and preflight
+  record;
+- `report.txt`: the performance phase.
+
+A pass of the 216 tasks at 100 steps with 32 desktops takes about 33 min on
+x86_64 and aarch64 desktops alike, about 50 min with `SPEC_DECODE=0`. In our
+runs the score did not change measurably with the desktop architecture, with the
+server's KV-cache dtype (NVFP4, FP8, BF16), or with the official vLLM recipe's
+tuning flags that `serve_minimax_vllm.sh` leaves out (`--block-size 128`,
+`--disable-hybrid-kv-cache-manager`, `--kv-cache-dtype nvfp4`,
+`--attention-config`, `--compilation-config` and the tuned DSpark options). The
+score varies from pass to pass, so compare configurations over several passes
+each. vLLM already uses FULL_AND_PIECEWISE CUDA graphs for this model. Without
+the recipe's block size and KV-cache flags the KV cache holds about 4.2M tokens
+instead of 13.3M, still far more than 32 desktops use.

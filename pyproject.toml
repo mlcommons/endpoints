@@ -42,6 +42,8 @@ source-exclude = [
     "inference_endpoint/evaluation/legacy_mlperf_deepseek_r1/**",
     # Isolated native uv service that owns SWE-bench Docker execution.
     "inference_endpoint/evaluation/swebench_service/**",
+    # Isolated uv service that runs OSWorld desktops through CUA-Lite.
+    "inference_endpoint/evaluation/cua_lite_service/**",
 ]
 
 [project]
@@ -220,6 +222,9 @@ exclude = [
     "src/inference_endpoint/openai/openapi.yaml",
     # Vendored third-party MLCommons evaluator - keep verbatim.
     "src/inference_endpoint/evaluation/legacy_mlperf_deepseek_r1/mlperf_eval/",
+    # Enroot desktop runtime from the CUA-Lite parity work: runs on the hosts'
+    # python3, kept as validated.
+    "src/inference_endpoint/evaluation/cua_lite_service/cua_lite_service/runtime/",
     "datasets/*",
     "datasets/",
 ]
@@ -309,6 +314,9 @@ exclude = [
     "openai_types_gen\\.py$",
     "metrics/reporter\\.py$",
     "legacy_mlperf_deepseek_r1/mlperf_eval/",
+    # Desktop runtime runs on the hosts' python3 (stdlib only), kept as validated
+    # in the CUA-Lite parity work.
+    "cua_lite_service/cua_lite_service/runtime/",
 ]
 
 [[tool.mypy.overrides]]

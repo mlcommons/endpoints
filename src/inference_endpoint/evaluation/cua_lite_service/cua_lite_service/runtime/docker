@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""`docker` CLI shim for the single-node sandbox-capacity test (local variant of the parity audit's ARM shim).
+
+The unmodified CUA-Lite env code drives containers only through these docker commands; here they map onto Enroot
+containers on THIS node, one capagent.py per container (no ssh, no slots):
+  run -d --name N [--hostname H] [--memory M] [--cpus C] [-e K=V]... IMAGE    -> capagent.py run SPEC (detached)
+  exec [-i] [-u U] [-w D] N CMD...                                            -> armgp_relay.py (fd passing to the agent)
+  rm [-f] [-v] N                                                              -> agent stop (rootfs to the pool's trash)
+  cp N:PATH DEST, image inspect, inspect, ps, version
+--memory / --cpus are recorded but not enforced (no per-container cgroup under unprivileged Enroot).
+Config: $CAPSHIM_CONF (JSON: images {tag: {image, id, config, tags, size, architecture}}, agent_dir, netns).
+Agent:  $CAPSHIM_AGENT (default capagent.py; capagent2.py adds the copy-on-write root filesystem, CAP_ROOTFS=overlay).
+Node:   $ARMGP_BASE (ctl dirs, pool, images), $ENROOT_DATA_PATH.  State: $ARMGP_SHIM_STATE (one JSON per container).
+"""
+import hashlib, json, os, re, signal, subprocess, sys, time, uuid
+
+CONF = json.load(open(os.environ['CAPSHIM_CONF']))
+BASE = os.environ['ARMGP_BASE']
+STATE = os.environ.get('ARMGP_SHIM_STATE', os.path.join(BASE, 'shimstate'))
+os.makedirs(STATE, exist_ok=True)
+AGENT_DIR = CONF['agent_dir']
+HOSTPY = '/usr/bin/python3' if os.path.exists('/usr/bin/python3') else sys.executable
+RELAY = [HOSTPY, '-I', os.path.join(AGENT_DIR, 'armgp_relay.py')]
+
+
+def err(msg, rc=1):
+    sys.stderr.write(msg.rstrip('\n') + '\n')
+    sys.exit(rc)
+
+
+def ctl_id(name):
+    return hashlib.sha1(name.encode()).hexdigest()[:16]
+
+
+def image_rec(ref):
+    imgs = CONF['images']
+    if ref in imgs:
+        return imgs[ref]
+    for r in imgs.values():
+        if r.get('id') in (ref, 'sha256:' + ref) or r.get('image') == ref:
+            return r
+    return None
+
+
+def state_of(name):
+    p = os.path.join(STATE, name + '.json')
+    return json.load(open(p)) if os.path.exists(p) else None
+
+
+def cmd_run(a):
+    opts = {'env': [], 'hostname': None, 'memory': None, 'cpus': None, 'name': None}
+    detach = False
+    while a and a[0].startswith('-'):
+        o = a.pop(0)
+        if o == '-d': detach = True
+        elif o == '--name': opts['name'] = a.pop(0)
+        elif o == '--hostname': opts['hostname'] = a.pop(0)
+        elif o == '--memory': opts['memory'] = a.pop(0)
+        elif o == '--cpus': opts['cpus'] = a.pop(0)
+        elif o == '-e': opts['env'].append(a.pop(0))
+        elif o in ('-p', '--gpus'): a.pop(0)          # no host ports / GPUs
+        elif o == '--init': pass
+        else: err('capshim: unsupported run option %s' % o)
+    if not detach or not a:
+        err('capshim: only `docker run -d ... IMAGE` is supported')
+    ref = a.pop(0)
+    rec = image_rec(ref)
+    if rec is None:
+        err('Unable to find image %r locally (capshim has no Enroot image for it)' % ref, 125)
+    name = opts['name'] or 'cap_' + uuid.uuid4().hex[:12]
+    cid = uuid.uuid5(uuid.NAMESPACE_URL, name).hex
+    hostname = opts['hostname'] or cid[:12]
+    cfg = rec['config']
+    env = {}
+    for kv in (cfg.get('Env') or []):
+        k, _, v = kv.partition('='); env[k] = v
+    for kv in opts['env']:
+        k, _, v = kv.partition('='); env[k] = v
+    env['HOSTNAME'] = hostname
+    cmd = (cfg.get('Entrypoint') or []) + (cfg.get('Cmd') or [])
+    spec = {'name': name, 'image': rec['image'], 'hostname': hostname, 'env': env, 'cmd': cmd,
+            'workdir': cfg.get('WorkingDir') or '/', 'netns': bool(CONF.get('netns', True)), 'uid': 1000, 'gid': 1000,
+            'shm_size': '64m', 'docker_run_argv': sys.argv[1:], 'launcher_python': rec.get('launcher_python', '/usr/bin/python3')}
+    ctl = os.path.join(BASE, 'ctr', ctl_id(name))
+    os.makedirs(ctl, exist_ok=True)
+    os.makedirs(os.path.join(BASE, 'specs'), exist_ok=True)
+    sp = os.path.join(BASE, 'specs', ctl_id(name) + '.json')
+    json.dump(spec, open(sp, 'w'), indent=1)
+    outp = os.path.join(ctl, 'agent.out')
+    t0 = time.time()
+    p = subprocess.Popen([HOSTPY, '-I', os.path.join(AGENT_DIR, os.environ.get('CAPSHIM_AGENT', 'capagent.py')), 'run', sp], stdin=subprocess.DEVNULL,
+                         stdout=open(outp, 'ab'), stderr=subprocess.STDOUT, start_new_session=True)
+    timeout = float(os.environ.get('CAPSHIM_RUN_TIMEOUT', '180'))
+    out = ''
+    while time.time() - t0 < timeout:
+        try:
+            out = open(outp).read()
+        except OSError:
+            out = ''
+        if 'STARTED' in out or 'FAILED' in out or p.poll() is not None:
+            break
+        time.sleep(0.1)
+    st = {'name': name, 'id': cid, 'agent_pid': p.pid, 'sock': os.path.join(ctl, 'exec.sock'), 'image': ref,
+          'enroot_image': rec['image'], 'started': time.time(), 'run_s': round(time.time() - t0, 3), 'hostname': hostname}
+    if 'STARTED' in out:
+        json.dump(st, open(os.path.join(STATE, name + '.json'), 'w'))
+        print(cid)
+        return 0
+    try:
+        os.kill(p.pid, signal.SIGTERM)       # the agent stops whatever it started
+    except ProcessLookupError:
+        pass
+    err('docker run %s failed (capshim, %.1fs): %s' % (name, time.time() - t0, (out.strip() or 'no start within %ds' % timeout)[-400:]), 125)
+
+
+def cmd_exec(a):
+    inter, user, wd = False, None, None
+    while a and a[0].startswith('-'):
+        o = a.pop(0)
+        if o in ('-i', '-it', '-ti'): inter = True
+        elif o == '-u': user = a.pop(0)
+        elif o == '-w': wd = a.pop(0)
+        elif o == '-e': err('capshim: exec -e unsupported')
+        else: err('capshim: unsupported exec option %s' % o)
+    name = a.pop(0)
+    st = state_of(name)
+    if st is None:
+        err('Error response from daemon: No such container: %s' % name)
+    argv = RELAY + [st['sock']] + (['-i'] if inter else []) + (['-u', user] if user else []) + (['-w', wd] if wd else []) + ['--'] + a
+    os.execv(argv[0], argv)
+
+
+def cmd_rm(a):
+    for name in [x for x in a if not x.startswith('-')]:
+        st = state_of(name)
+        if st is None:
+            sys.stderr.write('Error response from daemon: No such container: %s\n' % name)
+            continue
+        try:
+            subprocess.run(RELAY + [st['sock'], '--stop'], stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            try:
+                os.kill(st['agent_pid'], signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        try:
+            os.unlink(os.path.join(STATE, name + '.json'))
+        except OSError:
+            pass
+        print(name)
+    return 0
+
+
+def cmd_image_inspect(a):
+    fmt = None
+    refs = []
+    while a:
+        o = a.pop(0)
+        if o in ('--format', '-f'): fmt = a.pop(0)
+        else: refs.append(o)
+    rc = 0
+    for ref in refs:
+        rec = image_rec(ref)
+        if rec is None:
+            sys.stderr.write('Error response from daemon: No such image: %s\n' % ref); rc = 1; continue
+        arch = rec.get('architecture') or 'amd64'
+        if fmt is None:
+            print(json.dumps([{'Id': rec.get('id'), 'Config': rec['config'], 'Architecture': arch}], indent=1)); continue
+
+        def sub(m):
+            expr = m.group(1).strip()
+            mm = re.match(r'index \.Config\.Labels "([^"]+)"', expr)
+            if mm: return str((rec['config'].get('Labels') or {}).get(mm.group(1), '<no value>'))
+            if expr == '.Id': return rec.get('id', '')
+            if expr == 'json .RepoDigests': return json.dumps(rec.get('digests', []))
+            if expr == 'json .RepoTags': return json.dumps(rec.get('tags', []))
+            if expr == '.Architecture': return arch
+            if expr == '.Size': return str(rec.get('size', 0))
+            return ''
+        print(re.sub(r'\{\{(.*?)\}\}', sub, fmt))
+    return rc
+
+
+def cmd_inspect(a):
+    """`docker inspect NAME` (containers first, then images) -- used as an existence check."""
+    fmt = None; refs = []
+    while a:
+        o = a.pop(0)
+        if o in ('--format', '-f'): fmt = a.pop(0)
+        elif o.startswith('--type'): a.pop(0) if o == '--type' else None
+        else: refs.append(o)
+    rc = 0; out = []
+    for ref in refs:
+        st = state_of(ref)
+        if st is not None:
+            out.append({'Id': st['id'], 'Name': '/' + st['name'], 'State': {'Status': 'running', 'Running': True},
+                        'Config': {'Image': st['image'], 'Hostname': st.get('hostname', '')}})
+        elif image_rec(ref) is not None:
+            rec = image_rec(ref); out.append({'Id': rec.get('id'), 'Config': rec['config'], 'Architecture': rec.get('architecture')})
+        else:
+            sys.stderr.write('Error: No such object: %s\n' % ref); rc = 1
+    if not out and fmt is None:
+        print('[]')
+    if out:
+        print(json.dumps(out, indent=1) if fmt is None else '\n'.join(re.sub(r'\{\{\s*\.Id\s*\}\}', o.get('Id') or '', fmt) for o in out))
+    return rc
+
+
+def cmd_ps(a):
+    flt = []; fmt = None
+    while a:
+        o = a.pop(0)
+        if o == '--filter': flt.append(a.pop(0))
+        elif o == '--format': fmt = a.pop(0)
+    rx = [f.split('=', 1)[1] for f in flt if f.startswith('name=')]
+    for f in sorted(os.listdir(STATE)):
+        if not f.endswith('.json'):
+            continue
+        try:
+            st = json.load(open(os.path.join(STATE, f)))
+        except (OSError, ValueError):
+            continue
+        if rx and not any(re.search(r, st['name']) for r in rx):
+            continue
+        if fmt:
+            line = fmt.replace('{{.Names}}', st['name']).replace('{{.ID}}', st['id']).replace('{{.Image}}', st['image'])
+            print(line.replace('{{.Status}}', 'Up').replace('{{.State}}', 'running'))
+        else:
+            print('%s  %s  %s' % (st['id'][:12], st['image'], st['name']))
+    return 0
+
+
+def cmd_cp(a):
+    """`docker cp NAME:PATH DEST` (container -> host only), through `tar` in the container."""
+    import io, shutil, tarfile, tempfile
+    src, dest = [x for x in a if not x.startswith('-')][:2]
+    name, _, path = src.partition(':')
+    st = state_of(name)
+    if st is None:
+        err('Error response from daemon: No such container: %s' % name)
+    d, b = os.path.dirname(path.rstrip('/')) or '/', os.path.basename(path.rstrip('/'))
+    r = subprocess.run(RELAY + [st['sock'], '--', 'tar', '-C', d, '-cf', '-', b], stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+    if r.returncode != 0:
+        err('Error response from daemon: Could not find the file %s in container %s' % (path, name))
+    with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+        with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tf:
+            tf.extractall(tmp)
+        got = os.path.join(tmp, b)
+        target = os.path.join(dest, b) if os.path.isdir(dest) else dest
+        if os.path.isdir(got) and not os.path.islink(got):
+            shutil.copytree(got, target, symlinks=True, dirs_exist_ok=True)
+        else:                             # shutil.move: STATE and DEST may be different filesystems
+            shutil.move(got, target if not os.path.isdir(target) else os.path.join(target, b))
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    with open(os.path.join(STATE, 'calls.log'), 'a') as f:
+        f.write('%.3f %s\n' % (time.time(), json.dumps(a)[:300]))
+    if not a:
+        err('usage: docker COMMAND')
+    c = a.pop(0)
+    if c == 'run': return cmd_run(a)
+    if c == 'exec': return cmd_exec(a)
+    if c == 'rm': return cmd_rm(a)
+    if c == 'image' and a and a[0] == 'inspect': return cmd_image_inspect(a[1:])
+    if c == 'inspect': return cmd_inspect(a)
+    if c == 'ps': return cmd_ps(a)
+    if c == 'cp': return cmd_cp(a)
+    if c == 'version':
+        arch = next(iter(CONF['images'].values())).get('architecture', 'amd64')
+        print(json.dumps({'Client': {'Version': 'capshim-enroot-1'}, 'Server': {'Version': 'capshim-enroot-1', 'Arch': arch, 'Os': 'linux'}}))
+        return 0
+    err('capshim: unsupported command %s' % c)
+
+
+if __name__ == '__main__':
+    sys.exit(main() or 0)
