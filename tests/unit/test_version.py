@@ -19,6 +19,7 @@ import importlib.metadata
 import os
 import shutil
 import subprocess
+import types
 from pathlib import Path
 
 import pytest
@@ -504,8 +505,50 @@ def test_resolve_git_sha_outside_a_checkout(tmp_path, monkeypatch, live, env, ex
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("commit_id", "dirty", "expected"),
+    [
+        ("g45648f586a733b9dcc3339e9ca167df4e8ab84ba", False, ("45648f5", "build")),
+        (
+            "g45648f586a733b9dcc3339e9ca167df4e8ab84ba",
+            True,
+            ("45648f5-dirty", "build"),
+        ),
+        (None, False, ("def5678", "env")),
+        ("g\x1b[31m", False, ("def5678", "env")),
+    ],
+    ids=["clean", "dirty", "no-node-falls-through", "invalid-falls-through"],
+)
+def test_resolve_git_sha_prefers_build_for_installed_package(
+    monkeypatch, commit_id, dirty, expected
+):
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", None)
+    monkeypatch.setattr(
+        version_mod,
+        "_build_info",
+        types.SimpleNamespace(__commit_id__=commit_id, __dirty__=dirty),
+    )
+    monkeypatch.setenv("ENDPOINTS_GIT_SHA", "def5678")
+    assert version_mod.resolve_git_sha() == expected
+
+
+@pytest.mark.unit
+def test_build_info_ignored_in_source_layout(tmp_path, monkeypatch):
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", tmp_path)  # no .git
+    monkeypatch.setattr(version_mod, "get_git_sha", lambda: None)
+    monkeypatch.setattr(
+        version_mod,
+        "_build_info",
+        types.SimpleNamespace(__commit_id__="g45648f5", __dirty__=False),
+    )
+    monkeypatch.setenv("ENDPOINTS_GIT_SHA", "def5678")
+    assert version_mod.resolve_git_sha() == ("def5678", "env")
+
+
+@pytest.mark.unit
 def test_resolve_git_sha_uses_env_for_installed_package(monkeypatch):
     monkeypatch.setattr(version_mod, "_REPO_ROOT", None)
+    monkeypatch.setattr(version_mod, "_build_info", None)
     monkeypatch.setenv("ENDPOINTS_GIT_SHA", "def5678")
     assert version_mod.resolve_git_sha() == ("def5678", "env")
 
@@ -558,7 +601,7 @@ def test_get_version_info_shape():
     info = version_mod.get_version_info()
     assert set(info) == {"version", "git_sha", "git_sha_source"}
     assert info["version"] == __version__
-    assert info["git_sha_source"] in {"env", "git", "none"}
+    assert info["git_sha_source"] in {"env", "git", "build", "none"}
     assert (info["git_sha"] is None) == (info["git_sha_source"] == "none")
 
 

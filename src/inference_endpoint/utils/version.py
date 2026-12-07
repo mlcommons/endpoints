@@ -24,6 +24,12 @@ from pathlib import Path
 
 from .. import __version__
 
+try:
+    from .. import _version as _build_info
+except ImportError:
+    # Generated at build/install time; absent in a source tree that was never built.
+    _build_info = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 # Attestation for code running outside a git checkout, e.g. a container image
@@ -196,6 +202,23 @@ def get_git_sha() -> str | None:
         return None
 
 
+def get_build_sha() -> str | None:
+    """Commit the installed package was built from, from the generated ``_version``.
+
+    Returns:
+        The 7-char short SHA (setuptools-scm's ``g`` prefix stripped), suffixed
+        with ``-dirty`` when the build tree had uncommitted changes; or None when
+        the build info is missing or malformed.
+    """
+    commit_id = getattr(_build_info, "__commit_id__", None)
+    if not isinstance(commit_id, str) or not commit_id.startswith("g"):
+        return None
+    sha = _valid_sha(commit_id[1:8])
+    if sha is None:
+        return None
+    return f"{sha}-dirty" if getattr(_build_info, "__dirty__", False) else sha
+
+
 def _in_git_checkout() -> bool:
     # lexists: a .git symlink whose target isn't visible (outside a bind mount)
     # still marks a checkout.
@@ -207,14 +230,18 @@ def resolve_git_sha() -> tuple[str | None, str]:
 
     1. ``"git"`` — a live query of this package's own source checkout,
        ``-dirty`` included.
-    2. ``"env"`` — ``ENDPOINTS_GIT_SHA``, honored only when the package is not in
+    2. ``"build"`` — the commit baked into the package at build time
+       (``get_build_sha``), used only when the package is not in a source
+       checkout (an installed wheel), where it is the commit the wheel was built
+       from.
+    3. ``"env"`` — ``ENDPOINTS_GIT_SHA``, honored only when the package is not in
        a git checkout (an installed package, or an image's copy of ``src/``).
        A checkout git can't read (git missing, a timeout, a dubious-ownership
        refusal, a ``.git`` pointing outside a bind mount) reports nothing
        instead: the variable describes whichever image or launcher set it, not
        this tree. Code mounted without its ``.git`` (a tarball, or ``src/``
        alone) can't be told apart from the image's copy and gets the variable.
-    3. ``"none"`` — nothing resolved.
+    4. ``"none"`` — nothing resolved.
 
     Every value is validated, so a wrapping git on PATH can't carry ANSI or
     newlines into the report.
@@ -234,6 +261,10 @@ def resolve_git_sha() -> tuple[str | None, str]:
             _REPO_ROOT,
         )
         return None, "none"
+    if _REPO_ROOT is None:
+        build_sha = get_build_sha()
+        if build_sha:
+            return build_sha, "build"
     env_sha = _valid_sha(os.environ.get(_GIT_SHA_ENV_VAR))
     if env_sha:
         return env_sha, "env"
