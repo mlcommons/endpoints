@@ -225,6 +225,15 @@ GIT_SHA_VALUE="$SHORT_SHA"
 git diff --quiet HEAD -- src/inference_endpoint pyproject.toml uv.lock examples/09_Wan22_VideoGen_Example/accuracy || GIT_SHA_VALUE="${GIT_SHA_VALUE}-dirty"
 BUILD_ARGS+=(--build-arg "GIT_SHA=${GIT_SHA_VALUE}")
 
+# Package version the image reports (Dockerfile ARG VERSION -> setuptools-scm
+# pretend version); the build context has no .git, so it is computed here from the
+# tags. The pins match pyproject's [build-system].requires.
+command -v uvx >/dev/null 2>&1 || { echo "error: 'uvx' (uv) is required to compute the package version." >&2; exit 1; }
+VERSION_VALUE="$(uvx --from 'setuptools-scm==10.3.4' --with 'vcs-versioning==2.6.0' python -m setuptools_scm)" \
+    || { echo "error: could not compute the package version with setuptools-scm." >&2; exit 1; }
+[[ -n "$VERSION_VALUE" ]] || { echo "error: setuptools-scm printed an empty version." >&2; exit 1; }
+BUILD_ARGS+=(--build-arg "VERSION=${VERSION_VALUE}")
+
 # Don't attach SLSA provenance attestations. buildx adds them by default on --push,
 # which surfaces a spurious `unknown/unknown` entry on the GHCR package page and
 # wraps even a single-arch build in an image index. Opting out yields a clean,
@@ -265,7 +274,7 @@ if [[ "$PUSH" == "1" ]]; then
 fi
 
 BUILD_VERB=$([[ "$PUSH" == "1" ]] && echo "and pushing" || echo "(dry run, --no-push)")
-echo ">> Building ${IMAGE}:${SHORT_SHA} (ref: ${ENDPOINTS_REF}) for ${PLATFORM} ${BUILD_VERB}"
+echo ">> Building ${IMAGE}:${SHORT_SHA} (ref: ${ENDPOINTS_REF}, version: ${VERSION_VALUE}) for ${PLATFORM} ${BUILD_VERB}"
 docker buildx build \
     --builder "$BUILDX_BUILDER" \
     --platform "$PLATFORM" \

@@ -89,6 +89,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # push_docker_image.sh computes the package version with `uvx`.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+
       - name: Build and push
         env:
           ENDPOINTS_REF: ${{ inputs.ref || github.ref_name }}
