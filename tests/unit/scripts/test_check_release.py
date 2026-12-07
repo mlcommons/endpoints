@@ -65,6 +65,7 @@ def fake_dist(
     """Write an sdist stub and a wheel whose ``_version.py`` carries the given facts."""
     directory.mkdir(parents=True, exist_ok=True)
     (directory / f"inference_endpoint-{version}.tar.gz").write_bytes(b"")
+    (directory / ".gitignore").write_text("*\n")  # as written by `uv build`
     version_py = (
         f"__version__ = {(wheel_version or version)!r}\n"
         f"__commit_id__ = {'g' + commit!r}\n"
@@ -215,6 +216,16 @@ def test_accepts_new_cohort_release(released):
 def test_accepts_later_release(released):
     dist = released.dist("v2026.12.0.1")
     assert cr.check_release(released.repo, "v2026.12.0.1", dist) == []
+
+
+def test_dist_ignores_dotfiles_but_not_other_extras(released):
+    dist = released.dist("v2026.12.0.0")
+    assert (dist / ".gitignore").exists()
+    assert cr.check_release(released.repo, "v2026.12.0.0", dist) == []
+    (dist / "stray.txt").write_bytes(b"")
+    assert any(
+        "dist" in f for f in cr.check_release(released.repo, "v2026.12.0.0", dist)
+    )
 
 
 def test_remote_name_is_configurable(released):

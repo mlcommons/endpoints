@@ -67,7 +67,12 @@ def _version_assignments(source: str) -> dict[str, object]:
 def _check_dist(dist_dir: Path, version: str, commit: str) -> list[str]:
     sdist = f"inference_endpoint-{version}.tar.gz"
     wheel = f"inference_endpoint-{version}-py3-none-any.whl"
-    present = sorted(p.name for p in dist_dir.iterdir()) if dist_dir.is_dir() else []
+    # uv writes dist/.gitignore next to the build, so dotfiles are not artifacts.
+    present = (
+        sorted(p.name for p in dist_dir.iterdir() if not p.name.startswith("."))
+        if dist_dir.is_dir()
+        else []
+    )
     if present != sorted([sdist, wheel]):
         return [f"dist must hold exactly {sdist} and {wheel}, found {present}"]
 
