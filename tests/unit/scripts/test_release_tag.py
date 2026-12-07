@@ -14,11 +14,14 @@
 # limitations under the License.
 
 import importlib.util
+import os
 import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
+
+from tests.test_helpers import git, hermetic_git_env
 
 pytestmark = pytest.mark.unit
 
@@ -103,3 +106,196 @@ def test_next_release():
     tags = ["v2026.12.0.0", "v2026.12.0.1", "v2026.12.1.0", "v0.5", "v1.0.0-launch"]
     assert rt.next_release(rt.Cohort(2026, 12, 0), tags) == 2
     assert rt.next_release(rt.Cohort(2027, 1, 0), tags) == 0
+
+
+def make_repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    git("init", "-b", "main", cwd=path)
+    commit(path, "init")
+    return path
+
+
+def commit(repo: Path, name: str) -> None:
+    (repo / name).write_text(name)
+    git("add", name, cwd=repo)
+    git("commit", "-m", name, cwd=repo)
+
+
+def refs(repo: Path) -> tuple[str, str]:
+    return git("tag", cwd=repo), git("branch", "--format=%(refname)", cwd=repo)
+
+
+@pytest.fixture(autouse=True)
+def hermetic_process_env(monkeypatch):
+    """Run the script under a git environment free of the user's config."""
+    monkeypatch.setattr(os, "environ", hermetic_git_env())
+
+
+@pytest.fixture
+def repo(tmp_path) -> Path:
+    return make_repo(tmp_path / "repo")
+
+
+def run(repo: Path, today: str = "2026-12-06", *argv: str) -> int:
+    return rt.main(["--repo", str(repo), "--today", today, *argv])
+
+
+def test_new_cohort_tags_main_and_branches(repo, capsys):
+    assert run(repo) == 0
+    assert git("cat-file", "-t", "v2026.12.0.0", cwd=repo) == "tag"
+    message = git("tag", "-l", "--format=%(contents)", "v2026.12.0.0", cwd=repo)
+    assert message == ("inference-endpoint 2026.12.0.0 (cohort 2026-12-C0, release 0)")
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert git("rev-parse", "release/2026-12-C0", cwd=repo) == head
+    assert capsys.readouterr().out.splitlines() == [
+        "tag: v2026.12.0.0",
+        "branch: release/2026-12-C0",
+        "version: 2026.12.0.0",
+        "push: git push origin v2026.12.0.0 release/2026-12-C0",
+    ]
+
+
+def test_dry_run_creates_nothing(repo, capsys):
+    before = refs(repo)
+    assert run(repo, "2026-12-06", "--dry-run") == 0
+    dry = capsys.readouterr().out
+    assert "tag: v2026.12.0.0" in dry
+    assert refs(repo) == before
+    assert run(repo) == 0
+    assert capsys.readouterr().out == dry
+
+
+def test_cohort_override(repo):
+    assert run(repo, "2026-12-06", "--cohort", "2026-12-C1") == 0
+    assert git("cat-file", "-t", "v2026.12.1.0", cwd=repo) == "tag"
+    assert git("rev-parse", "release/2026-12-C1", cwd=repo)
+
+
+def test_later_release_on_cohort_branch(repo, capsys):
+    assert run(repo) == 0
+    git("checkout", "release/2026-12-C0", cwd=repo)
+    commit(repo, "fix1")
+    capsys.readouterr()
+    assert run(repo) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "tag: v2026.12.0.1",
+        "version: 2026.12.0.1",
+        "push: git push origin v2026.12.0.1",
+    ]
+    message = git("tag", "-l", "--format=%(contents)", "v2026.12.0.1", cwd=repo)
+    assert message == "inference-endpoint 2026.12.0.1 (cohort 2026-12-C0, release 1)"
+    assert git("rev-list", "-n1", "v2026.12.0.1", cwd=repo) == git(
+        "rev-parse", "HEAD", cwd=repo
+    )
+    assert git("branch", "--format=%(refname)", cwd=repo).count("release/") == 1
+    commit(repo, "fix2")
+    assert run(repo) == 0
+    assert git("cat-file", "-t", "v2026.12.0.2", cwd=repo) == "tag"
+
+
+def test_earlier_cohort_branch_still_releases(repo):
+    assert run(repo) == 0
+    commit(repo, "more")
+    assert run(repo, "2026-12-20") == 0
+    git("checkout", "release/2026-12-C0", cwd=repo)
+    commit(repo, "fix")
+    assert run(repo, "2026-12-20") == 0
+    assert git("cat-file", "-t", "v2026.12.0.1", cwd=repo) == "tag"
+
+
+def dirty_tracked_file(repo):
+    (repo / "init").write_text("changed")
+    return []
+
+
+def detach_head(repo):
+    git("checkout", "--detach", cwd=repo)
+    return []
+
+
+def behind_upstream(repo):
+    origin = repo.parent / "origin.git"
+    git("init", "--bare", "-b", "main", str(origin), cwd=repo)
+    git("remote", "add", "origin", str(origin), cwd=repo)
+    git("push", "-u", "origin", "main", cwd=repo)
+    other = repo.parent / "other-clone"
+    git("clone", str(origin), str(other), cwd=repo.parent)
+    commit(other, "upstream-only")
+    git("push", "origin", "main", cwd=other)
+    git("fetch", "origin", cwd=repo)
+    return []
+
+
+def cohort_already_tagged(repo):
+    git("tag", "-a", "v2026.12.1.0", "-m", "x", cwd=repo)
+    commit(repo, "later")
+    return []
+
+
+def older_than_tagged_cohort(repo):
+    git("tag", "-a", "v2027.1.0.0", "-m", "x", cwd=repo)
+    commit(repo, "later")
+    return []
+
+
+def head_already_tagged(repo):
+    git("tag", "-a", "v0.5", "-m", "x", cwd=repo)
+    return []
+
+
+def fix_tag_merged_into_main(repo):
+    git("tag", "-a", "v2026.12.0.1", "-m", "x", cwd=repo)
+    commit(repo, "later")
+    return []
+
+
+def cohort_flag_on_branch(repo):
+    git("tag", "-a", "v2026.12.0.0", "-m", "x", cwd=repo)
+    git("checkout", "-b", "release/2026-12-C0", cwd=repo)
+    commit(repo, "fix")
+    return ["--cohort", "2026-12-C0"]
+
+
+def branch_without_dot_zero(repo):
+    git("checkout", "-b", "release/2026-12-C0", cwd=repo)
+    return []
+
+
+def branch_not_from_dot_zero(repo):
+    commit(repo, "later")
+    git("tag", "-a", "v2026.12.0.0", "-m", "x", cwd=repo)
+    git("checkout", "-b", "release/2026-12-C0", "HEAD~1", cwd=repo)
+    commit(repo, "fix")
+    return []
+
+
+@pytest.mark.parametrize(
+    ("setup", "keyword"),
+    [
+        (dirty_tracked_file, "uncommitted"),
+        (detach_head, "main or a release/"),
+        (behind_upstream, "behind"),
+        (cohort_already_tagged, "already has"),
+        (older_than_tagged_cohort, "not newer"),
+        (head_already_tagged, "already carries"),
+        (fix_tag_merged_into_main, "cherry-pick"),
+        (cohort_flag_on_branch, "--cohort"),
+        (branch_without_dot_zero, "does not descend"),
+        (branch_not_from_dot_zero, "does not descend"),
+    ],
+)
+def test_refuses(repo, capsys, setup, keyword):
+    argv = setup(repo)
+    before = refs(repo)
+    assert run(repo, "2026-12-20", *argv) == 1
+    assert keyword in capsys.readouterr().err
+    assert refs(repo) == before
+
+
+def test_ignores_stray_git_location_env(repo, tmp_path, monkeypatch):
+    other = make_repo(tmp_path / "other")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    assert run(repo) == 0
+    assert git("tag", cwd=other) == ""
+    assert git("tag", cwd=repo) == "v2026.12.0.0"

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -13,20 +14,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cohort calendar and CalVer tag rules for client releases.
+"""Cohort calendar, CalVer tag rules and release tagging for client releases.
 
-Pure, stdlib-only helpers (usable before ``uv sync``): map a Pacific-time date
-to its cohort, build and parse ``vYYYY.M.<C idx>.<release>`` tags, and number
-the next release of a cohort.
+Stdlib only (usable before ``uv sync``): map a Pacific-time date to its cohort,
+build and parse ``vYYYY.M.<C idx>.<release>`` tags, and number the next release
+of a cohort. Run on ``main`` it creates a new cohort's ``.0`` tag and
+``release/YYYY-MM-CN`` branch; run on a cohort branch it creates the next
+``.F`` tag. It refuses anything CI would reject and never pushes.
 """
 
 from __future__ import annotations
 
+import argparse
 import datetime
+import os
 import re
+import subprocess
+import sys
 import zoneinfo
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 
 PACIFIC = zoneinfo.ZoneInfo("America/Los_Angeles")
 
@@ -114,3 +122,178 @@ def next_release(cohort: Cohort, tags: Iterable[str]) -> int:
         if (parsed := parse_calver_tag(tag)) and parsed[0] == cohort
     ]
     return max(releases, default=-1) + 1
+
+
+_GIT_LOCATION_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+_MAIN = "main"
+
+
+class ReleaseError(Exception):
+    """A refusal or a failed git call; the message is shown to the maintainer."""
+
+
+@dataclass(frozen=True)
+class ReleasePlan:
+    cohort: Cohort
+    release: int
+    tag: str
+    branch: str | None
+    commit: str
+
+
+def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    # Ambient repository-location variables are dropped so the command can only
+    # act on ``repo``.
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_ENV}
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def git(repo: Path, *args: str) -> str:
+    """Run git in ``repo`` and return stripped stdout."""
+    proc = _run_git(repo, *args)
+    if proc.returncode != 0:
+        raise ReleaseError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def _tags(repo: Path, *args: str) -> list[str]:
+    return git(repo, "tag", *args).splitlines()
+
+
+def _behind_upstream(repo: Path) -> bool:
+    if _run_git(repo, "rev-parse", "--abbrev-ref", "@{upstream}").returncode != 0:
+        return False  # no upstream configured: nothing to be behind
+    return int(git(repo, "rev-list", "--count", "HEAD..@{upstream}")) > 0
+
+
+def plan_release(
+    repo: Path, *, today: datetime.date, cohort: Cohort | None = None
+) -> ReleasePlan:
+    """Work out the next tag, refusing anything CI would reject."""
+    if git(repo, "status", "--porcelain", "--untracked-files=no"):
+        raise ReleaseError("tracked files have uncommitted changes")
+
+    head = _run_git(repo, "symbolic-ref", "--short", "HEAD")
+    branch_name = head.stdout.strip() if head.returncode == 0 else ""
+    branch_cohort = Cohort.from_branch(branch_name)
+    if branch_name != _MAIN and branch_cohort is None:
+        raise ReleaseError(
+            "HEAD must be on main or a release/YYYY-MM-CN branch "
+            f"(on {branch_name or 'a detached HEAD'})"
+        )
+    if branch_cohort is not None and cohort is not None:
+        raise ReleaseError(
+            "--cohort only applies on main; a cohort branch fixes its own cohort"
+        )
+    if _behind_upstream(repo):
+        raise ReleaseError(f"{branch_name} is behind its upstream; pull first")
+
+    new_cohort = branch_cohort is None
+    target = cohort or branch_cohort or cohort_for(today)
+    all_tags = _tags(repo, "-l")
+    commit = git(repo, "rev-parse", "HEAD")
+
+    if new_cohort:
+        if target.tag(0) in all_tags:
+            raise ReleaseError(f"cohort {target} already has a .0 tag")
+        tagged = [p[0] for t in all_tags if (p := parse_calver_tag(t))]
+        if tagged and target <= max(tagged):
+            raise ReleaseError(
+                f"cohort {target} is not newer than {max(tagged)}, "
+                "which already has a CalVer tag"
+            )
+        merged_fixes = [
+            t
+            for t in _tags(repo, "--merged", "HEAD")
+            if (p := parse_calver_tag(t)) and p[1] >= 1
+        ]
+        if merged_fixes:
+            raise ReleaseError(
+                f"{merged_fixes[0]} is reachable from HEAD; a release-branch fix "
+                "was merged or cherry-pick'd into main by mistake"
+            )
+    else:
+        zero = target.tag(0)
+        if (
+            zero not in all_tags
+            or _run_git(repo, "merge-base", "--is-ancestor", zero, "HEAD").returncode
+            != 0
+        ):
+            raise ReleaseError(f"{branch_name} does not descend from {zero}")
+
+    carried = [t for t in _tags(repo, "--points-at", "HEAD") if is_release_tag(t)]
+    if carried:
+        raise ReleaseError(
+            f"HEAD already carries {carried[0]}; cohort {target} is skipped "
+            f"and {carried[0]} serves it (nothing merged since that tag)"
+        )
+
+    release = 0 if new_cohort else next_release(target, all_tags)
+    return ReleasePlan(
+        cohort=target,
+        release=release,
+        tag=target.tag(release),
+        branch=target.branch if new_cohort else None,
+        commit=commit,
+    )
+
+
+def create_release(repo: Path, plan: ReleasePlan) -> None:
+    version = plan.tag.removeprefix("v")
+    message = (
+        f"inference-endpoint {version} (cohort {plan.cohort}, release {plan.release})"
+    )
+    git(repo, "tag", "-a", plan.tag, plan.commit, "-m", message)
+    if plan.release == 0 and plan.branch is not None:
+        git(repo, "branch", plan.branch, plan.commit)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Create a cohort's .0 tag and branch (on main) or its next "
+        ".F tag (on a release/YYYY-MM-CN branch). Never pushes."
+    )
+    parser.add_argument(
+        "--repo", type=Path, default=Path(__file__).resolve().parents[1]
+    )
+    parser.add_argument("--cohort", type=Cohort.parse, metavar="YYYY-MM-CN")
+    parser.add_argument(
+        "--today", type=datetime.date.fromisoformat, metavar="YYYY-MM-DD"
+    )
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        plan = plan_release(
+            args.repo, today=args.today or pacific_today(), cohort=args.cohort
+        )
+        if not args.dry_run:
+            create_release(args.repo, plan)
+    except ReleaseError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"tag: {plan.tag}")
+    if plan.branch:
+        print(f"branch: {plan.branch}")
+    print(f"version: {plan.tag.removeprefix('v')}")
+    refs = " ".join([plan.tag, *([plan.branch] if plan.branch else [])])
+    print(f"push: git push origin {refs}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
