@@ -54,6 +54,38 @@ on:
           - "false"
           - "true"
 
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to build (branch/tag/SHA)."
+        required: false
+        type: string
+      platforms:
+        description: "Target platform(s)"
+        required: false
+        default: linux/amd64
+        type: string
+      provision_dsr1:
+        description: "Bake in the DeepSeek-R1 accuracy evaluator"
+        required: false
+        default: "1"
+        type: string
+      provision_vbench:
+        description: "Bake in the WAN 2.2 VBench accuracy scorer"
+        required: false
+        default: "1"
+        type: string
+      no_cache:
+        description: "Build with --no-cache"
+        required: false
+        default: "true"
+        type: string
+      force:
+        description: "Overwrite an existing :<sha> tag"
+        required: false
+        default: "false"
+        type: string
+
 # GITHUB_TOKEN needs packages:write to push to the org's GHCR package.
 permissions:
   contents: read
