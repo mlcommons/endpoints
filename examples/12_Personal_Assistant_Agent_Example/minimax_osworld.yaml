@@ -1,13 +1,14 @@
-# MiniMax-M3.1-Flash: a performance phase, then, back to back on the same server,
+# MiniMax-M3.1-Flash: a performance phase that replays recorded computer-use
+# agent requests (H Company h_cua_perf), then, back to back on the same server,
 # OSWorld task success through the CUA-Lite service (CUA-Lite's lite.osworld env,
 # its MiniMax-M3.1 agent and the OSWorld evaluators; see README.md).
 #
 # Environment overrides (defaults in brackets):
-#   PERF_DATASET     JSONL performance dataset, one prompt per row (required);
-#                    the performance phase issues every row once
-#   PERF_PROMPT_COLUMN  its prompt column [prompt]
-#   PERF_MAX_NEW_TOKENS  output cap of the performance requests [1024]
-#   CONCURRENCY      concurrent performance requests [32]
+#   PERF_DATASET     h_cua_perf converted by convert_h_cua_perf.py (required):
+#                    every request is sent verbatim, in recorded order per
+#                    session, after its recorded think time, capped at its
+#                    recorded output length
+#   CONCURRENCY      concurrently replayed sessions [32]
 #   CLIENT_WORKERS   HTTP client worker processes [-1 = auto]
 #   ENDPOINT_URL     server base URL [http://localhost:8000]
 #   MODEL_NAME       served model name [MiniMaxAI/MiniMax-M3.1-Flash]
@@ -32,18 +33,24 @@ type: "online"
 model_params:
   name: "${MODEL_NAME:-MiniMaxAI/MiniMax-M3.1-Flash}"
   tokenizer_name: "${TOKENIZER:-}"
-  # MiniMax's recommended sampling (the model card's generation_config.json).
+  # MiniMax's recommended sampling (the model card's generation_config.json);
+  # the trace records none.
   temperature: 1.0
   top_p: 0.95
-  max_new_tokens: ${PERF_MAX_NEW_TOKENS:-1024}
+  # Fallback only: every converted h_cua_perf row carries its recorded output length.
+  max_new_tokens: 32768
   streaming: "on"
 
 datasets:
-  - name: perf
+  - name: h_cua_perf
     type: performance
     path: "${PERF_DATASET}"
-    parser:
-      prompt: "${PERF_PROMPT_COLUMN:-prompt}"
+    agentic_inference:
+      turn_timeout_s: 3600.0
+      # Salt rewrites the system prompt, so the replay would no longer match the trace.
+      enable_salt: false
+      inject_tool_delay: true
+      stop_issuing_on_first_user_complete: false
   # OSWorld on the same server, run by the CUA-Lite service after the
   # performance phase (back to back, never during it). Every agent turn sends
   # temperature, top_p and max_new_tokens from model_params merged with the
@@ -66,11 +73,17 @@ datasets:
         post_action_delay_s: "${OSWORLD_POST_ACTION_DELAY_S:-}"
 
 settings:
+  # Client-side ISL would tokenize base64 screenshots as text; read prompt
+  # tokens from the server's metrics instead.
+  metrics_isl: false
   load_pattern:
-    type: concurrency
+    type: agentic_inference
     target_concurrency: ${CONCURRENCY:-32}
   client:
     num_workers: ${CLIENT_WORKERS:--1} # -1 = auto-size from available CPUs
+    worker_initialization_timeout: 300.0
+    warmup_connections: 0
+    max_idle_time: 0.5
   timeouts:
     # The metrics aggregator loads the tokenizer before it signals ready: past
     # the 30 s default from a cold page cache on some CPU nodes.

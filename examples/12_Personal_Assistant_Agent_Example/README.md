@@ -1,17 +1,21 @@
 # Personal assistant agent example: MiniMax-M3.1-Flash on OSWorld (CUA-Lite)
 
-One benchmark run measures the server's performance and then, back to back on
-the same server, how well the model completes OSWorld computer-use tasks. The
-OSWorld part is run by the CUA-Lite service
+One benchmark run measures the server's performance on recorded computer-use
+agent traffic (H Company's `h_cua_perf` traces, replayed verbatim) and then,
+back to back on the same server, how well the model completes OSWorld
+computer-use tasks. The OSWorld part is run by the CUA-Lite service
 ([`src/inference_endpoint/evaluation/cua_lite_service/`](../../src/inference_endpoint/evaluation/cua_lite_service/README.md)):
 CUA-Lite's `lite.osworld` env, its MiniMax-M3.1 agent and the OSWorld
 evaluators, one unprivileged desktop container per task on a CPU node (x86_64 or
 aarch64).
 
-| File                    | What                                                                                                       |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `minimax_osworld.yaml`  | Performance phase on a prompt JSONL, then the 216-task `cua_lite_osworld_216` eval (`--mode both` / `acc`) |
-| `serve_minimax_vllm.sh` | MiniMax-M3.1-Flash on vLLM (vLLM defaults, tool-call and reasoning parsers, DSpark, image input)           |
+| File                       | What                                                                                                     |
+| -------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `minimax_osworld.yaml`     | `h_cua_perf` replay (performance), then the 216-task `cua_lite_osworld_216` eval (`--mode both` / `acc`) |
+| `serve_minimax_vllm.sh`    | MiniMax-M3.1-Flash on vLLM (vLLM defaults, tool-call and reasoning parsers, DSpark, image input)         |
+| `convert_h_cua_perf.py`    | `h_cua_perf` traces to verbatim agentic-inference rows (the performance dataset)                         |
+| `recording_echo_server.py` | Stub server that logs every request body, for the payload check                                          |
+| `verify_payloads.py`       | Compares the logged requests with the trace, 1:1                                                         |
 
 ## Task set
 
@@ -44,7 +48,11 @@ same set as `lite/gym/envs/lite/osworld/data/eval_216.prompt_data.parquet`.
   - a `/dev/net/tun` its user can open;
   - outbound HTTPS, because task setup downloads the tasks' files;
   - for 32 desktops, about 48 cores and 180 GB of memory.
-- **A shared work directory** `W` on both nodes, built once as below.
+- **A shared work directory** `W` on both nodes, built once as below, with about
+  30 GB free for the performance dataset (2.5 GB download, 5.5 GB processed
+  trace, 18.4 GB converted file).
+- **For the performance dataset:** the `hf` CLI (`huggingface_hub`), `zstd` and
+  uv.
 - **Fast storage for the checkpoint.** Keep `MODEL_DIR` on node-local disk or a
   fast filesystem. In one test, vLLM loaded the weights in 34 s from local disk,
   but took almost 4 hours from a slow NFS mount. Step 2 also copies the 5.5 GB
@@ -111,11 +119,73 @@ publishes no aarch64 image, so `docker/arm64/build_osworld_arm64.sh` builds one
 from the same CUA-Lite source, with the x86_64 image's package versions. That
 image has its own pins.
 
-Put the performance prompts in `$W/perf/`: any JSONL with a `prompt` column, for
-example CNN articles to summarize. The performance phase sends every row once.
 The service README ("Node setup") and
 [`docker/README.md`](../../src/inference_endpoint/evaluation/cua_lite_service/docker/README.md)
 explain each step, the pins and the aarch64 build.
+
+## Build the performance dataset (once)
+
+The performance phase replays
+[`Hcompany/h_cua_perf`](https://huggingface.co/datasets/Hcompany/h_cua_perf):
+18,224 chat-completions requests that a computer-use agent sent in 477 sessions,
+each with its screenshots, tools, recorded output length and the think time
+before it. Each record is the complete request the agent sent at one step, so it
+is replayed as is (`messages` unchanged, one client turn per record), not
+rebuilt from a conversation.
+
+```bash
+mkdir -p $W/perf && cd $W/perf
+# 1. Download (2.5 GB) and check the file against the dataset's metadata
+hf download Hcompany/h_cua_perf --repo-type dataset --local-dir h_cua_perf
+sha256sum h_cua_perf/h_cua.jsonl.zst            # compare with h_cua_perf/h_cua.meta.json
+# 2. Keep the 3 latest screenshots in each request, with the dataset's own tool
+#    (the recorded requests keep 1; older ones are placeholders)
+uv run --no-project --with tyro --with zstandard --with pydantic \
+  python h_cua_perf/trace_processor.py --input-path h_cua_perf/h_cua.jsonl.zst \
+  --output-path h_cua.win3.trace.jsonl.zst --n-screenshots 3
+# 3. Convert to Endpoints rows (one per request; needs the zstd CLI)
+python3 $EP/examples/12_Personal_Assistant_Agent_Example/convert_h_cua_perf.py \
+  --input h_cua.win3.trace.jsonl.zst --output h_cua_perf.win3.endpoints.jsonl
+```
+
+| Trace field         | Converted row                              |
+| ------------------- | ------------------------------------------ |
+| `session_id`        | `conversation_id`                          |
+| position in session | `turn` (1..N), `role: "user"`              |
+| `messages`          | `messages` (unchanged)                     |
+| `tools`             | `tools` (omitted when absent)              |
+| `extra.tool_choice` | `tool_choice`                              |
+| `output_length`     | `max_new_tokens`                           |
+| `delay` (ms)        | `delay_seconds` (absent on the first turn) |
+
+Each request is capped at its recorded output length and the model stops at EOS
+as usual. `--max-sessions N` or `--session-ids ...` converts a subset for a
+shorter run; `--ignore-eos` makes the server generate exactly the recorded
+length instead.
+
+**Payload check (optional).** To confirm the client sends exactly what was
+recorded, replay a small subset against a stub server that logs every request,
+then compare the log with the trace (messages, images, tools, tool choice,
+output cap, per-session order and think times):
+
+```bash
+E=$EP/examples/12_Personal_Assistant_Agent_Example
+zstd -dc h_cua.win3.trace.jsonl.zst | python3 -c 'import sys,json
+seen=[]
+for l in sys.stdin:
+    s=json.loads(l)["session_id"]
+    if s not in seen:
+        if len(seen)==4: break
+        seen.append(s)
+    sys.stdout.write(l)' > check.trace.jsonl
+python3 $E/convert_h_cua_perf.py --input check.trace.jsonl --output check.endpoints.jsonl
+python3 $E/recording_echo_server.py --port 12345 --out check.captured.jsonl &
+PERF_DATASET=$W/perf/check.endpoints.jsonl ENDPOINT_URL=http://127.0.0.1:12345 \
+TOKENIZER=$EP/tests/assets/tokenizers/char_chat REPORT_DIR=$W/perf/check CONCURRENCY=4 \
+  "$EP/.venv/bin/inference-endpoint" benchmark from-config -c $E/minimax_osworld.yaml --mode perf
+python3 $E/verify_payloads.py --trace check.trace.jsonl --captured check.captured.jsonl
+kill %1
+```
 
 ## Run
 
@@ -160,11 +230,15 @@ curl -s "$CUA_LITE_SERVICE_URL/health?endpoint=$ENDPOINT_URL"; echo      # the s
 ### 3. Performance, then OSWorld, back to back
 
 ```bash
-PERF_DATASET=$W/perf/cnn.jsonl TOKENIZER=$MODEL_DIR REPORT_DIR=$W/runs/report \
+PERF_DATASET=$W/perf/h_cua_perf.win3.endpoints.jsonl TOKENIZER=$MODEL_DIR REPORT_DIR=$W/runs/report \
   "$EP/.venv/bin/inference-endpoint" benchmark from-config \
   -c "$EP/examples/12_Personal_Assistant_Agent_Example/minimax_osworld.yaml" --mode both
 ```
 
+`CONCURRENCY` (default 32) is the number of sessions replayed at once; each
+session has one request in flight at a time and waits its recorded think time
+between requests. The performance window ends when the last session has started
+and one finishes; the remaining sessions run to completion outside it.
 `--mode acc` runs OSWorld only. `--mode perf` runs the performance phase only
 and doesn't need the service. Run more OSWorld passes against the same server
 and service with `--mode acc` and a new `REPORT_DIR` each time.
@@ -184,8 +258,12 @@ desktops start only after the performance phase, so they never affect it.
 
 ## Settings and results
 
-The performance phase uses `model_params`: temperature 1.0, top_p 0.95 and
-`PERF_MAX_NEW_TOKENS`. On every turn the OSWorld agent sends:
+The performance phase sends temperature 1.0 and top_p 0.95 (`model_params`; the
+trace records no sampling) and each request's recorded output length as its max
+tokens. Salting is off (it would rewrite the recorded system prompt), and so is
+client-side input-length counting (it would count base64 screenshots as text):
+read prompt tokens and prefix-cache hits from the server's `/metrics`. On every
+turn the OSWorld agent sends:
 
 - temperature 1.0, top_p 0.95 and 8192 max tokens;
 - up to 100 steps per task (`OSWORLD_MAX_TURNS`; CUA-Lite's own `lite.osworld`

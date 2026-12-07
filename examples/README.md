@@ -40,9 +40,9 @@ model on a visual reasoning workload.
 ### [12_Personal_Assistant_Agent_Example](12_Personal_Assistant_Agent_Example/)
 
 A personal assistant (computer-use) agent workload: one run measures
-`MiniMaxAI/MiniMax-M3.1-Flash` serving performance, then, on the same server,
-how well the model completes 216 OSWorld desktop tasks through the CUA-Lite
-service.
+`MiniMaxAI/MiniMax-M3.1-Flash` serving performance on replayed computer-use
+agent traffic (H Company `h_cua_perf`), then, on the same server, how well the
+model completes 216 OSWorld desktop tasks through the CUA-Lite service.
 
 ## Getting Help
 
