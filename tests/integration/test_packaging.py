@@ -15,6 +15,7 @@
 
 """Packaging: the built version comes from release tags (setuptools-scm)."""
 
+import json
 import shutil
 import subprocess
 import tempfile
@@ -41,8 +42,10 @@ BUILD_INPUTS = (
     "src/",
 )
 TAG, LAUNCH = "v2026.12.0.0", "v1.0.0-launch"
+EGG_INFO = "inference_endpoint.egg-info"
+PRETEND_VAR = "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_INFERENCE_ENDPOINT"
 
-_build_cache: dict[tuple[Path, str, bool], Path] = {}
+_build_cache: dict[tuple[Path, str, bool, str | None], Path] = {}
 
 
 def _build_input_files() -> list[str]:
@@ -84,18 +87,26 @@ def build_tree(tmp_path_factory) -> Path:
     return tree
 
 
-def copy_without_git(tree: Path, dest_root: Path) -> Path:
-    """Copy the tree's tracked files only: no ``.git`` and no build artifacts."""
+def copy_without_git(tree: Path, dest_root: Path, *, egg_info: bool = False) -> Path:
+    """Copy the tree's tracked files only: no ``.git`` and no build artifacts.
+
+    ``egg_info`` also copies the root egg-info an earlier build left behind, as
+    ``rsync --exclude .git`` or ``cp -r`` of a built checkout does.
+    """
     dest = dest_root / "plain"
     for rel in git("ls-files", cwd=tree).splitlines():
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(tree / rel, target)
+    if egg_info:
+        shutil.copytree(tree / EGG_INFO, dest / EGG_INFO)
     return dest
 
 
-def build(tree: Path, *, ref: str, wheel_only: bool) -> Path:
-    key = (tree, ref, wheel_only)
+def build(
+    tree: Path, *, ref: str, wheel_only: bool, pretend: str | None = None
+) -> Path:
+    key = (tree, ref, wheel_only, pretend)
     if key not in _build_cache:
         if (tree / ".git").exists():
             git("checkout", "-q", "--detach", ref, cwd=tree)
@@ -103,10 +114,13 @@ def build(tree: Path, *, ref: str, wheel_only: bool) -> Path:
         cmd = ["uv", "build", "--out-dir", str(out)]
         if wheel_only:
             cmd.append("--wheel")
+        env = hermetic_git_env()
+        if pretend is not None:
+            env[PRETEND_VAR] = pretend
         subprocess.run(
             cmd,
             cwd=tree,
-            env=hermetic_git_env(),
+            env=env,
             capture_output=True,
             text=True,
             check=True,
@@ -182,6 +196,33 @@ def test_tree_without_git_reports_unknown_with_same_files(build_tree, tmp_path):
     )
     assert plain.name == "inference_endpoint-0+unknown-py3-none-any.whl"
     assert wheel_names(plain) == wheel_names(with_git)
+
+
+def stale_copy(build_tree: Path, dest_root: Path) -> Path:
+    """A git-less copy carrying the egg-info of an earlier build of a tagged commit."""
+    build(build_tree, ref=TAG, wheel_only=True)
+    stale = copy_without_git(build_tree, dest_root, egg_info=True)
+    recorded = json.loads((stale / EGG_INFO / "scm_version.json").read_text())
+    assert recorded["node"].startswith("g")
+    return stale
+
+
+@pytest.mark.parametrize("wheel_only", [False, True], ids=["sdist-wheel", "direct"])
+def test_tree_without_git_ignores_stale_egg_info(build_tree, tmp_path, wheel_only):
+    stale = stale_copy(build_tree, tmp_path)
+    wheel = only_wheel(build(stale, ref=TAG, wheel_only=wheel_only))
+    assert wheel.name == "inference_endpoint-0+unknown-py3-none-any.whl"
+    info = read_version_module(wheel)
+    assert info["__version__"] == "0+unknown"
+    assert info["__commit_id__"] is None
+
+
+def test_pretend_version_wins_over_stale_egg_info(build_tree, tmp_path):
+    """The image build sets the version through the environment."""
+    stale = stale_copy(build_tree, tmp_path)
+    wheel = only_wheel(build(stale, ref=TAG, wheel_only=True, pretend="2026.12.0.3"))
+    assert wheel.name == "inference_endpoint-2026.12.0.3-py3-none-any.whl"
+    assert read_version_module(wheel)["__commit_id__"] is None
 
 
 def scm_version(tree: Path) -> str:
