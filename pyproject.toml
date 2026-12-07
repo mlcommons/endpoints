@@ -141,7 +141,7 @@ dev = [
     # CVE-2026-22701 / CVE-2026-112907 / CVE-2026-112913 / CVE-2026-112940
     # (filelock) and CVE-2026-22702 / CVE-2026-113713 / CVE-2026-115586
     # (virtualenv).
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "virtualenv==21.14.13",
     # pip is pulled in transitively (pip-audit -> pip-api -> pip); force past
     # PYSEC-2026-3721 (fixed in 26.2), which otherwise fails `uv run pip-audit`.
