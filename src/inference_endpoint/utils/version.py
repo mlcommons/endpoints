@@ -15,6 +15,7 @@
 
 """Version and git information utilities."""
 
+import datetime
 import functools
 import logging
 import os
@@ -31,6 +32,14 @@ except ImportError:
     _build_info = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+# Release tags the version derives from. Mirrors the setuptools-scm
+# `describe_command` in pyproject.toml so a source checkout and a wheel built
+# from it agree: only `v<digits and dots>` tags count (`v1.0.0-launch` doesn't).
+RELEASE_TAG_MATCH = "v[0-9]*"
+RELEASE_TAG_EXCLUDE = "v*[!0-9.]*"
+
+_DESCRIBE_RE = re.compile(r"(?P<tag>.+)-(?P<distance>\d+)-g(?P<sha>[0-9a-f]{40,64})")
 
 # Attestation for code running outside a git checkout, e.g. a container image
 # built with `--build-arg GIT_SHA=...` (scripts/Dockerfile.dev).
@@ -202,6 +211,88 @@ def get_git_sha() -> str | None:
         return None
 
 
+def _dev_version(
+    tag_version: str, distance: int, sha: str, dirty: bool, today: datetime.date
+) -> str:
+    """Version string by setuptools-scm's ``guess-next-dev`` + ``node-and-date``.
+
+    Exactly on a clean tag it is the tag's version. Otherwise the last number is
+    bumped and ``.dev<distance>+g<sha9>`` appended, plus ``.d<YYYYMMDD>`` when the
+    tree is dirty.
+    """
+    numbers = [int(part) for part in tag_version.split(".")]
+    if distance == 0 and not dirty:
+        return ".".join(map(str, numbers))
+    numbers[-1] += 1
+    version = f"{'.'.join(map(str, numbers))}.dev{distance}+g{sha[:9]}"
+    return f"{version}.d{today:%Y%m%d}" if dirty else version
+
+
+def _git_output(*args: str) -> str | None:
+    """Stdout of a read-only git probe in ``_REPO_ROOT``; None on any failure."""
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT_S,
+            check=False,
+            cwd=_REPO_ROOT,
+            env=_git_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def get_git_version() -> str | None:
+    """Version of the endpoints source checkout, computed live from git.
+
+    Applies the setuptools-scm rule (``_dev_version``) to the nearest release
+    tag, so it never lags behind the checkout like install-time metadata does.
+    A checkout with no release tag reports as ``0.0`` plus the commit count.
+
+    Returns:
+        The version string; or None when ``get_git_sha`` can't resolve (not a
+        source checkout, git unavailable) or git's answers are malformed.
+    """
+    sha = get_git_sha()
+    if sha is None:
+        return None
+    dirty = sha.endswith("-dirty")
+    described = _git_output(
+        "describe",
+        "--tags",
+        "--long",
+        "--abbrev=40",
+        "--match",
+        RELEASE_TAG_MATCH,
+        "--exclude",
+        RELEASE_TAG_EXCLUDE,
+    )
+    if described is not None:
+        match = _DESCRIBE_RE.fullmatch(described)
+        if match is None:
+            return None
+        tag, distance, full_sha = match["tag"], int(match["distance"]), match["sha"]
+    else:
+        count = _git_output("rev-list", "--count", "HEAD")
+        head = _git_output("rev-parse", "HEAD")
+        if count is None or head is None or not count.isdigit():
+            return None
+        tag, distance, full_sha = "0.0", int(count), head
+    try:
+        return _dev_version(
+            tag.removeprefix("v"),
+            distance,
+            full_sha,
+            dirty,
+            datetime.datetime.now(datetime.UTC).date(),
+        )
+    except ValueError:
+        return None
+
+
 def get_build_sha() -> str | None:
     """Commit the installed package was built from, from the generated ``_version``.
 
@@ -276,6 +367,17 @@ def _process_git_sha() -> tuple[str | None, str]:
     return resolve_git_sha()
 
 
+@functools.cache
+def _process_version() -> str:
+    return get_git_version() or __version__
+
+
+def get_version() -> str:
+    """Version of the running code: live from git in a source checkout, else the
+    installed metadata. Resolved once per process."""
+    return _process_version()
+
+
 def get_version_info() -> dict[str, str | None]:
     """Get version and git provenance information.
 
@@ -290,7 +392,7 @@ def get_version_info() -> dict[str, str | None]:
     """
     git_sha, git_sha_source = _process_git_sha()
     return {
-        "version": __version__,
+        "version": get_version(),
         "git_sha": git_sha,
         "git_sha_source": git_sha_source,
     }

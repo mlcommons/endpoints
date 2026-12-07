@@ -15,10 +15,13 @@
 
 """Tests for version utilities."""
 
+import datetime
 import importlib.metadata
 import os
+import re
 import shutil
 import subprocess
+import tomllib
 import types
 from pathlib import Path
 
@@ -36,8 +39,10 @@ _PAST_MTIME = 1_000_000_000
 @pytest.fixture(autouse=True)
 def _fresh_process_provenance():
     version_mod._process_git_sha.cache_clear()
+    version_mod._process_version.cache_clear()
     yield
     version_mod._process_git_sha.cache_clear()
+    version_mod._process_version.cache_clear()
 
 
 def _commit_tree(repo: Path, files: dict[str, str], *add_flags: str) -> Path:
@@ -600,7 +605,7 @@ def test_source_tree_without_git_uses_env(tmp_path, monkeypatch):
 def test_get_version_info_shape():
     info = version_mod.get_version_info()
     assert set(info) == {"version", "git_sha", "git_sha_source"}
-    assert info["version"] == __version__
+    assert info["version"] == version_mod.get_version()
     assert info["git_sha_source"] in {"env", "git", "build", "none"}
     assert (info["git_sha"] is None) == (info["git_sha_source"] == "none")
 
@@ -620,11 +625,107 @@ def test_get_version_info_resolves_once_per_process(monkeypatch):
     second = version_mod.get_version_info()
 
     assert second == {
-        "version": __version__,
+        "version": version_mod.get_version(),
         "git_sha": "abc1234",
         "git_sha_source": "git",
     }
     assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Live version
+# ---------------------------------------------------------------------------
+
+SHA = "a83b4697e7aece679c0fe0c46807ed55fdb5f770"
+DAY = datetime.date(2026, 12, 7)
+_SRC_FILE = "src/inference_endpoint/mod.py"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("tag", "distance", "dirty", "expected"),
+    [
+        ("2026.12.0.0", 0, False, "2026.12.0.0"),
+        ("2026.12.0.0", 3, False, "2026.12.0.1.dev3+ga83b4697e"),
+        ("2026.12.0.0", 3, True, "2026.12.0.1.dev3+ga83b4697e.d20261207"),
+        ("2026.12.0.0", 0, True, "2026.12.0.1.dev0+ga83b4697e.d20261207"),
+        ("0.5", 94, False, "0.6.dev94+ga83b4697e"),
+        ("0.0", 1, False, "0.1.dev1+ga83b4697e"),
+    ],
+)
+def test_dev_version_matches_setuptools_scm_rules(tag, distance, dirty, expected):
+    assert version_mod._dev_version(tag, distance, SHA, dirty, DAY) == expected
+
+
+def _live_repo(monkeypatch, tmp_path: Path) -> Path:
+    """A one-commit repo with a tracked source file, set as the source root."""
+    repo = _commit_tree(tmp_path / "repo", {_SRC_FILE: "x = 1\n"})
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", repo.resolve())
+    return repo
+
+
+def _empty_commit(repo: Path, count: int = 1) -> None:
+    for _ in range(count):
+        git("commit", "-q", "--allow-empty", "-m", "c", cwd=repo)
+
+
+@pytest.mark.unit
+def test_live_version_on_tag(monkeypatch, tmp_path):
+    repo = _live_repo(monkeypatch, tmp_path)
+    git("tag", "-a", "v2026.12.0.0", "-m", "t", cwd=repo)
+    assert version_mod.get_git_version() == "2026.12.0.0"
+
+
+@pytest.mark.unit
+def test_live_version_after_tag(monkeypatch, tmp_path):
+    repo = _live_repo(monkeypatch, tmp_path)
+    git("tag", "-a", "v2026.12.0.0", "-m", "t", cwd=repo)
+    _empty_commit(repo, 2)
+    assert version_mod.get_git_version().startswith("2026.12.0.1.dev2+g")
+
+
+@pytest.mark.unit
+def test_live_version_ignores_launch_tag(monkeypatch, tmp_path):
+    repo = _live_repo(monkeypatch, tmp_path)
+    git("tag", "-a", "v2026.12.0.0", "-m", "t", cwd=repo)
+    _empty_commit(repo)
+    git("tag", "-a", "v1.0.0-launch", "-m", "t", cwd=repo)
+    _empty_commit(repo)
+    assert version_mod.get_git_version().startswith("2026.12.0.1.dev2+g")
+
+
+@pytest.mark.unit
+def test_live_version_without_tags(monkeypatch, tmp_path):
+    repo = _live_repo(monkeypatch, tmp_path)
+    _empty_commit(repo, 2)
+    assert re.fullmatch(r"0\.1\.dev3\+g[0-9a-f]{9}", version_mod.get_git_version())
+
+
+@pytest.mark.unit
+def test_live_version_dirty_on_tag(monkeypatch, tmp_path):
+    repo = _live_repo(monkeypatch, tmp_path)
+    git("tag", "-a", "v2026.12.0.0", "-m", "t", cwd=repo)
+    (repo / _SRC_FILE).write_text("x = 2\n")
+    today = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d")
+    version = version_mod.get_git_version()
+    assert version.startswith("2026.12.0.1.dev0+g")
+    assert version.endswith(f".d{today}")
+
+
+@pytest.mark.unit
+def test_version_falls_back_to_metadata_outside_source_layout(monkeypatch):
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", None)
+    assert version_mod.get_git_version() is None
+    assert version_mod.get_version() == __version__
+
+
+@pytest.mark.unit
+def test_describe_filter_matches_pyproject():
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    scm = tomllib.loads(pyproject.read_text())["tool"]["setuptools_scm"]
+    command = scm["scm"]["git"]["describe_command"]
+    assert command[command.index("--match") + 1] == version_mod.RELEASE_TAG_MATCH
+    assert command[command.index("--exclude") + 1] == version_mod.RELEASE_TAG_EXCLUDE
 
 
 # ---------------------------------------------------------------------------

@@ -22,6 +22,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from inference_endpoint.utils import version as version_mod
 
 from tests.test_helpers import git, hermetic_git_env
 
@@ -181,3 +182,27 @@ def test_tree_without_git_reports_unknown_with_same_files(build_tree, tmp_path):
     )
     assert plain.name == "inference_endpoint-0+unknown-py3-none-any.whl"
     assert wheel_names(plain) == wheel_names(with_git)
+
+
+@pytest.mark.parametrize("ref", [TAG, LAUNCH], ids=["tag", "past-tag"])
+def test_live_version_matches_setuptools_scm(build_tree, monkeypatch, ref):
+    git("checkout", "-q", "--detach", ref, cwd=build_tree)
+    expected = subprocess.run(
+        [
+            "uvx",
+            "--from",
+            "setuptools-scm==10.3.4",
+            "--with",
+            "vcs-versioning==2.6.0",
+            "python",
+            "-m",
+            "setuptools_scm",
+        ],
+        cwd=build_tree,
+        env=hermetic_git_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", build_tree.resolve())
+    assert version_mod.get_git_version() == expected
