@@ -48,6 +48,10 @@ if TYPE_CHECKING:  # circular-avoidance
 _MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 _POINT_DIR_PATTERN = re.compile(r"r(\d+)")
 
+# A direct system can retain its implementation and documentation beside its
+# models. These directories are shared artifacts, not model submissions.
+_DIRECT_SYSTEM_SHARED_DIRECTORIES = frozenset({"docs", "src"})
+
 # Each `<system, model>` tuple's artifact bytes: the per-file cap times a
 # generous fan-out (32 points x 7 artifacts). One upload's pool siblings spend
 # independent pots, so one tuple cannot exhaust the other tuples' read budget.
@@ -194,7 +198,7 @@ class Node:
         if (
             self.kind is RuleScopes.SUBMISSION
             and self.parent is None
-            and not (self.dir / "results").is_dir()
+            and not _has_pool_shape(self.dir)
         ):
             # A single-system upload's root is only a wrapper. Its synthesized
             # system child owns and reads their shared directory's artifacts.
@@ -385,12 +389,30 @@ class PointNode(Node, kind=RuleScopes.POINT):
 _BRANCH = {RuleScopes.SYSTEM: RuleScopes.PARETO, RuleScopes.PARETO: RuleScopes.POINT}
 
 
+def _has_pool_shape(root: Path) -> bool:
+    """Whether a direct-system input has a `results/` pool directory.
+
+    An `r<N>` directory directly below `results` identifies a model named
+    `results`, not a pool directory. Symlinks never select the pool walk.
+    """
+    results = root / "results"
+    if results.is_symlink() or not results.is_dir():
+        return False
+    return not any(
+        not entry.is_symlink()
+        and entry.is_dir()
+        and _POINT_DIR_PATTERN.fullmatch(entry.name)
+        for entry in results.iterdir()
+    )
+
+
 def _walk(
     parent: Node,
     kind: RuleScopes,
     where: Path,
     *,
     local_budget_refusals: bool,
+    ignored_names: frozenset[str] | None = None,
 ) -> tuple[Node, ...]:
     """`parent`'s children of `kind` below `where`, each with their own subtree.
 
@@ -403,8 +425,9 @@ def _walk(
     outside the upload. Plain files with other names stay ignored: uploads
     carry them.
 
-    The refusal is recorded on `parent`: entries of its own directory listing
-    no kind can take make its scope unjudgeable.
+    Refusals that cannot name one model belong to `parent`. At a system/model
+    boundary, a bad model directory instead becomes a refused Pareto node beside
+    its healthy siblings.
 
     Args:
         parent (Node): The node whose children are walked.
@@ -412,6 +435,9 @@ def _walk(
         where (Path): The directory the children are listed under.
         local_budget_refusals (bool): Whether a pareto's budget exhaustion becomes
             a refusal on that pareto instead of escaping the walk.
+        ignored_names (frozenset[str] | None): Child names excluded from discovery
+            before filesystem probes. Direct-system shared folders use this.
+            (Default: None)
     Returns:
         tuple[Node, ...]: The children of `kind`, sorted by name, each with their
             own subtree below it.
@@ -421,19 +447,28 @@ def _walk(
     for entry in sorted(
         where.iterdir() if where.is_dir() else [], key=lambda p: p.name
     ):
+        if ignored_names is not None and entry.name in ignored_names:
+            continue
         point_named = _POINT_DIR_PATTERN.fullmatch(entry.name) is not None
-        if not entry.is_dir():
-            if kind == RuleScopes.POINT and point_named:
-                unreachable.append(f"{entry.name} (a point is a directory)")
-            continue
+        reason: str | None = None
         if entry.is_symlink():
-            unreachable.append(f"{entry.name} (a symlinked directory)")
+            reason = f"{entry.name} (a symlinked directory)"
+        elif not entry.is_dir():
+            if kind == RuleScopes.POINT and point_named:
+                reason = f"{entry.name} (a point is a directory)"
+        elif kind == RuleScopes.POINT and not point_named:
+            reason = f"{entry.name} (not an `r<N>` point directory)"
+        elif not _inside(parent.dir, entry):
+            reason = f"{entry.name} (resolves outside the upload)"
+        if reason is not None:
+            if parent.kind == RuleScopes.SYSTEM and kind == RuleScopes.PARETO:
+                node = Node(kind, entry, parent)
+                node.refusals = (f"{where} holds entries no check can reach: {reason}",)
+                children.append(node)
+            else:
+                unreachable.append(reason)
             continue
-        if kind == RuleScopes.POINT and not point_named:
-            unreachable.append(f"{entry.name} (not an `r<N>` point directory)")
-            continue
-        if not _inside(parent.dir, entry):
-            unreachable.append(f"{entry.name} (resolves outside the upload)")
+        if reason is None and not entry.is_dir():
             continue
         node = Node(kind, entry, parent)
         below = _BRANCH.get(kind)
@@ -450,6 +485,14 @@ def _walk(
                     raise
                 node.children = ()
                 node.refusals = (str(exc),)
+            except OSError as error:
+                if kind not in (RuleScopes.SYSTEM, RuleScopes.PARETO):
+                    raise
+                node.children = ()
+                node.refusals = (
+                    *node.refusals,
+                    f"{entry} cannot be inspected: {error.strerror or str(error)}",
+                )
         children.append(node)
     if unreachable:
         # The listing belongs to `parent`: its own scope cannot be judged, and
@@ -482,7 +525,7 @@ def _submission_children(
             input had the `results/` pool-root shape.
     """
     results = root / "results"
-    if results.is_dir():
+    if _has_pool_shape(root):
         return (
             _walk(
                 submission,
@@ -498,6 +541,7 @@ def _submission_children(
         RuleScopes.PARETO,
         root,
         local_budget_refusals=local_budget_refusals,
+        ignored_names=_DIRECT_SYSTEM_SHARED_DIRECTORIES,
     )
     # The wrapper root and the system node share one directory here: the
     # mapped artifacts in it (`system_power.json` and the like) are the

@@ -125,16 +125,27 @@ class Finding:
         """
         _validate_points(submission)
         loader_paths = tuple(record.path for record in submission.refused)
-        cohort_refusals = _validate_artifacts(submission, loader_paths)
+        # Public records name individual submissions. Covering paths also exclude
+        # shared system/root scopes whose bad artifacts produced those records.
+        covered_paths = set(loader_paths)
+        cohort_refusals = _validate_artifacts(
+            submission, loader_paths, coverage=covered_paths
+        )
         notes, declared_refusals = _validate_declared_values(
-            cohort, submission, loader_paths
+            cohort, submission, loader_paths, coverage=covered_paths
         )
         cohort_refusals = (*cohort_refusals, *declared_refusals)
         _validate_ruleset_needs(cohort, submission)
         candidates = _collect_candidates(cohort)
         refusal_paths = tuple(
             dict.fromkeys(
-                record.path for record in (*submission.refused, *cohort_refusals)
+                (
+                    *covered_paths,
+                    *(
+                        record.path
+                        for record in (*submission.refused, *cohort_refusals)
+                    ),
+                )
             )
         )
         gate = _GateResolver(
@@ -223,7 +234,14 @@ def _validate_points(submission: Submission) -> None:
     would otherwise escape every check (while still vouching for dependents),
     and a shared or foreign node would corrupt counts, regions and derivations.
     """
-    if not submission.points:
+    root = _tree_root(submission)
+    refusal_paths = tuple(record.path for record in submission.refused)
+    tree = {
+        id(node): node
+        for node in _all_nodes(root)
+        if node.kind == RuleScopes.POINT and not _excluded(node, refusal_paths)
+    }
+    if not submission.points and not tree:
         if submission.refused:
             return
         raise ValueError("submission has no measurement points to check")
@@ -232,13 +250,6 @@ def _validate_points(submission: Submission) -> None:
             raise ValueError(
                 f"point at concurrency {point.concurrency} needs its point node"
             )
-    root = _tree_root(submission)
-    refusal_paths = tuple(record.path for record in submission.refused)
-    tree = {
-        id(node): node
-        for node in _all_nodes(root)
-        if node.kind == RuleScopes.POINT and not _excluded(node, refusal_paths)
-    }
     seen: dict[int, Point] = {}
     for point in submission.points:
         node = point.node
@@ -258,7 +269,7 @@ def _validate_points(submission: Submission) -> None:
     uncarried = [node for token, node in tree.items() if token not in seen]
     if uncarried:
         raise ValueError(
-            f"run directory {uncarried[0].dir.name} has no carried measurement point"
+            f"run directory {uncarried[0].dir} has no carried measurement point"
         )
 
 
@@ -291,7 +302,10 @@ def _refusal_records(node: Node, message: str) -> tuple[RefusedSubmission, ...]:
 
 
 def _validate_artifacts(
-    submission: Submission, refusal_paths: Sequence[Path]
+    submission: Submission,
+    refusal_paths: Sequence[Path],
+    *,
+    coverage: set[Path] | None = None,
 ) -> tuple[RefusedSubmission, ...]:
     """Return local refusal records for artifacts that failed to parse.
 
@@ -304,12 +318,18 @@ def _validate_artifacts(
             continue
         for name, (_, error) in sorted(node.artifacts.items()):
             if error is not None:
+                if coverage is not None:
+                    coverage.add(_refusal_unit(node).dir)
                 refusals.extend(_refusal_records(node, f"{node.dir / name}: {error}"))
     return tuple(refusals)
 
 
 def _validate_declared_values(
-    cohort: Cohort, submission: Submission, refusal_paths: Sequence[Path]
+    cohort: Cohort,
+    submission: Submission,
+    refusal_paths: Sequence[Path],
+    *,
+    coverage: set[Path] | None = None,
 ) -> tuple[tuple[str, ...], tuple[RefusedSubmission, ...]]:
     """Validate fact shapes and isolate each declaration failure.
 
@@ -331,6 +351,8 @@ def _validate_declared_values(
         try:
             shape_notes = cohort.refs.validate_values(node.kind.value, fields)
         except ValueError as exc:
+            if coverage is not None:
+                coverage.add(_refusal_unit(node).dir)
             refusals.extend(_refusal_records(node, f"{node.dir}: {exc}"))
             continue
         notes.extend(f"{kind}: {node.dir}: {message}" for kind, message in shape_notes)
