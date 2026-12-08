@@ -101,9 +101,9 @@ Run a cohort against one submission with the CLI:
 python -m inference_endpoint.validation my_cohort submission_result_directory/
 ```
 
-The submission argument is the directory containing `results/`, with
-`results/<system>/<model>/r<N>/` below it. Do not pass `results/<system>` or a
-single model directory: they contain no submission-level `results/` tree.
+The submission argument is either the upload root
+(`results/<system>/<model>/r<N>/` below it) or one `<system>` directory with its
+models and `system_power.json`. Do not pass a single model directory.
 
 Select the cohort directory matching every curve point's declared
 `target_cohort`. Provide every point in the curve. Point counts, concurrency
@@ -170,6 +170,12 @@ stays addressable as `full_run_system_tps`. A video model (the catalog's
 `frames_per_sample`) reports frames per second as `system_fps` (and
 `full_run_system_fps`) instead, and the point's throughput is read from it.
 
+The loader captures each root's structural evidence once. Pool roots require
+`docs/` and implementation documentation beside `results/`. Root-level structure
+checks are gated off for a single-system input. Shared-path declarations resolve
+against and are checked under that input root. Later filesystem changes do not
+alter the captured tree; rebuild it to validate those changes.
+
 A submission may carry several paretos - one `<system>/<model>` pair each; each
 check runs once per instance of its scope ("Check blocks" below), so a
 `pareto.yaml` check judges every pareto in turn, and a `point.yaml` check every
@@ -207,18 +213,29 @@ the number it spells and prints
 `coerced: <dir>: <path>: '<text>' read as <number>` on stderr: a shape note, not
 a finding (see "The cohort's `valid_refs.yaml`").
 
-Exit codes, in plain words:
+Use the exit code to distinguish the outcomes:
 
-- `0` - every applicable check held, or the checks that did not hold failed only
-  at `warn` severity (a warning is reported and passes through).
-- `1` - at least one failing `fail` finding (`B blocking` nonzero): the
-  submission is blocked.
-- `2` - the cohort or the submission was refused before any check ran (a
-  duplicate check id, a check naming a fact the cohort's `valid_refs.yaml` does
-  not declare, a run directory without its `system_tps`, ...).
+- `0`: every submission was accepted. Warnings do not block acceptance.
+- `1`: a submission was rejected or refused.
+- `2`: the cohort or input failed before submissions could be judged.
 
-Severity shapes the submission's fate, not premise vouching: a failing `warn`
-still withholds its `needs` dependents.
+Each submission also receives a verdict:
+
+```text
+submission sys/model: accepted
+submission sys/other: rejected (2 failing, 1 blocking)
+submission sys/last: refused (<why>)
+3 submission(s): 1 accepted, 1 rejected, 1 refused
+```
+
+- `accepted`: no blocking finding or refusal applies to the submission.
+- `rejected`: the submission has at least one blocking finding.
+- `refused`: required evidence cannot be judged, but healthy siblings remain
+  judgeable.
+
+Only a cohort fault or a fault preventing the input walk exits 2.
+Submission-local faults retain the healthy siblings' verdicts. A failing `warn`
+finding still withholds its `needs` dependents.
 
 ## 3. How the files are written
 
@@ -779,28 +796,42 @@ unchecked).
     `gates_checked` (from the catalog's per-set `targets`; an upload carrying
     any of these reads as unscored)
   - `<scope>.results.<key>` - `results.json` (the results summary rollup)
-- `derived.<name>` - the thirteen per-pareto derivations (see `DESIGN.md` for
-  each source formula). Only `pareto.yaml`/`point.yaml` rows may name them:
-  - `derived.offline_ordering` - Section 5.7.2's pair-of-clauses verdict
-  - `derived.point_cap` - Section 5.6's `<=32`
-  - `derived.point_count` - the pareto's measurement-point count
-  - `derived.point_count_min` - Section 5.3's minimum count
-  - `derived.accuracy_run_count` - points carrying an `accuracy_results.json`
-  - `derived.accuracy_run_count_requirement` - Section 4.3's `N`
-  - `derived.uncovered_regions` - Section 5.4's mandatory regions with no point
-  - `derived.offline_points` - the points carrying an `offline` declaration
-  - `derived.agentic` - the catalog's agentic flag for the declared model (the
-    declared shape's reading where no catalog entry exists)
-  - `derived.unknown_seed_sets` - declarations outside the pinned seed policy;
-    missing or falsey declarations read as `<missing>`
-  - `derived.seed_adoption_misses` - original-cohort, adoption-window, malformed
-    target, and amendment-retention misses
-  - `derived.seed_runtime_mismatch_points` - concurrencies with missing,
-    partial, or disagreeing runtime seed pairs
-  - `derived.out_of_range_points` - Section 5.4's flagged points tuple
+- `derived.<name>` - the thirty-one per-pareto derivations (see `DESIGN.md` for
+  their formulas). Only `pareto.yaml` and `point.yaml` may name them:
+  - `derived.offline_ordering` - Section 5.7.2's pair-of-clauses verdict.
+  - `derived.point_cap`, `derived.point_count`, and `derived.point_count_min` -
+    Section 5.6's cap and Section 5.3's counts.
+  - `derived.uncovered_regions`, `derived.offline_points`, and
+    `derived.out_of_range_points` - the region and Offline shape facts.
+  - `derived.accuracy_uncovered_regions` and
+    `derived.offline_points_missing_accuracy` - mandatory regions or Offline
+    points without usable validation evidence.
+  - `derived.excess_accuracy_results` - unexpected duplicate, choice-point, or
+    margin accuracy carriers.
+  - `derived.entryless_accuracy_points` - readable accuracy documents without
+    complete, finite validation evidence.
+  - `derived.accuracy_gate_misses` - target, sample-minimum, completeness, and
+    score-unit misses from the declared model's catalog entry.
+  - `derived.nodes_used_problems`, `derived.maximal_engagement_problems`, and
+    `derived.tps_per_kw_mismatches` - allocation and normalized-power problems.
+  - `derived.accounting_mismatch_points`, `derived.system_tps_mismatch_points`,
+    `derived.tps_utilization_mismatch_points`, and
+    `derived.tps_per_user_mismatches` - throughput evidence inconsistencies.
+  - `derived.agentic_inline_accuracy_misses`,
+    `derived.agentic_swebench_accuracy_misses`, and
+    `derived.agentic_osl_band_misses` - the exact model's inline, SWE-bench, and
+    full-run OSL target misses.
+  - `derived.structure_misses`, `derived.input_shape`, and
+    `derived.unresolved_shared_paths` - captured layout, input shape, and
+    shared-path evidence.
+  - `derived.agentic` - the catalog flag for the declared model, with a
+    declared-shape fallback if no catalog entry exists.
+  - `derived.unknown_seed_sets`, `derived.seed_adoption_misses`, and
+    `derived.seed_runtime_mismatch_points` - published-set membership, adoption,
+    and runtime-seed evidence.
   - `derived.token_output` - whether the declared model answers in tokens (false
-    for a catalog model with `frames_per_sample`: a video benchmark)
-  - `derived.model_count` - the distinct `model_name`s the points declare
+    for a catalog model with `frames_per_sample`: a video benchmark).
+  - `derived.model_count` - the distinct `model_name`s the points declare.
 - `ruleset` - the packaged ruleset the cohort's `cohort.yaml` names (a
   registered round, e.g. `mlperf-inference-v6.1`):
   - `ruleset.models.<name>.<key>` - model definitions (the round's `models.py`)
