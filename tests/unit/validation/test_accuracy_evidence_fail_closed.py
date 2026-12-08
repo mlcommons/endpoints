@@ -21,11 +21,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from submission_helpers import OMITTED, Run, write_run, write_upload
-
 from inference_endpoint.validation.accuracy import load_accuracy_document_entries
 from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.pareto import Pareto
+from submission_helpers import OMITTED, Run, write_run, write_upload
 
 pytestmark = pytest.mark.unit
 
@@ -311,6 +310,53 @@ def test_complete_valid_model_without_declared_targets_still_passes(tmp_path):
     assert pareto.accuracy_gate_misses() == ()
     assert pareto.entryless_accuracy_points() == ()
     assert "low_latency" not in pareto.accuracy_uncovered_regions()
+
+
+def test_declared_sample_minimum_applies_without_metric_targets(tmp_path):
+    model = {
+        "accuracy_targets": {},
+        "accuracy_datasets": {"dataset": {"unit_samples": 2, "num_repeats": 4}},
+    }
+    pareto = _pareto(
+        tmp_path,
+        _document(
+            _entry(
+                unit_samples=1,
+                total_samples=1,
+                dataset_type="accuracy",
+                complete=True,
+            )
+        ),
+        model=model,
+    )
+
+    assert pareto.accuracy_gate_misses() == (
+        "c16: dataset has 1 issued accuracy samples < declared minimum 8",
+    )
+
+
+def test_missing_declared_set_is_reported_without_metric_targets(tmp_path):
+    model = {
+        "accuracy_targets": {},
+        "accuracy_datasets": {"dataset": {}, "missing": {}},
+    }
+    pareto = _pareto(tmp_path, _document(_entry()), model=model)
+
+    assert pareto.accuracy_gate_misses() == (
+        "c16: no accuracy entry for declared set(s) missing",
+    )
+
+
+def test_duplicate_declared_set_is_reported_without_metric_targets(tmp_path):
+    model = {
+        "accuracy_targets": {},
+        "accuracy_datasets": {"dataset": {}},
+    }
+    pareto = _pareto(tmp_path, _document(_entry(), _entry()), model=model)
+
+    assert pareto.accuracy_gate_misses() == (
+        "c16: multiple accuracy entries for declared set dataset",
+    )
 
 
 def test_every_declared_set_must_have_an_entry(tmp_path):
