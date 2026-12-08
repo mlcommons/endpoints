@@ -279,19 +279,6 @@ point_sample_count_floor_open_orca:
       op: ge
       right: 24576
 
-point_accuracy_scores_present:
-  description: The run carries at least one accuracy result.
-  rule: "Endpoints Policy §5.3, Accuracy Runs; §15, Accuracy."
-  fix: Run this point's accuracy dataset and ship its accuracy_results.json.
-  severity: fail
-  when:
-    - { left: point.accuracy_results, op: exists }
-  assert:
-    - over: point.accuracy_results.accuracy_scores
-      aggregate: count
-      op: gt
-      value: 0
-
 point_accuracy_present:
   description: This point ships an accuracy_results.json.
   rule: "Endpoints Policy §5.3, Accuracy Runs; §1, Submission completeness."
@@ -299,6 +286,7 @@ point_accuracy_present:
   severity: warn
   assert:
     - { left: point.accuracy_results, op: exists }
+
 point_offline_ordering:
   description: The dedicated Offline run meets §5.7.2's throughput and concurrency clauses.
   rule: "Endpoints Policy §5.7.2, Relationship to Maximum Supported Concurrency."

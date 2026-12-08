@@ -44,8 +44,8 @@ point:
     shared_docs: { type: str }
     division: { type: str }
     max_supported_concurrency: { type: int }
-    nodes_used: { type: list }
-    dp_shortfall: dict
+    nodes_used: { type: list, nullable: true }
+    dp_shortfall: { type: dict, nullable: true }
     speculative_decoding: dict
     warmup:
       duration_s: { type: int }
@@ -170,6 +170,9 @@ point:
     cooling: { type: str }
     node_sets: { type: list }
     accelerators: dict
+    # `disaggregated` accepts legacy `true` and numeric integer values > 1.
+    # This grammar has no bool/int union. Derivation reads that raw evidence;
+    # the field otherwise stays an ignored extra declaration.
     tensor_parallel: { type: int }
     pipeline_parallel: { type: int }
     expert_parallel: { type: int }
@@ -182,7 +185,8 @@ point:
     complete: { type: bool }
     state: { type: str }
     qps: { type: float, nullable: true }
-    duration_ns: { type: int, nullable: true }
+    duration_ns: { type: float, nullable: true }
+    legacy_loadgen_window_duration_ns: { type: int, nullable: true }
     n_samples_issued: { type: int }
     n_samples_completed: { type: int }
     n_samples_failed: { type: int }
