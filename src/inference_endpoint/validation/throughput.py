@@ -174,7 +174,7 @@ def tps_per_user_mismatches(pareto: Pareto) -> tuple[str, ...]:
                 f"c{point.concurrency}: tpot P90 implies non-finite tps_per_user"
             )
             continue
-        if abs(stored - derived) / max(abs(derived), 1e-9) > 0.01:
+        if abs(stored - derived) / derived > TPS_TOLERANCE:
             mismatches.append(
                 f"c{point.concurrency}: tps_per_user {stored} against "
                 f"{derived:.4f} (P90 {p90_ms:.4f} ms)"
