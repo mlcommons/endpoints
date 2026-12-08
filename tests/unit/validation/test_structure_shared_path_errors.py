@@ -18,15 +18,16 @@
 import errno
 import os
 import shutil
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from submission_helpers import Run, write_run, write_upload
-
+from inference_endpoint.validation import structure
 from inference_endpoint.validation.check import Check, Cohort
 from inference_endpoint.validation.runner import Finding, submission_verdicts
 from inference_endpoint.validation.submission import Submission
+from submission_helpers import Run, write_run, write_upload
 
 pytestmark = pytest.mark.unit
 
@@ -54,6 +55,16 @@ def _fail_path_probe(
     error: OSError | RuntimeError,
 ) -> None:
     """Raise `error` only when `candidate` reaches the selected path probe."""
+    if probe == "scandir":
+        live_scandir = structure.os.scandir
+
+        def selected_scandir(path: Path):
+            if path == candidate:
+                raise error
+            return live_scandir(path)
+
+        monkeypatch.setattr(structure.os, "scandir", selected_scandir)
+        return
     live_probe = getattr(Path, probe)
 
     def selected_probe(path: Path):
@@ -357,14 +368,12 @@ def test_unreadable_implementation_capture_preserves_healthy_siblings(
     healthy.mkdir()
     (healthy / "README.md").write_text("implementation", encoding="utf-8")
     (root / "src" / "z-without-readme").mkdir()
-    live_iterdir = Path.iterdir
-
-    def selected_iterdir(path: Path):
-        if path == implementation:
-            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
-        return live_iterdir(path)
-
-    monkeypatch.setattr(Path, "iterdir", selected_iterdir)
+    _fail_path_probe(
+        monkeypatch,
+        "scandir",
+        implementation,
+        PermissionError(errno.EACCES, os.strerror(errno.EACCES)),
+    )
     loaded = write_upload(root, {SYSTEM: [RUN]})
 
     assert loaded.tree.refusals == ()
@@ -379,14 +388,12 @@ def test_implementation_capture_does_not_hide_programming_errors(
 ) -> None:
     root = _whole_root(tmp_path)
     implementation = root / "src" / "impl"
-    live_iterdir = Path.iterdir
-
-    def selected_iterdir(path: Path):
-        if path == implementation:
-            raise RuntimeError("iterator programming error")
-        return live_iterdir(path)
-
-    monkeypatch.setattr(Path, "iterdir", selected_iterdir)
+    _fail_path_probe(
+        monkeypatch,
+        "scandir",
+        implementation,
+        RuntimeError("iterator programming error"),
+    )
     with pytest.raises(RuntimeError, match="^iterator programming error$"):
         write_upload(root, {SYSTEM: [RUN]})
 
@@ -461,3 +468,41 @@ def test_ambiguous_duplicate_pointer_document_is_a_refusal_not_a_pass(
     assert collected.refusals == ()
     assert verdicts["bad"].accepted is False
     assert verdicts["healthy"].accepted is True
+
+
+def test_structure_capture_stops_at_its_directory_entry_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _whole_root(tmp_path)
+    (root / "src" / "extra-a").mkdir()
+    (root / "src" / "extra-b").mkdir()
+    source = root / "src"
+    source_reads = 0
+    live_scandir = structure.os.scandir
+
+    @contextmanager
+    def monitored_scandir(path: Path):
+        with live_scandir(path) as candidates:
+
+            def counted_entries():
+                nonlocal source_reads
+                for candidate in candidates:
+                    if path == source:
+                        source_reads += 1
+                    yield candidate
+
+            yield counted_entries()
+
+    def forbid_implementation(_root: Path, _implementation: Path) -> None:
+        raise AssertionError("implementation probed after the directory limit")
+
+    monkeypatch.setattr(structure.os, "scandir", monitored_scandir)
+    monkeypatch.setattr(structure, "_MAX_DIRECTORY_ENTRIES", 2)
+    monkeypatch.setattr(structure, "_capture_implementation", forbid_implementation)
+
+    pareto = write_upload(root, {SYSTEM: [RUN]}).paretos[0]
+
+    assert source_reads == 3
+    assert pareto.structure_misses() == (
+        "src/ is unreadable (more than 2 directory entries)",
+    )
