@@ -1124,6 +1124,45 @@ class TestRefusedClaims:
         assert verdicts["good"].refusal is None
         assert verdicts["bad"].refusal
 
+    @pytest.mark.unit
+    def test_a_system_refusal_does_not_block_a_healthy_system(self, tmp_path):
+        root = tmp_path / "upload"
+        write_run(root / "results" / "bad" / "model" / "r16", Run(concurrency=16))
+        write_run(root / "results" / "good" / "model" / "r16", Run(concurrency=16))
+        (root / "results" / "bad" / "system_power.json").write_text(
+            "{", encoding="utf-8"
+        )
+        (root / "results" / "good" / "system_power.json").write_text(
+            '{"total": 1.0}', encoding="utf-8"
+        )
+        submission = Submission.from_directory(root)
+        prerequisite = _check(
+            "power_present",
+            scope="system",
+            assert_=[{"left": "system.system_power.total", "op": "eq", "right": 1.0}],
+        )
+        dependent = _check(
+            "pool_total",
+            scope="submission",
+            needs=["power_present"],
+            assert_=[LITERAL_ROW],
+        )
+
+        collected = Finding.collect(Cohort((prerequisite, dependent)), submission)
+        verdicts = {
+            verdict.path.parent.name: verdict
+            for verdict in submission_verdicts(submission, collected)
+        }
+
+        assert verdicts["good"].accepted
+        assert verdicts["good"].blocking == 0
+        assert verdicts["bad"].refusal
+        assert all(
+            finding.node_directory != root
+            for finding in collected.findings
+            if finding.check_id == "pool_total"
+        )
+
 
 class TestEvaluationLocalRefusals:
     """A cohort's declaration must not contaminate the caller's shared tree."""
@@ -1251,6 +1290,30 @@ class TestCanonicalRefusalScope:
         assert verdict.path == root
         assert verdict.refusal == "local refusal"
         assert not verdict.accepted
+
+    @pytest.mark.unit
+    def test_an_explicit_refusal_does_not_hide_an_uncarried_healthy_point(
+        self, tmp_path
+    ):
+        root = tmp_path / "upload"
+        loaded = write_upload(
+            root,
+            {
+                ("sys", "bad"): [Run(concurrency=16)],
+                ("sys", "good"): [Run(concurrency=32)],
+            },
+        )
+        submission = Submission(
+            loaded.tree,
+            (),
+            (RefusedSubmission(root / "results" / "sys" / "bad", "bad model"),),
+        )
+        check = _check("healthy", assert_=[LITERAL_ROW])
+
+        with pytest.raises(ValueError, match="no carried measurement point") as error:
+            Finding.collect(Cohort((check,)), submission)
+
+        assert str(root / "results" / "sys" / "good" / "r32") in str(error.value)
 
 
 class TestWhenRowRefusalIsolation:

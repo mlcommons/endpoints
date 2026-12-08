@@ -601,6 +601,60 @@ class TestThresholdsPerShape:
         assert "same model_name" in upload.refused[0].message
 
 
+class TestLocalDiscoveryRefusals:
+    """One bad model directory never suppresses healthy model directories."""
+
+    @pytest.mark.unit
+    def test_symlinked_models_refuse_only_their_own_paths(self, tmp_path):
+        root = tmp_path / "upload"
+        write_run(root / "results" / "sys" / "good" / "r16", Run())
+        write_run(root / "results" / "other" / "model" / "r16", Run())
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        for name in ("bad-a", "bad-b"):
+            (root / "results" / "sys" / name).symlink_to(
+                outside, target_is_directory=True
+            )
+
+        loaded = Submission.from_directory(root)
+
+        assert {pareto.node.dir.relative_to(root) for pareto in loaded.paretos} == {
+            Path("results/sys/good"),
+            Path("results/other/model"),
+        }
+        assert [record.path.relative_to(root) for record in loaded.refused] == [
+            Path("results/sys/bad-a"),
+            Path("results/sys/bad-b"),
+        ]
+        assert all("symlinked directory" in record.message for record in loaded.refused)
+        system = next(node for node in loaded.tree.children if node.dir.name == "sys")
+        assert system.refusals == ()
+
+    @pytest.mark.unit
+    def test_an_unreadable_model_preserves_a_healthy_sibling(
+        self, tmp_path, monkeypatch
+    ):
+        root = tmp_path / "upload"
+        good = root / "results" / "sys" / "good"
+        bad = root / "results" / "sys" / "bad"
+        write_run(good / "r16", Run())
+        write_run(bad / "r16", Run())
+        live_iterdir = Path.iterdir
+
+        def constrained_iterdir(path: Path):
+            if path == bad:
+                raise PermissionError("model enumeration denied")
+            return live_iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", constrained_iterdir)
+
+        loaded = Submission.from_directory(root)
+
+        assert [pareto.node.dir.name for pareto in loaded.paretos] == ["good"]
+        assert [record.path for record in loaded.refused] == [bad]
+        assert "model enumeration denied" in loaded.refused[0].message
+
+
 class TestCoverageAndCounts:
     """`uncovered_regions` and `offline_points`: shape facts derived per pareto."""
 
