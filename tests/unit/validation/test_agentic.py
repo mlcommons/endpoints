@@ -26,10 +26,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, cast
 
-import pytest
-from submission_helpers import Run, write_run, write_upload
-
 import inference_endpoint
+import pytest
 from inference_endpoint.validation.accuracy import (
     accuracy_band_carriers,
     load_accuracy_document_entries,
@@ -40,9 +38,12 @@ from inference_endpoint.validation.agentic import (
     agentic_swebench_accuracy_misses,
 )
 from inference_endpoint.validation.catalog import Catalog
+from inference_endpoint.validation.check import Cohort
 from inference_endpoint.validation.pareto import Pareto
 from inference_endpoint.validation.regions import MANDATORY_REGIONS, RegionKind
+from inference_endpoint.validation.runner import Finding
 from inference_endpoint.validation.submission import Submission
+from submission_helpers import Run, write_run, write_upload
 
 pytestmark = pytest.mark.unit
 
@@ -57,6 +58,12 @@ _DERIVATIONS = {
     "inline": agentic_inline_accuracy_misses,
     "swebench": agentic_swebench_accuracy_misses,
     "osl": agentic_osl_band_misses,
+}
+
+_AGENTIC_CHECK_IDS = {
+    "inline": "pareto_agentic_inline_accuracy",
+    "swebench": "pareto_agentic_swebench_accuracy",
+    "osl": "pareto_agentic_osl_band",
 }
 
 
@@ -306,6 +313,16 @@ def _pareto(tmp_path: Path, case: EvidenceCase, **kwargs: Any) -> Pareto:
     return submission.paretos[0]
 
 
+def _agentic_findings(submission: Submission) -> tuple[Finding, ...]:
+    """Collect the three exact shipped checks against real temporary artifacts."""
+    cohort = Cohort.from_directory(COHORT)
+    checks = tuple(
+        check for check in cohort.checks if check.id in _AGENTIC_CHECK_IDS.values()
+    )
+    assert len(checks) == len(_AGENTIC_CHECK_IDS)
+    return Finding.collect(Cohort(checks, refs=cohort.refs), submission).findings
+
+
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.model)
 def test_shipped_model_passes_all_scalar_targets_with_four_role_observations(
     tmp_path: Path, case: EvidenceCase
@@ -331,6 +348,52 @@ def test_shipped_model_passes_all_scalar_targets_with_four_role_observations(
     assert first_swe["num_repeats"] == 4
 
 
+def test_shipped_agentic_checks_pass_with_each_models_own_thresholds(
+    tmp_path: Path,
+) -> None:
+    """Two exact models dispatch through all three shipped checks independently."""
+    submission: Submission | None = None
+    for case in CASES[:2]:
+        submission = _write_agentic_submission(tmp_path, case)
+    assert submission is not None
+
+    outcomes = {
+        (finding.node_directory.name, finding.check_id): finding.verdict.ok
+        for finding in _agentic_findings(submission)
+    }
+    assert outcomes == {
+        (case.model, check_id): True
+        for case in CASES[:2]
+        for check_id in _AGENTIC_CHECK_IDS.values()
+    }
+
+
+def test_shipped_agentic_checks_fail_with_each_models_own_thresholds(
+    tmp_path: Path,
+) -> None:
+    """Below-floor evidence fails all three checks without borrowing another model."""
+    submission: Submission | None = None
+    for case in CASES[:2]:
+        submission = _write_agentic_submission(
+            tmp_path,
+            case,
+            inline_scores=case.inline_fail,
+            swe_scores=case.swe_fail,
+            osl_averages=case.osl_low,
+        )
+    assert submission is not None
+
+    outcomes = {
+        (finding.node_directory.name, finding.check_id): finding.verdict.ok
+        for finding in _agentic_findings(submission)
+    }
+    assert outcomes == {
+        (case.model, check_id): False
+        for case in CASES[:2]
+        for check_id in _AGENTIC_CHECK_IDS.values()
+    }
+
+
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.model)
 def test_inline_floor_is_enforced_per_point(tmp_path: Path, case: EvidenceCase) -> None:
     """A small raw-fraction shortfall fails only its own point."""
@@ -353,6 +416,16 @@ def test_inline_gate_applies_to_an_additional_inline_only_point(tmp_path: Path) 
     assert len(misses) == 1
     assert misses[0].startswith(f"c{CHOICE_CONCURRENCY}:")
     assert _misses(pareto, "swebench") == ()
+
+
+def test_inline_only_choice_point_produces_no_validation_placement_evidence(
+    tmp_path: Path,
+) -> None:
+    """A nonempty inline-only choice document is neither entryless nor excessive."""
+    pareto = _pareto(tmp_path, CASES[0])
+
+    assert pareto.entryless_accuracy_points() == ()
+    assert pareto.excess_accuracy_results() == ()
 
 
 @pytest.mark.parametrize(
