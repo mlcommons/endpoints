@@ -38,6 +38,7 @@ from inference_endpoint.validation.tree import (
     RuleScopes,
     SubmissionNode,
     SystemNode,
+    _ArtifactBudgetExceeded,
 )
 
 
@@ -225,10 +226,14 @@ class TestRead:
         assert point.read("result_summary.json") == (None, None)
 
     @pytest.mark.unit
-    def test_artifacts_are_loaded_once_not_reread(self, tmp_path):
+    def test_artifacts_are_loaded_once_not_reread_or_recharged(self, tmp_path):
         point = self._point(tmp_path, {"result_summary.json": {"n": 1}})
+        budget = point._artifact_budget()
+        remaining = budget._left
         (point.dir / "result_summary.json").write_text(json.dumps({"n": 2}))
         assert point.read("result_summary.json") == ({"n": 1}, None)
+        assert point.read("result_summary.json") == ({"n": 1}, None)
+        assert budget._left == remaining
 
     @pytest.mark.unit
     def test_duplicate_key_yaml_is_a_parse_error(self, tmp_path):
@@ -439,7 +444,7 @@ class TestRegionsRoot:
 
 
 class TestLoadBoundaries:
-    """The per-tree byte budget and the symlink-root refusal."""
+    """The per-owner byte budget and the symlink-root refusal."""
 
     @pytest.mark.unit
     def test_a_symlinked_upload_root_is_refused_clearly(self, tmp_path):
@@ -460,14 +465,14 @@ class TestLoadBoundaries:
         point.mkdir(parents=True)
         _write(point / "point.yaml", {"concurrency": 16})
         _write(point / "system_desc.json", {"max_supported_concurrency": 16})
-        with pytest.raises(ValueError, match="tree budget"):
+        with pytest.raises(_ArtifactBudgetExceeded, match="tree budget"):
             SubmissionNode.from_directory(root)
 
     @pytest.mark.unit
     def test_the_tree_budget_accumulates_across_nodes(self, tmp_path, monkeypatch):
         # Individually affordable artifacts in separate run directories whose
-        # combined bytes cross the pot: the budget is submission-wide, not
-        # per-node (a fresh pot per node is the regression this pins).
+        # combined bytes cross the pot: points spend their owning Pareto's
+        # budget rather than receiving a fresh pot for each node.
         root = tmp_path / "acme"
         for concurrency in (16, 8192):
             point = root / "results" / "sys" / "model" / f"r{concurrency}"
@@ -477,8 +482,35 @@ class TestLoadBoundaries:
         monkeypatch.setattr(
             "inference_endpoint.validation.tree._MAX_TREE_BYTES", total - 1
         )
-        with pytest.raises(ValueError, match="tree budget"):
+        with pytest.raises(_ArtifactBudgetExceeded, match="tree budget"):
             SubmissionNode.from_directory(root)
+
+    @pytest.mark.unit
+    def test_pareto_and_system_budgets_are_independent(self, tmp_path, monkeypatch):
+        root = tmp_path / "acme"
+        system_dir = root / "results" / "sys"
+        for model in ("a", "b"):
+            point = system_dir / model / "r16"
+            point.mkdir(parents=True)
+            _write(point / "point.yaml", {"concurrency": 16})
+        system_power = system_dir / "system_power.json"
+        _write(system_power, {"p": 1})
+        budget = next(root.rglob("point.yaml")).stat().st_size
+        monkeypatch.setattr(
+            "inference_endpoint.validation.tree._MAX_TREE_BYTES", budget
+        )
+
+        submission = SubmissionNode.from_directory(root)
+        system = submission.children[0]
+        first, second = system.children
+
+        assert first._artifact_budget() is not second._artifact_budget()
+        assert system._artifact_budget() is not first._artifact_budget()
+        assert first.children[0]._artifact_budget() is first._artifact_budget()
+        assert second.children[0]._artifact_budget() is second._artifact_budget()
+        assert first._artifact_budget()._left == 0
+        assert second._artifact_budget()._left == 0
+        assert system._artifact_budget()._left == budget - system_power.stat().st_size
 
     @pytest.mark.unit
     def test_the_tree_budget_accepts_an_exact_spend(self, tmp_path, monkeypatch):
@@ -507,7 +539,7 @@ class TestLoadBoundaries:
         (point / "result_summary.json").write_text(
             '{"system_tps": 5400.0}', encoding="utf-8"
         )
-        with pytest.raises(ValueError, match="tree budget"):
+        with pytest.raises(_ArtifactBudgetExceeded, match="tree budget"):
             SubmissionNode.from_directory(root)
 
 
