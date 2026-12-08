@@ -23,13 +23,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from submission_helpers import Run, write_upload
-
 from inference_endpoint.validation.power import (
     maximal_engagement_problems,
     nodes_used_problems,
     tps_per_kw_mismatches,
 )
+from submission_helpers import Run, write_upload
 
 pytestmark = pytest.mark.unit
 
@@ -88,6 +87,42 @@ class TestEngagedNodePower:
         )
 
         assert tps_per_kw_mismatches(pareto) == ()
+
+    @pytest.mark.parametrize(
+        ("system_tps", "stored"),
+        [(6.0, 0.1), (1.0, 0.0)],
+        ids=["rounds-up", "rounds-to-zero"],
+    )
+    def test_one_decimal_efficiency_accepts_correct_small_reports(
+        self, tmp_path: Path, system_tps: float, stored: float
+    ):
+        """One-decimal reporting accepts 0.06 as 0.1 and 0.01 as 0.0."""
+        pareto = _pareto(
+            tmp_path,
+            [
+                Run(
+                    system_tps=system_tps,
+                    summary_extra={"system_tps_per_kw": stored},
+                )
+            ],
+            power=_legacy_power(accelerators=None),
+        )
+
+        assert tps_per_kw_mismatches(pareto) == ()
+
+    def test_one_decimal_efficiency_rejects_incorrect_small_report(
+        self, tmp_path: Path
+    ):
+        """A nonzero value that is not the rounded result stays a mismatch."""
+        pareto = _pareto(
+            tmp_path,
+            [Run(system_tps=6.0, summary_extra={"system_tps_per_kw": 0.2})],
+            power=_legacy_power(accelerators=None),
+        )
+
+        assert tps_per_kw_mismatches(pareto) == (
+            "c16: system_tps_per_kw 0.2 against 0.0600 (system_tps 6.0 / 100.00 kW)",
+        )
 
     def test_parallelism_caps_declared_over_allocation(self, tmp_path: Path):
         power = _legacy_power(nodes=18, accelerators=4)

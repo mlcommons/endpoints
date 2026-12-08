@@ -624,8 +624,8 @@ def tps_per_kw_mismatches(pareto: Pareto) -> tuple[str, ...]:
     Homogeneous points scale total provisioned power by their node fraction.
     Heterogeneous points scale each set's power and the scale-out switch term as
     §4.5.3 specifies. Missing per-set evidence is a mismatch, never an
-    approximation. Comparison uses one percent, sufficient for the policy's
-    one-decimal reporting.
+    approximation. Comparison accepts either the exact one-decimal report or
+    one percent relative tolerance.
 
     Args:
         pareto (Pareto): The pareto whose stored efficiencies are checked.
@@ -689,7 +689,10 @@ def tps_per_kw_mismatches(pareto: Pareto) -> tuple[str, ...]:
                 "system_tps_per_kw"
             )
             continue
-        if abs(stored - derived) / max(abs(derived), 1e-9) > 0.01:
+        if (
+            stored != round(derived, 1)
+            and abs(stored - derived) / max(abs(derived), 1e-9) > 0.01
+        ):
             mismatches.append(
                 f"c{point.concurrency}: system_tps_per_kw {stored} against "
                 f"{derived:.4f} (system_tps {point.system_tps} / {kw:.2f} kW)"
