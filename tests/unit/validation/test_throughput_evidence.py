@@ -19,12 +19,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from submission_helpers import Run, write_upload
-
 from inference_endpoint.validation.throughput import (
     accounting_mismatch_points,
     tps_per_user_mismatches,
 )
+from submission_helpers import Run, write_upload
 
 pytestmark = pytest.mark.unit
 
@@ -189,6 +188,22 @@ class TestPerUserRates:
 
         assert tps_per_user_mismatches(pareto) == (
             "c16: tps_per_user 250.0 against 100.0000 (P90 10.0000 ms)",
+        )
+
+    def test_zero_stored_rate_cannot_match_tiny_derived_rate(self, tmp_path: Path):
+        """A tiny positive derivation retains its one-percent relative tolerance."""
+        pareto = _pareto(
+            tmp_path,
+            Run(
+                summary_extra={
+                    "tpot": {"percentiles": {"90": 1e21}},
+                    "tps_per_user": 0.0,
+                }
+            ),
+        )
+
+        assert tps_per_user_mismatches(pareto) == (
+            "c16: tps_per_user 0.0 against 0.0000 (P90 1000000000000000.0000 ms)",
         )
 
     @pytest.mark.parametrize("stored", [*INVALID_RATES, None])
