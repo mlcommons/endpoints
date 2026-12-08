@@ -51,6 +51,15 @@ from inference_endpoint.validation.accuracy import (
 )
 from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.point import Point
+from inference_endpoint.validation.power import (
+    maximal_engagement_problems as _maximal_engagement_problems,
+)
+from inference_endpoint.validation.power import (
+    nodes_used_problems as _nodes_used_problems,
+)
+from inference_endpoint.validation.power import (
+    tps_per_kw_mismatches as _tps_per_kw_mismatches,
+)
 from inference_endpoint.validation.regions import (
     MANDATORY_REGIONS,
     RegionKind,
@@ -66,6 +75,18 @@ from inference_endpoint.validation.seed_checks import (
     unknown_seed_sets as _unknown_seed_sets,
 )
 from inference_endpoint.validation.sentinels import MISSING
+from inference_endpoint.validation.throughput import (
+    accounting_mismatch_points as _accounting_mismatch_points,
+)
+from inference_endpoint.validation.throughput import (
+    system_tps_mismatch_points as _system_tps_mismatch_points,
+)
+from inference_endpoint.validation.throughput import (
+    tps_per_user_mismatches as _tps_per_user_mismatches,
+)
+from inference_endpoint.validation.throughput import (
+    tps_utilization_mismatch_points as _tps_utilization_mismatch_points,
+)
 from inference_endpoint.validation.tree import Node
 
 if TYPE_CHECKING:
@@ -476,6 +497,34 @@ class Pareto:
         """Points whose accuracy document has no complete validation entries."""
         return _entryless_accuracy_points(self)
 
+    def nodes_used_problems(self) -> tuple[str, ...]:
+        """Node allocations that cannot hold the declared accelerator count."""
+        return _nodes_used_problems(self)
+
+    def maximal_engagement_problems(self) -> tuple[str, ...]:
+        """Accelerator engagement declarations that violate the provisioned capacity."""
+        return _maximal_engagement_problems(self)
+
+    def tps_per_kw_mismatches(self) -> tuple[str, ...]:
+        """Declared system TPS/kW values that differ from the derived rate."""
+        return _tps_per_kw_mismatches(self)
+
+    def tps_per_user_mismatches(self) -> tuple[str, ...]:
+        """Declared per-user rates that differ from the TPOT P90 derivation."""
+        return _tps_per_user_mismatches(self)
+
+    def accounting_mismatch_points(self) -> tuple[int, ...]:
+        """Points whose sample accounting does not fully drain."""
+        return _accounting_mismatch_points(self)
+
+    def system_tps_mismatch_points(self) -> tuple[int, ...]:
+        """Points whose stored TPS differs from output tokens per second."""
+        return _system_tps_mismatch_points(self)
+
+    def tps_utilization_mismatch_points(self) -> tuple[int, ...]:
+        """Points whose declared utilization differs from curve throughput share."""
+        return _tps_utilization_mismatch_points(self)
+
     def derived(self) -> Mapping[str, Any]:
         """Named derivations for `derived.<name>` row refs, as a lazy mapping.
 
@@ -592,6 +641,13 @@ _DERIVATION_METHODS: dict[str, Callable[[Pareto], Any]] = {
     "agentic": Pareto.agentic,
     "token_output": Pareto.token_output,
     "model_count": Pareto.model_count,
+    "nodes_used_problems": Pareto.nodes_used_problems,
+    "maximal_engagement_problems": Pareto.maximal_engagement_problems,
+    "tps_per_kw_mismatches": Pareto.tps_per_kw_mismatches,
+    "tps_per_user_mismatches": Pareto.tps_per_user_mismatches,
+    "accounting_mismatch_points": Pareto.accounting_mismatch_points,
+    "system_tps_mismatch_points": Pareto.system_tps_mismatch_points,
+    "tps_utilization_mismatch_points": Pareto.tps_utilization_mismatch_points,
     "unknown_seed_sets": Pareto.unknown_seed_sets,
     "seed_adoption_misses": Pareto.seed_adoption_misses,
     "seed_runtime_mismatch_points": Pareto.seed_runtime_mismatch_points,
