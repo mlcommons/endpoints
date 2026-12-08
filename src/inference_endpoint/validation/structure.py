@@ -25,6 +25,7 @@ the already-parsed `point.yaml` documents without reading the live tree again.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from inference_endpoint.validation.submission import Pareto
     from inference_endpoint.validation.tree import Node
+
+# Bound probes of untrusted directory contents independently of artifact bytes.
+_MAX_DIRECTORY_ENTRIES = 32
 
 
 @dataclass(frozen=True)
@@ -89,13 +93,22 @@ def _capture_directory(root: Path, directory: Path) -> DirectoryLayout:
 
 
 def _directory_listing(directory: Path) -> tuple[tuple[Path, ...], str | None]:
-    """Return name-sorted directory entries and any enumeration failure."""
+    """Return name-sorted directory entries and any enumeration failure.
+
+    At most `_MAX_DIRECTORY_ENTRIES + 1` entries are read. Exceeding the limit
+    returns one structural error without sorting or probing the remaining entries.
+    """
+    entries: list[Path] = []
     try:
-        entries = tuple(sorted(directory.iterdir(), key=lambda path: path.name))
+        with os.scandir(directory) as candidates:
+            for entry in candidates:
+                if len(entries) == _MAX_DIRECTORY_ENTRIES:
+                    return (), f"more than {_MAX_DIRECTORY_ENTRIES} directory entries"
+                entries.append(Path(entry.path))
     except OSError as error:
         # A structure miss owns this fault. It does not refuse healthy systems.
         return (), _error_text(error)
-    return entries, None
+    return tuple(sorted(entries, key=lambda path: path.name)), None
 
 
 def _capture_implementation(root: Path, implementation: Path) -> ImplementationLayout:
