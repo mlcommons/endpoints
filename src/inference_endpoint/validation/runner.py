@@ -28,7 +28,7 @@ failing an advisory prerequisite.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -36,8 +36,9 @@ from typing import Any
 
 from inference_endpoint.validation.check import Check, Cohort, Severity
 from inference_endpoint.validation.compare import Ref, Verdict
+from inference_endpoint.validation.pareto import Pareto
 from inference_endpoint.validation.point import Point
-from inference_endpoint.validation.submission import Submission
+from inference_endpoint.validation.submission import RefusedSubmission, Submission
 from inference_endpoint.validation.tree import Node, RuleScopes
 
 
@@ -104,14 +105,18 @@ class Finding:
         the `when` rows or a `needs` chain kept from running is told apart
         from one that ran and failed.
 
-        A load-level check first (`_validate_*`: a submission the walk cannot
-        cover, an unreadable artifact, or a checker namespace the cohort names but
-        the tree lacks is an error -- silence must never be the verdict). Then
-        `_collect_candidates` validates `needs` names (unknown -> ValueError)
-        and `_GateResolver` resolves each `needs` chain per node. Each
-        (check, node) is evaluated exactly once -- the chain first (a disavowed
-        chain silences the check without evaluating anything), then its `when`,
-        then its rows -- and the same record feeds gating and `_row_findings`.
+        Gate rows are preflighted before judged findings are emitted. Every
+        unjudgeable gate adds submission-local records to `Collected.refusals`.
+        Refusal paths take effect together after preflight, so bad nodes neither
+        hide sibling faults nor cause another collection pass. A collectible
+        input tree remains independent of cohort-specific faults.
+        `_collect_candidates` validates `needs` names (unknown -> ValueError), and
+        `_GateResolver` resolves each `needs` chain per node. Preflight caches a
+        SILENCED result for a disavowed chain or the local `when` outcome behind a
+        vouching chain. It does not evaluate that candidate's own assertions.
+        Prerequisite resolution can memoize earlier full evaluations. Each full
+        (check, node) evaluation follows chain, then `when`, then assertions, and
+        the same record feeds gating and `_row_findings`.
 
         A check whose own rows fail still emits its Findings. Its dependents
         stay silent at the nodes whose upstreams did not hold there -- and a
@@ -119,16 +124,29 @@ class Finding:
         must not read as a pass.
         """
         _validate_points(submission)
-        _validate_artifacts(submission)
-        notes = _validate_declared_values(cohort, submission)
+        loader_paths = tuple(record.path for record in submission.refused)
+        cohort_refusals = _validate_artifacts(submission, loader_paths)
+        notes, declared_refusals = _validate_declared_values(
+            cohort, submission, loader_paths
+        )
+        cohort_refusals = (*cohort_refusals, *declared_refusals)
         _validate_ruleset_needs(cohort, submission)
         candidates = _collect_candidates(cohort)
-        gate = _GateResolver({check.id: check for check in candidates}, submission)
+        refusal_paths = tuple(
+            dict.fromkeys(
+                record.path for record in (*submission.refused, *cohort_refusals)
+            )
+        )
+        gate = _GateResolver(
+            {check.id: check for check in candidates}, submission, refusal_paths
+        )
+        when_refusals, refusal_paths = gate.preflight_when_rows(candidates)
+        cohort_refusals = (*cohort_refusals, *when_refusals)
         findings: list[Finding] = []
         runs: dict[str, CheckRun] = {}
         for check in candidates:
             ran_at = gated_off = silenced = blocked = 0
-            for node in _scope_nodes(check.scope, submission):
+            for node in _scope_nodes(check.scope, submission, refusal_paths):
                 evaluation = gate.evaluation_at(check, node)
                 if evaluation.state is _CheckState.NOT_APPLICABLE:
                     gated_off += 1
@@ -138,9 +156,7 @@ class Finding:
                     if evaluation.failed_needs:
                         blocked += 1
                         if check.severity is Severity.FAIL:
-                            findings.append(
-                                _blocked_finding(check, node, evaluation.failed_needs)
-                            )
+                            findings.extend(_blocked_findings(check, node, evaluation))
                     continue
                 ran_at += 1
                 findings.extend(_row_findings(check, node, evaluation))
@@ -150,7 +166,7 @@ class Finding:
                 silenced=silenced,
                 blocked=blocked,
             )
-        return Collected(tuple(findings), runs, notes)
+        return Collected(tuple(findings), runs, notes, cohort_refusals)
 
 
 @dataclass(frozen=True)
@@ -187,14 +203,16 @@ class Collected:
         runs (Mapping[str, CheckRun]): One record per candidate check (cohort
             order), keyed by check id.
         notes (tuple[str, ...]): One shape note per decoded value and per
-            present undeclared key, each a full line
-            `<coerced|ignored>: <node directory>: <path> ...`, in node then
-            walk order.
+            present undeclared key, each a full line.
+        refusals (tuple[RefusedSubmission, ...]): Cohort-specific faults on the
+            covered submissions. They stay local to this collection and merge
+            into verdicts without mutating the submission tree. (Default: ())
     """
 
     findings: tuple[Finding, ...]
     runs: Mapping[str, CheckRun]
     notes: tuple[str, ...]
+    refusals: tuple[RefusedSubmission, ...] = ()
 
 
 def _validate_points(submission: Submission) -> None:
@@ -206,6 +224,8 @@ def _validate_points(submission: Submission) -> None:
     and a shared or foreign node would corrupt counts, regions and derivations.
     """
     if not submission.points:
+        if submission.refused:
+            return
         raise ValueError("submission has no measurement points to check")
     for point in submission.points:
         if not isinstance(point.node, Node) or point.node.kind != RuleScopes.POINT:
@@ -213,8 +233,11 @@ def _validate_points(submission: Submission) -> None:
                 f"point at concurrency {point.concurrency} needs its point node"
             )
     root = _tree_root(submission)
+    refusal_paths = tuple(record.path for record in submission.refused)
     tree = {
-        id(node): node for node in _all_nodes(root) if node.kind == RuleScopes.POINT
+        id(node): node
+        for node in _all_nodes(root)
+        if node.kind == RuleScopes.POINT and not _excluded(node, refusal_paths)
     }
     seen: dict[int, Point] = {}
     for point in submission.points:
@@ -244,52 +267,74 @@ def _tree_root(submission: Submission) -> Node:
     return submission.tree
 
 
-def _validate_artifacts(submission: Submission) -> None:
-    """Fail loud on any artifact that failed to parse anywhere in the tree.
+def _refusal_unit(node: Node) -> Node:
+    """Return the submission node covered by a refusal at `node`.
 
-    A corrupt artifact must never read as an absent fact: that would silently
-    switch `when`-gated checks off and pass the submission by omission.
+    A point or pareto fault refuses its nearest pareto. A system fault has no
+    pareto above it, so it stays at the system and later fans out below.
     """
-    root = _tree_root(submission)
-    broken = [
-        f"{node.dir / name}: {error}"
-        for node in _all_nodes(root)
-        for name, (value, error) in sorted(node.artifacts.items())
-        if error is not None
-    ]
-    if broken:
-        raise ValueError("unreadable artifacts: " + "; ".join(broken))
+    probe: Node | None = node
+    while probe is not None and probe.kind is not RuleScopes.PARETO:
+        probe = probe.parent
+    return node if probe is None else probe
+
+
+def _refusal_records(node: Node, message: str) -> tuple[RefusedSubmission, ...]:
+    """Return records for every submission covered by one local fault."""
+    unit = _refusal_unit(node)
+    paths = tuple(
+        candidate.dir
+        for candidate in _all_nodes(unit)
+        if candidate.kind is RuleScopes.PARETO
+    )
+    return tuple(RefusedSubmission(path, message) for path in paths or (unit.dir,))
+
+
+def _validate_artifacts(
+    submission: Submission, refusal_paths: Sequence[Path]
+) -> tuple[RefusedSubmission, ...]:
+    """Return local refusal records for artifacts that failed to parse.
+
+    A corrupt artifact must not read as an absent fact. The records remain
+    local to this collection so later cohorts can reuse the submission tree.
+    """
+    refusals: list[RefusedSubmission] = []
+    for node in _all_nodes(_tree_root(submission)):
+        if _excluded(node, refusal_paths):
+            continue
+        for name, (_, error) in sorted(node.artifacts.items()):
+            if error is not None:
+                refusals.extend(_refusal_records(node, f"{node.dir / name}: {error}"))
+    return tuple(refusals)
 
 
 def _validate_declared_values(
-    cohort: Cohort, submission: Submission
-) -> tuple[str, ...]:
-    """Fail loud on a present fact value its declaration will not carry.
+    cohort: Cohort, submission: Submission, refusal_paths: Sequence[Path]
+) -> tuple[tuple[str, ...], tuple[RefusedSubmission, ...]]:
+    """Validate fact shapes and isolate each declaration failure.
 
-    One pass per node through `RefTable.validate_values` (type match, allowlist
-    membership, declared-block shape): the cohort's `valid_refs.yaml` owns the
-    values' contract, so this is a collect-time refusal, never a finding.
+    `RefTable.validate_values` owns type, allowlist, and block-shape checks.
+    A rejected value produces a refusal rather than a finding or a pool abort.
 
     Returns:
-        tuple[str, ...]: The shape notes, each a full line prefixed with the
-            node directory: `coerced: <path>: '<text>' read as <number>` per
-            declared `int`/`float` value decoded from a numeric string, and
-            `ignored: <path>` per present key no declaration names (a
-            multi-pareto upload has many `point.config.…` paths, one per run).
+        tuple[tuple[str, ...], tuple[RefusedSubmission, ...]]: Shape notes and
+            evaluation-local refusal records, both in tree order.
     """
     if cohort.refs is None:
-        return ()
+        return (), ()
     notes: list[str] = []
+    refusals: list[RefusedSubmission] = []
     for node in _all_nodes(_tree_root(submission)):
+        if _excluded(node, refusal_paths):
+            continue
         fields = node.scopes().get(node.kind.value, {})
         try:
             shape_notes = cohort.refs.validate_values(node.kind.value, fields)
         except ValueError as exc:
-            # The run directory names the offending node: a multi-pareto upload
-            # has many `point.config.…` paths, one per run.
-            raise ValueError(f"{node.dir}: {exc}") from exc
+            refusals.extend(_refusal_records(node, f"{node.dir}: {exc}"))
+            continue
         notes.extend(f"{kind}: {node.dir}: {message}" for kind, message in shape_notes)
-    return tuple(notes)
+    return tuple(notes), tuple(refusals)
 
 
 def _validate_ruleset_needs(cohort: Cohort, submission: Submission) -> None:
@@ -316,6 +361,26 @@ def _all_nodes(node: Node) -> Iterator[Node]:
     yield node
     for child in node.children:
         yield from _all_nodes(child)
+
+
+def _is_refused(node: Node) -> bool:
+    """Whether `node` or an ancestor carries a loader refusal."""
+    probe: Node | None = node
+    while probe is not None:
+        if probe.refusals:
+            return True
+        probe = probe.parent
+    return False
+
+
+def _in_collect_refusals(node: Node, paths: Sequence[Path]) -> bool:
+    """Whether `node` sits below an effective refusal path."""
+    return any(node.dir.is_relative_to(path) for path in paths)
+
+
+def _excluded(node: Node, refusal_paths: Sequence[Path]) -> bool:
+    """Whether loader, explicit, or cohort-local refusals exclude `node`."""
+    return _is_refused(node) or _in_collect_refusals(node, refusal_paths)
 
 
 def _collect_candidates(cohort: Cohort) -> tuple[Check, ...]:
@@ -385,74 +450,150 @@ class _Evaluation:
         verdicts (tuple[Verdict, ...]): One verdict per `assert` row, in row
             order. Empty when the check did not run here. (Default: ())
         failed_needs (tuple[str, ...]): The `needs` tokens whose upstream
-            claims failed -- ran and failed, or were blocked by failures below
-            them; what tells a blocked `SILENCED` from an inert refusal.
-            (Default: ())
+            claims failed; this distinguishes a blocked silence from an empty
+            vouch set. (Default: ())
+        refusal_claims (tuple[Path, ...]): Refused submission directories whose
+            missing claims disavow the dependent. (Default: ())
+        failed_in_scope (bool): Whether a judged failure also blocks the
+            dependent's whole scope. (Default: False)
     """
 
     state: _CheckState
     verdicts: tuple[Verdict, ...] = ()
     failed_needs: tuple[str, ...] = ()
+    refusal_claims: tuple[Path, ...] = ()
+    failed_in_scope: bool = False
 
 
 class _GateResolver:
     """Per-(check, node) `needs` resolution and row evaluation, memoized.
 
-    A check speaks at a node only where every named upstream chain **vouches**
-    for it -- claims at least one node of its scope in the dependent node's
-    chain-or-subtree and `HOLDS` at each (see `_chain_holds`). One `FAILS`
-    node disavows, and so does a `SILENCED` one: a check whose own premises
-    refused cannot vouch for anything downstream. A `when`-gated
-    `NOT_APPLICABLE` node is no claim at all. Every (check, node) is evaluated
-    exactly once (`_evaluate`) and every consumer reads that record. A `needs`
-    cycle is refused at load (`_collect_candidates`'s DFS); the recursion trail
-    here is the backstop.
+      A check speaks at a node only where every named upstream chain **vouches**
+      for it -- claims at least one node of its scope in the dependent node's
+      chain-or-subtree and `HOLDS` at each (see `_chain_holds`). One `FAILS`
+      node disavows, and so does a `SILENCED` one: a check whose own premises
+      refused cannot vouch for anything downstream. A `when`-gated
+    `NOT_APPLICABLE` node is no claim at all. Within one refusal-path
+    snapshot, every (check, node) is evaluated exactly once (`_evaluate`), and
+    every consumer reads that record. A `needs` cycle is refused at load
+    (`_collect_candidates`'s DFS); the recursion trail here is the backstop.
 
-    A refusal is re-readable: `_Evaluation.failed_needs` names the claims that
-    failed (the report blocks on those nodes' skips), while an empty
-    vouch-set names nothing.
+      A refusal is re-readable: `_Evaluation.failed_needs` names the claims that
+      failed (the report blocks on those nodes' skips), while an empty
+      vouch-set names nothing.
     """
 
-    def __init__(self, by_id: Mapping[str, Check], submission: Submission) -> None:
+    def __init__(
+        self,
+        by_id: Mapping[str, Check],
+        submission: Submission,
+        refusal_paths: Sequence[Path],
+    ) -> None:
         self._by_id = by_id
         self._submission = submission
+        self._refusal_paths = tuple(refusal_paths)
         self._memo: dict[tuple[str, str], _Evaluation] = {}
         self._scopes: dict[str, dict[str, Any]] = {}
+        self._when: dict[tuple[str, str], bool] = {}
+        self._when_refusals: dict[tuple[str, str], tuple[Node, ValueError]] = {}
+        self._collecting_when_refusals = False
 
     def evaluation_at(self, check: Check, node: Node) -> _Evaluation:
         """`check`'s one evaluation at `node` (chain, then `when`, then rows)."""
         return self._evaluate(check, node, ())
 
+    def preflight_when_rows(
+        self, candidates: Sequence[Check]
+    ) -> tuple[tuple[RefusedSubmission, ...], tuple[Path, ...]]:
+        """Discover gate refusals after resolving each prerequisite chain.
+
+        Existing refusal paths bound the offered nodes. A disavowed chain
+        silences its dependent without evaluating the dependent's local gate.
+        New refusal paths take effect together after the walk and invalidate
+        cached evaluations.
+
+        Args:
+            candidates (Sequence[Check]): The validated cohort checks.
+        Returns:
+            tuple[tuple[RefusedSubmission, ...], tuple[Path, ...]]: Gate refusals
+                in cohort and tree order, then all effective refusal paths.
+        """
+        self._collecting_when_refusals = True
+        try:
+            for check in candidates:
+                if not check.when:
+                    continue
+                for node in _scope_nodes(
+                    check.scope, self._submission, self._refusal_paths
+                ):
+                    key = (check.id, str(node.dir))
+                    if key in self._memo:
+                        continue
+                    try:
+                        holds, failed_needs, refusal_claims, failed_in_scope = (
+                            self._chain_holds(check, node, (key,))
+                        )
+                        if not holds:
+                            self._memo[key] = _Evaluation(
+                                _CheckState.SILENCED,
+                                failed_needs=failed_needs,
+                                refusal_claims=refusal_claims,
+                                failed_in_scope=failed_in_scope,
+                            )
+                            continue
+                        self._when[key] = _when_rows_hold(
+                            check, self._row_scopes(node), node.dir
+                        )
+                    except ValueError as gate_error:
+                        self._when_refusals[key] = (node, gate_error)
+        finally:
+            self._collecting_when_refusals = False
+        refusals: list[RefusedSubmission] = []
+        discovered_paths: list[Path] = []
+        for node, error in self._when_refusals.values():
+            records = _refusal_records(node, str(error))
+            refusals.extend(records)
+            discovered_paths.append(node.dir)
+            discovered_paths.extend(record.path for record in records)
+        self._refusal_paths = tuple(
+            dict.fromkeys((*self._refusal_paths, *discovered_paths))
+        )
+        if discovered_paths:
+            self._memo.clear()
+        return tuple(refusals), self._refusal_paths
+
     def _chain_holds(
         self, check: Check, node: Node, trail: tuple[tuple[str, str], ...]
-    ) -> tuple[bool, tuple[str, ...]]:
-        """Whether every named upstream chain vouches for `node`, and why not.
+    ) -> tuple[bool, tuple[str, ...], tuple[Path, ...], bool]:
+        """Resolve prerequisite claims and the reason they fail.
 
-        An upstream vouches when it **claims** at least one node of its scope
-        in the dependent node's chain-or-subtree (`_chain_nodes`) and `HOLDS`
-        at every node where it claims. A `SILENCED` claim disavows like a
-        `FAILS` one -- an indirect failure must not hide behind it -- while a
-        `when`-gated `NOT_APPLICABLE` node is no claim at all. An empty
-        vouch-set is no vouch: an unverified premise never passes a dependent.
-
-        The second element names the tokens whose claims **failed** -- a claim
-        that ran and failed, or one silenced by failing claims of its own
-        (blocked-ness propagates). A silence with no failure anywhere below it
-        disavows without being named (an inert refusal), and so does a token
-        with no claims at all.
+        A refused descendant is an unsatisfied claim, not an empty vouch set.
+        The returned paths let a dependent's blocking finding name only the
+        refused submissions when no judged failure blocks the shared scope.
 
         Returns:
-            tuple[bool, tuple[str, ...]]: Whether the chain vouches, and the
-                `needs` tokens whose claims failed.
+            tuple[bool, tuple[str, ...], tuple[Path, ...], bool]: Whether the
+                chain vouches, failed tokens, refused claim paths, and whether
+                a judged failure blocks the dependent's whole scope.
         """
         holds = True
         failed: list[str] = []
+        refused_claims: list[Path] = []
+        failed_in_scope = False
         for token in check.needs:
             upstream = self._by_id[token]
             evaluations = [
                 self._evaluate(upstream, upstream_node, trail)
-                for upstream_node in _chain_nodes(upstream.scope, node)
+                for upstream_node in _chain_nodes(
+                    upstream.scope, node, self._refusal_paths
+                )
             ]
+            if _refused_below(node, upstream.scope, self._refusal_paths):
+                holds = False
+                failed.append(token)
+                refused_claims.extend(
+                    _refusal_claims_below(node, upstream.scope, self._refusal_paths)
+                )
             claims = [
                 evaluation
                 for evaluation in evaluations
@@ -464,6 +605,12 @@ class _GateResolver:
                 continue
             if any(claim.state is not _CheckState.HOLDS for claim in claims):
                 holds = False
+            for claim in claims:
+                if claim.state is _CheckState.FAILS:
+                    failed_in_scope = True
+                elif claim.state is _CheckState.SILENCED:
+                    refused_claims.extend(claim.refusal_claims)
+                    failed_in_scope = failed_in_scope or claim.failed_in_scope
             broke = any(
                 claim.state is _CheckState.FAILS
                 or (claim.state is _CheckState.SILENCED and claim.failed_needs)
@@ -471,7 +618,12 @@ class _GateResolver:
             )
             if broke:
                 failed.append(token)
-        return holds, tuple(failed)
+        return (
+            holds,
+            tuple(failed),
+            tuple(dict.fromkeys(refused_claims)),
+            failed_in_scope,
+        )
 
     def _evaluate(
         self, check: Check, node: Node, trail: tuple[tuple[str, str], ...]
@@ -483,12 +635,30 @@ class _GateResolver:
         if key in trail:
             raise ValueError(f"`needs` cycle through {check.id!r}")
         trail = (*trail, key)
-        holds, failed_needs = self._chain_holds(check, node, trail)
+        holds, failed_needs, refusal_claims, failed_in_scope = self._chain_holds(
+            check, node, trail
+        )
         if not holds:
-            evaluation = _Evaluation(_CheckState.SILENCED, failed_needs=failed_needs)
+            evaluation = _Evaluation(
+                _CheckState.SILENCED,
+                failed_needs=failed_needs,
+                refusal_claims=refusal_claims,
+                failed_in_scope=failed_in_scope,
+            )
         else:
             scopes = self._row_scopes(node)
-            if not _when_rows_hold(check, scopes, node.dir):
+            applies = self._when.get(key)
+            if applies is None:
+                try:
+                    applies = _when_rows_hold(check, scopes, node.dir)
+                    self._when[key] = applies
+                except ValueError as error:
+                    if not self._collecting_when_refusals:
+                        raise
+                    self._when_refusals[key] = (node, error)
+                    self._memo[key] = _Evaluation(_CheckState.SILENCED)
+                    return self._memo[key]
+            if not applies:
                 evaluation = _Evaluation(_CheckState.NOT_APPLICABLE)
             else:
                 verdicts = tuple(Verdict.evaluate(row, scopes) for row in check.assert_)
@@ -503,7 +673,7 @@ class _GateResolver:
 
     def _row_scopes(self, node: Node) -> dict[str, Any]:
         """The row-resolvable scope map at `node`, built once per node."""
-        key = str(node.dir)
+        key = f"{node.kind.value}:{node.dir}"
         if key not in self._scopes:
             self._scopes[key] = _scopes_rows_view(node, self._submission)
         return self._scopes[key]
@@ -517,17 +687,17 @@ _SCOPE_DEPTH = {
 }
 
 
-def _chain_nodes(scope: RuleScopes, node: Node) -> tuple[Node, ...]:
-    """The `scope`-kind nodes a check at `node` depends on: up the chain, or down the subtree.
+def _chain_nodes(
+    scope: RuleScopes, node: Node, refusal_paths: Sequence[Path]
+) -> tuple[Node, ...]:
+    """Return nodes of `scope` kind that can vouch for `node`.
 
-    Same-or-ancestor scope resolves to the one chain node (a point's pareto,
-    system and submission ancestors). A finer scope resolves to every such node
-    below `node` (a system-scoped check vouches with all of its points). A
-    subtree without any yields no nodes -- the chain claims nothing there.
+    Same-or-ancestor scope resolves up the chain. Finer scope resolves below
+    the dependent, excluding refused subtrees. `_refused_below` retains those
+    exclusions as unsatisfied claims instead of silently shrinking the claim.
 
     Raises:
-        ValueError: When no ancestor of the requested `scope` kind exists above `node`
-            (a load-level mistake).
+        ValueError: When no ancestor of the requested scope exists.
     """
     if _SCOPE_DEPTH[scope] <= _SCOPE_DEPTH[node.kind]:
         probe: Node | None = node
@@ -536,7 +706,31 @@ def _chain_nodes(scope: RuleScopes, node: Node) -> tuple[Node, ...]:
         if probe is not None:
             return (probe,)
         raise ValueError(f"no {scope.value} node above {node.dir}")
-    return tuple(_below(node, scope))
+    return tuple(
+        candidate
+        for candidate in _below(node, scope)
+        if not _excluded(candidate, refusal_paths)
+    )
+
+
+def _refused_below(
+    node: Node, scope: RuleScopes, refusal_paths: Sequence[Path]
+) -> bool:
+    """Whether a scope-kind descendant of `node` is refused."""
+    return any(_excluded(candidate, refusal_paths) for candidate in _below(node, scope))
+
+
+def _refusal_claims_below(
+    node: Node, scope: RuleScopes, refusal_paths: Sequence[Path]
+) -> tuple[Path, ...]:
+    """The refused submission directories below the upstream scope."""
+    return tuple(
+        dict.fromkeys(
+            _refusal_unit(candidate).dir
+            for candidate in _below(node, scope)
+            if _excluded(candidate, refusal_paths)
+        )
+    )
 
 
 def _below(node: Node, scope: RuleScopes) -> Iterator[Node]:
@@ -565,28 +759,36 @@ def _row_findings(
     )
 
 
-def _blocked_finding(
-    check: Check, node: Node, failed_needs: tuple[str, ...]
-) -> Finding:
-    """The blocking finding a `fail` check leaves where a `needs` claim failed.
+def _blocked_findings(
+    check: Check, node: Node, evaluation: _Evaluation
+) -> tuple[Finding, ...]:
+    """Attribute a failed chain to its scope or only its refused submissions."""
+    if evaluation.failed_in_scope or not evaluation.refusal_claims:
+        return (_blocked_finding(check, node.dir, evaluation.failed_needs),)
+    return tuple(
+        _blocked_finding(check, path, evaluation.failed_needs)
+        for path in evaluation.refusal_claims
+    )
 
-    A mandatory check must not disappear because a prerequisite did not pass:
-    the skip is reported as a failing finding -- the check was never judged, so
-    the run cannot read as a pass. Only failed claims reach here; a chain no
-    upstream claimed at leaves no finding (there was nothing to judge against).
+
+def _blocked_finding(
+    check: Check, where: Path, failed_needs: tuple[str, ...]
+) -> Finding:
+    """Report a mandatory check whose prerequisite did not pass.
 
     Args:
-        check (Check): The silenced check (a `fail` one).
-        node (Node): The node where its chain refused.
-        failed_needs (tuple[str, ...]): The `needs` tokens whose claims failed.
+        check (Check): The silenced mandatory check.
+        where (Path): The scope or refused submission directory that owns the
+            blocking finding.
+        failed_needs (tuple[str, ...]): The claims that did not pass.
     Returns:
-        Finding: The blocking finding, its verdict naming the failed tokens.
+        Finding: A blocking finding with `broken=True` and named failed claims.
     """
     named = ", ".join(f"`{token}`" for token in failed_needs)
     return Finding.from_check_row(
         check,
         check.scope,
-        node.dir,
+        where,
         Verdict(
             False,
             f"not judged: `needs` {named} did not pass at this instance",
@@ -611,9 +813,10 @@ def _scopes_rows_view(node: Node, submission: Submission) -> dict[str, Any]:
     return scopes
 
 
-def _scope_nodes(scope: RuleScopes, submission: Submission) -> tuple[Node, ...]:
-    """Unique nodes of `scope` kind reached by walking each point's node chain.
-
+def _scope_nodes(
+    scope: RuleScopes, submission: Submission, refusal_paths: Sequence[Path]
+) -> tuple[Node, ...]:
+    """Unique nodes of `scope` kind reached through the carried points.
     `Point` reaches the points' own `PointNode`s. `pareto`/`system`/`submission`
     walk the parents (deduplicated because a pareto's points share a pareto
     node).
@@ -635,7 +838,11 @@ def _scope_nodes(scope: RuleScopes, submission: Submission) -> tuple[Node, ...]:
                     f"no {scope.value} node above point {point.concurrency}"
                 )
             nodes.append(probe)
-    return tuple({node.dir: node for node in nodes}.values())
+    return tuple(
+        {
+            node.dir: node for node in nodes if not _excluded(node, refusal_paths)
+        }.values()
+    )
 
 
 def _when_rows_hold(check: Check, scopes: Mapping[str, Any], where: Path) -> bool:
@@ -667,3 +874,90 @@ def _when_rows_hold(check: Check, scopes: Mapping[str, Any], where: Path) -> boo
         if not verdict.ok:
             return False
     return True
+
+
+@dataclass(frozen=True)
+class SubmissionVerdict:
+    """One `<system>/<model>` submission's outcome over a collected run.
+
+    Args:
+        path (Path): The submission's directory.
+        failing (int): Failing findings attributed to the submission.
+        blocking (int): The `fail`-severity subset of failing findings.
+        refusal (str | None): Why the submission could not be judged, or `None`
+            when it was judged. (Default: None)
+    """
+
+    path: Path
+    failing: int
+    blocking: int
+    refusal: str | None = None
+
+    @property
+    def accepted(self) -> bool:
+        """Whether the submission was judged with no blocking failures."""
+        return self.refusal is None and self.blocking == 0
+
+
+def submission_verdicts(
+    submission: Submission, collected: Collected
+) -> tuple[SubmissionVerdict, ...]:
+    """Return one verdict per submission in tree order.
+
+    `Submission.refused` supplies loader refusals. `Collected.refusals`
+    supplies cohort-local refusals. Findings at a system or root directory
+    belong to every submission below that shared scope.
+
+    Args:
+        submission (Submission): The walked input and its canonical refusals.
+        collected (Collected): Findings and collection-local refusals.
+    Returns:
+        tuple[SubmissionVerdict, ...]: Submission verdicts, followed by
+            refusals whose directories carry no healthy pareto.
+    Raises:
+        ValueError: When a carried pareto has no tree node for attribution.
+    """
+    refusals: dict[Path, list[str]] = {}
+    for refused in (*submission.refused, *collected.refusals):
+        refusals.setdefault(refused.path, []).append(refused.message)
+    verdicts: list[SubmissionVerdict] = []
+    for pareto in submission.paretos:
+        if pareto.node is None:
+            raise ValueError("a verdict requires a pareto bound to its tree node")
+        where = pareto.node.dir
+        refusal = "; ".join(refusals.get(where, ()))
+        failing = blocking = 0
+        if not refusal:
+            for finding in collected.findings:
+                if finding.verdict.ok or not _belongs(finding.node_directory, pareto):
+                    continue
+                failing += 1
+                if finding.severity is Severity.FAIL:
+                    blocking += 1
+        verdicts.append(
+            SubmissionVerdict(
+                path=where,
+                failing=failing,
+                blocking=blocking,
+                refusal=refusal or None,
+            )
+        )
+    judged = {verdict.path for verdict in verdicts}
+    verdicts.extend(
+        SubmissionVerdict(path=path, failing=0, blocking=0, refusal="; ".join(messages))
+        for path, messages in refusals.items()
+        if path not in judged
+    )
+    return tuple(verdicts)
+
+
+def _belongs(finding_dir: Path, pareto: Pareto) -> bool:
+    """Whether a finding belongs to `pareto` or one of its shared ancestors."""
+    node: Node | None = pareto.node
+    while node is not None:
+        if finding_dir == node.dir:
+            return True
+        node = node.parent
+    if pareto.node is None:
+        raise ValueError("a finding requires a pareto bound to its tree node")
+    return pareto.node.dir in finding_dir.parents
