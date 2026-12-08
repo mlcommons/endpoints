@@ -251,6 +251,9 @@ _EP_SAMPLE_SEED = 586478644936801402
 # Verbatim from mlcommons/endpoints_policies seedset.yaml, cohort 2026-11-C0 set B.
 _EP_B_SCHED_SEED = 17312635550606430962
 _EP_B_SAMPLE_SEED = 6679150691998295617
+# Verbatim from mlcommons/endpoints_policies seedset.yaml, cohort 2026-12-C0 set C.
+_EP_C_SCHED_SEED = 15102648704164468186
+_EP_C_SAMPLE_SEED = 5702721951642215692
 
 
 @pytest.mark.unit
@@ -270,6 +273,13 @@ def test_endpoints_v1_0_set_b_official_seeds():
     ep = get_ruleset("mlperf-endpoints-v1.0-2026-11-C0-B")
     assert ep.scheduler_rng_seed == _EP_B_SCHED_SEED
     assert ep.sample_index_rng_seed == _EP_B_SAMPLE_SEED
+
+
+@pytest.mark.unit
+def test_endpoints_v1_0_set_c_official_seeds():
+    ep = get_ruleset("mlperf-endpoints-v1.0-2026-12-C0-C")
+    assert ep.scheduler_rng_seed == _EP_C_SCHED_SEED
+    assert ep.sample_index_rng_seed == _EP_C_SAMPLE_SEED
 
 
 @pytest.mark.unit
