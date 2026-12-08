@@ -31,8 +31,41 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from inference_endpoint.validation.accuracy import (
+    accuracy_gate_misses as _accuracy_gate_misses,
+)
+from inference_endpoint.validation.accuracy import (
+    accuracy_uncovered_regions as _accuracy_uncovered_regions,
+)
+from inference_endpoint.validation.accuracy import (
+    entryless_accuracy_points as _entryless_accuracy_points,
+)
+from inference_endpoint.validation.accuracy import (
+    excess_accuracy_results as _excess_accuracy_results,
+)
+from inference_endpoint.validation.accuracy import (
+    offline_points_missing_accuracy as _offline_points_missing_accuracy,
+)
+from inference_endpoint.validation.agentic import (
+    agentic_inline_accuracy_misses as _agentic_inline_accuracy_misses,
+)
+from inference_endpoint.validation.agentic import (
+    agentic_osl_band_misses as _agentic_osl_band_misses,
+)
+from inference_endpoint.validation.agentic import (
+    agentic_swebench_accuracy_misses as _agentic_swebench_accuracy_misses,
+)
 from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.point import Point
+from inference_endpoint.validation.power import (
+    maximal_engagement_problems as _maximal_engagement_problems,
+)
+from inference_endpoint.validation.power import (
+    nodes_used_problems as _nodes_used_problems,
+)
+from inference_endpoint.validation.power import (
+    tps_per_kw_mismatches as _tps_per_kw_mismatches,
+)
 from inference_endpoint.validation.regions import (
     MANDATORY_REGIONS,
     RegionKind,
@@ -47,7 +80,27 @@ from inference_endpoint.validation.seed_checks import (
 from inference_endpoint.validation.seed_checks import (
     unknown_seed_sets as _unknown_seed_sets,
 )
-from inference_endpoint.validation.sentinels import MISSING
+from inference_endpoint.validation.structure import (
+    input_shape as _input_shape,
+)
+from inference_endpoint.validation.structure import (
+    structure_misses as _structure_misses,
+)
+from inference_endpoint.validation.structure import (
+    unresolved_shared_paths as _unresolved_shared_paths,
+)
+from inference_endpoint.validation.throughput import (
+    accounting_mismatch_points as _accounting_mismatch_points,
+)
+from inference_endpoint.validation.throughput import (
+    system_tps_mismatch_points as _system_tps_mismatch_points,
+)
+from inference_endpoint.validation.throughput import (
+    tps_per_user_mismatches as _tps_per_user_mismatches,
+)
+from inference_endpoint.validation.throughput import (
+    tps_utilization_mismatch_points as _tps_utilization_mismatch_points,
+)
 from inference_endpoint.validation.tree import Node
 
 if TYPE_CHECKING:
@@ -125,10 +178,10 @@ class Pareto:
                 do not declare one integer `max_supported_concurrency` (§9.1, Max
                 concurrency declared). When more than one point carries an `offline`
                 declaration (§9.1, Offline point present). When an `elected` declaration
-                sits off the C_max point (§9.1, Offline point present). When a dedicated
-                Offline run lacks exactly one C_max point (§9.1, Offline ordering).
-                When points disagree on `model_name` (§8.5, Curve Consistency;
-                §8.3, Measurement Point).
+                sits off the C_max point (§9.1, Offline point present). When a
+                dedicated Offline run lacks exactly one C_max point (§9.1,
+                Offline ordering). When points disagree on `model_name`
+                (§8.5, Curve Consistency; §8.3, Measurement Point).
         """
         if not self.points:
             raise ValueError("a pareto needs at least one measurement point")
@@ -308,7 +361,7 @@ class Pareto:
         return _seed_runtime_mismatch_points(self)
 
     def _model_name(self) -> str | None:
-        """The shared `model_name` declared by the pareto's points, if any."""
+        """The `model_name` shared by this pareto's points, if declared."""
         return next((p.model_name for p in self.points if p.model_name), None)
 
     def point_count(self) -> int:
@@ -346,28 +399,77 @@ class Pareto:
         """
         return tuple(self._offline_partition()[0])
 
-    def accuracy_run_count(self) -> int:
-        """How many points carry an `accuracy_results.json` (§9.1's run count).
+    def accuracy_uncovered_regions(self) -> tuple[str, ...]:
+        """The mandatory regions without usable validation evidence."""
+        return _accuracy_uncovered_regions(self)
 
-        For a non-agentic pareto a carrying point IS the §4.3 validation run
-        (`point_accuracy_present` keys on the same presence), so this count is
-        the measured side of §9.1's Accuracy-run-count row. An agentic
-        `accuracy_results.json` may hold inline scores only - the file cannot
-        tell inline from validation - which is why the row gates on
-        `agentic()` false rather than counting here.
+    def accuracy_gate_misses(self) -> tuple[str, ...]:
+        """Accuracy evidence and target misses for this pareto's declared model."""
+        return _accuracy_gate_misses(self, self.catalog, self._model_name())
 
-        Returns:
-            int: The points whose run directory carries a parsable
-                `accuracy_results.json`.
-        """
-        count = 0
-        for point in self.points:
-            if point.node is None:
-                continue
-            value, error = point.node.read("accuracy_results.json")
-            if value is not MISSING and error is None:
-                count += 1
-        return count
+    def offline_points_missing_accuracy(self) -> tuple[int, ...]:
+        """The Offline points without usable validation evidence."""
+        return _offline_points_missing_accuracy(self)
+
+    def excess_accuracy_results(self) -> tuple[str, ...]:
+        """Validation results outside their permitted mandatory-point roles."""
+        return _excess_accuracy_results(self)
+
+    def entryless_accuracy_points(self) -> tuple[int, ...]:
+        """The readable accuracy documents without usable validation entries."""
+        return _entryless_accuracy_points(self)
+
+    def nodes_used_problems(self) -> tuple[str, ...]:
+        """Provision-allocation and parallelism evidence problems."""
+        return _nodes_used_problems(self)
+
+    def maximal_engagement_problems(self) -> tuple[str, ...]:
+        """Evidence that data parallelism does not engage the available nodes."""
+        return _maximal_engagement_problems(self)
+
+    def tps_per_kw_mismatches(self) -> tuple[str, ...]:
+        """Throughput-per-power values inconsistent with the declared evidence."""
+        return _tps_per_kw_mismatches(self)
+
+    def accounting_mismatch_points(self) -> tuple[int, ...]:
+        """Points whose issued samples are not completed plus failed."""
+        return _accounting_mismatch_points(self)
+
+    def system_tps_mismatch_points(self) -> tuple[int, ...]:
+        """Points whose whole-run conflicts with output tokens over duration."""
+        return _system_tps_mismatch_points(self)
+
+    def tps_utilization_mismatch_points(self) -> tuple[int, ...]:
+        """Points whose utilization is inconsistent with the curve's peak."""
+        return _tps_utilization_mismatch_points(self)
+
+    def tps_per_user_mismatches(self) -> tuple[str, ...]:
+        """Stored per-user throughput inconsistent with the TPOT evidence."""
+        return _tps_per_user_mismatches(self)
+
+    def agentic_inline_accuracy_misses(self) -> tuple[str, ...]:
+        """The declared model's inline accuracy misses across performance points."""
+        return _agentic_inline_accuracy_misses(self, self.catalog, self._model_name())
+
+    def agentic_swebench_accuracy_misses(self) -> tuple[str, ...]:
+        """The declared model's four-role SWE-bench accuracy misses."""
+        return _agentic_swebench_accuracy_misses(self, self.catalog, self._model_name())
+
+    def agentic_osl_band_misses(self) -> tuple[str, ...]:
+        """The declared model's full-run OSL band misses."""
+        return _agentic_osl_band_misses(self, self.catalog, self._model_name())
+
+    def structure_misses(self) -> tuple[str, ...]:
+        """Captured layout problems, empty for system-only inputs."""
+        return _structure_misses(self)
+
+    def input_shape(self) -> str:
+        """Whether this input was captured as a whole submission or one system."""
+        return _input_shape(self)
+
+    def unresolved_shared_paths(self) -> tuple[str, ...]:
+        """Captured shared-path declarations that do not resolve under the root."""
+        return _unresolved_shared_paths(self)
 
     def point_count_min(self) -> int:
         """Endpoints Policy §5.3's minimum point count this pareto needs.
@@ -390,26 +492,12 @@ class Pareto:
             return base
         return base + (0 if any(p.offline == "elected" for p in self.points) else 1)
 
-    def accuracy_run_count_requirement(self) -> int:
-        """Endpoints Policy §4.3's accuracy result count `N` this pareto needs.
-
-        "One per mandatory point": one per mandatory concurrency region (4)
-        plus the Offline point for non-agentic benchmarks, hence `5`. Agentic
-        paretos declare none (`4`); as with `point_count_min`, the shape keys
-        on `agentic()`.
-
-        Returns:
-            int: `MANDATORY_REGION_COUNT` plus one for a non-agentic pareto
-                (`5`); `MANDATORY_REGION_COUNT` alone for agentic paretos (`4`).
-        """
-        return MANDATORY_REGION_COUNT + (0 if self.agentic() else 1)
-
     def derived(self) -> Mapping[str, Any]:
         """Named derivations for `derived.<name>` row refs, as a lazy mapping.
 
         The boundary rule for derivations ("named derivations on their subject,
         exposed as fields `Ref` reads"): the keys are `_DERIVATION_METHODS`'
-        names - the Offline/point-count/region-coverage/accuracy-count facts a
+            names - the Offline/point-count/region-coverage/accuracy-evidence facts a
         row cannot compute itself - each resolved via its own named method at
         first access and memoized (`DerivedFields`). An unlisted name ->
         `KeyError`.
@@ -507,8 +595,24 @@ _DERIVATION_METHODS: dict[str, Callable[[Pareto], Any]] = {
     "point_cap": Pareto.point_cap,
     "point_count": Pareto.point_count,
     "point_count_min": Pareto.point_count_min,
-    "accuracy_run_count": Pareto.accuracy_run_count,
-    "accuracy_run_count_requirement": Pareto.accuracy_run_count_requirement,
+    "accuracy_uncovered_regions": Pareto.accuracy_uncovered_regions,
+    "accuracy_gate_misses": Pareto.accuracy_gate_misses,
+    "offline_points_missing_accuracy": Pareto.offline_points_missing_accuracy,
+    "excess_accuracy_results": Pareto.excess_accuracy_results,
+    "entryless_accuracy_points": Pareto.entryless_accuracy_points,
+    "nodes_used_problems": Pareto.nodes_used_problems,
+    "maximal_engagement_problems": Pareto.maximal_engagement_problems,
+    "tps_per_kw_mismatches": Pareto.tps_per_kw_mismatches,
+    "accounting_mismatch_points": Pareto.accounting_mismatch_points,
+    "system_tps_mismatch_points": Pareto.system_tps_mismatch_points,
+    "tps_utilization_mismatch_points": Pareto.tps_utilization_mismatch_points,
+    "tps_per_user_mismatches": Pareto.tps_per_user_mismatches,
+    "agentic_inline_accuracy_misses": Pareto.agentic_inline_accuracy_misses,
+    "agentic_swebench_accuracy_misses": Pareto.agentic_swebench_accuracy_misses,
+    "agentic_osl_band_misses": Pareto.agentic_osl_band_misses,
+    "structure_misses": Pareto.structure_misses,
+    "input_shape": Pareto.input_shape,
+    "unresolved_shared_paths": Pareto.unresolved_shared_paths,
     "uncovered_regions": Pareto.uncovered_regions,
     "offline_points": Pareto.offline_points,
     "agentic": Pareto.agentic,
