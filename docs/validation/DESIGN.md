@@ -7,8 +7,7 @@ maintainers and reviewers, not for check authors.
 
 ## 1. Module map
 
-Thirteen modules. Each entry is the role first, then the names you will grep
-for.
+Fifteen modules. Each entry is the role first, then the names you will grep for.
 
 - **`__main__.py`** — the user-facing CLI. `main(argv) -> exit code` (argparse)
   wires `Cohort.from_directory` + `Catalog.from_ruleset` (the ruleset the
@@ -94,7 +93,8 @@ for.
     `Regions.for_bounds(*, c_min, c_max)` runs Section 5.5's reference algorithm
     verbatim, keyword-only.
   - `Regions.covers` and `Regions.coverage` answer membership;
-    `C_MIN_LOWEST`/`C_MIN_HIGHEST`/`MARGIN_FACTOR` are the constants.
+    `C_MIN_LOWEST`/`C_MIN_HIGHEST`/`MARGIN_FACTOR` are the constants, and
+    `MANDATORY_REGIONS` lists the four required coverage regions in order.
 
 - **`tree.py`** — the submission tree and the read channel.
 
@@ -163,7 +163,8 @@ for.
   pair into the same plain dicts. `Catalog.scopes()` is the `ruleset` root's
   payload.
 
-- **`submission.py`** — the typed submission side.
+- **`point.py`** — measurement-point normalization and the point-power
+  calculation.
 
   - `normalize_offline` is Section 8.3's three-state `offline` normalization.
   - `Point` (frozen:
@@ -179,6 +180,9 @@ for.
     (`refs.decode_number`, the rule the ref table applies to its declared
     leaves). `Point.point_power_kw` derives `provisioned_power_kw x Y/N`
     (Section 4.5.2/4.5.3, 2dp-rounded-once).
+
+- **`pareto.py`** — the per-pareto derivation unit and its lazy derived fields.
+
   - `Pareto` (frozen `system_desc` + ordered `points`) is one
     `results/<system>/<model>/` and the unit every policy derivation is per;
     `Pareto.from_nodes` latches that pareto's `regions` root on its tree node.
@@ -193,6 +197,9 @@ for.
     `max_supported_concurrency`/`c_min_override` by presence and typed value
     (`_shared_facts`), so a later run's `null` override cannot compare equal to
     a first run's omission.
+
+- **`submission.py`** — the uploaded tree and its node-to-pareto lookup.
+
   - `Submission` (frozen `tree` + `paretos`) is built by
     `Submission.from_directory(root, ruleset=...)` — one `Pareto` per
     `<system>/<model>`, refusing a `<system>` with no model directories and a
