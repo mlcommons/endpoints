@@ -23,7 +23,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from inference_endpoint.validation.check import Cohort, Severity
-from inference_endpoint.validation.runner import CheckRun, Finding
+from inference_endpoint.validation.runner import (
+    CheckRun,
+    Finding,
+    SubmissionVerdict,
+    submission_verdicts,
+)
 from inference_endpoint.validation.submission import Submission
 
 
@@ -68,15 +73,34 @@ def _never_ran_cause(run: CheckRun) -> str:
     )
 
 
+def _verdict_mark(verdict: SubmissionVerdict) -> str:
+    """Render a verdict as refused, accepted, or rejected with counts."""
+    if verdict.refusal is not None:
+        return f"refused ({verdict.refusal})"
+    if verdict.accepted:
+        return "accepted"
+    return f"rejected ({verdict.failing} failing, {verdict.blocking} blocking)"
+
+
+def _submission_label(path: Path, root: Path) -> str:
+    """Return the submission path below `root`, dropping `results/`.
+
+    A refusal at the system input root retains the root's directory name.
+    """
+    rel = path.relative_to(root)
+    parts = rel.parts[1:] if rel.parts[:1] == ("results",) else rel.parts
+    return str(Path(*parts)) if parts else root.name
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run one cohort's checks against one submission.
+    """Run one cohort's checks against one submission pool.
+
+    The report prints findings, one verdict per submission, and a pool summary.
 
     Returns:
-        int: `0` = every applicable check held, or failed only at `warn` severity (a
-            warning is reported and passes through). `1` = at least one failing `fail`
-            finding. `2` = the cohort or the submission was refused before any check ran
-            (a bad check file, an unwalkable tree, an unreadable artifact, a
-            number no `float` can carry).
+        int: `0` when every submission is accepted. `1` when at least one
+            submission is rejected or refused. `2` when a cohort or input-level
+            fault prevents collection.
     """
     parser = argparse.ArgumentParser(
         prog="python -m inference_endpoint.validation",
@@ -90,7 +114,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "submission",
         type=Path,
-        help="submission root (results/<system>/<model>/r<N>/)",
+        help=(
+            "submission input: a pool root (results/<system>/<model>/r<N>/) "
+            "or one <system> directory (<model>/r<N>/ plus system_power.json)"
+        ),
     )
     parser.add_argument(
         "--audit", action="store_true", help="print held findings alongside failures"
@@ -139,11 +166,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _escaped(f"NEVER-RAN {check.id}: {_never_ran_cause(run)}"),
                 file=sys.stderr,
             )
+    verdicts = submission_verdicts(submission, collected)
+    for verdict in verdicts:
+        label = _submission_label(verdict.path, args.submission)
+        print(_escaped(f"submission {label}: {_verdict_mark(verdict)}"))
     print(
         f"{len(collected.findings)} finding(s), {len(failing)} failing "
         f"({len(blocking)} blocking)"
     )
-    return 1 if blocking else 0
+    accepted = sum(1 for verdict in verdicts if verdict.accepted)
+    refused = sum(1 for verdict in verdicts if verdict.refusal is not None)
+    print(
+        f"{len(verdicts)} submission(s): {accepted} accepted, "
+        f"{len(verdicts) - accepted - refused} rejected, {refused} refused"
+    )
+    return 1 if blocking or refused else 0
 
 
 if __name__ == "__main__":
