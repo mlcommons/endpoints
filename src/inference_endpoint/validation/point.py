@@ -296,4 +296,5 @@ class Point:
             float: The `provisioned_power_kw x Y/N` denominator, rounded to two
                 decimal places.
         """
-        return round(provisioned_power_kw * engaged_nodes / provisioned_nodes, 2)
+        # Scale before multiplying so finite power values cannot overflow early.
+        return round(provisioned_power_kw * (engaged_nodes / provisioned_nodes), 2)
