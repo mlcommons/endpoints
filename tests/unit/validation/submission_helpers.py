@@ -153,6 +153,17 @@ def write_upload(
     return Submission.from_directory(root, ruleset=ruleset)
 
 
+def refused_messages(submission: Submission) -> list[str]:
+    """Return loader refusal messages in canonical record order.
+
+    Args:
+        submission (Submission): The upload whose records to read.
+    Returns:
+        list[str]: The `RefusedSubmission.message` values in tree order.
+    """
+    return [refused.message for refused in submission.refused]
+
+
 # The suite's standard `valid_refs.yaml`: every field name its checks name,
 # with the three absent states spelled per field -- `concurrency` /
 # `system_desc.max_supported_concurrency` / `result_summary.system_tps` are
