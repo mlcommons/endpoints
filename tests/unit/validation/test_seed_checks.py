@@ -73,7 +73,7 @@ def _curve(
         },
         ruleset=Catalog(models={}, datasets={}, initial_cohort=initial_cohort),
     )
-    
+
     assert len(submission.paretos) == 1
     return submission.paretos[0]
 
