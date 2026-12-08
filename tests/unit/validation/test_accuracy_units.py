@@ -23,8 +23,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from submission_helpers import OMITTED, Run, write_run, write_upload
-
 from inference_endpoint.config.schema import ScorerMethod
 from inference_endpoint.evaluation.score_units import SCORER_SCORE_UNITS, ScoreUnit
 from inference_endpoint.validation.accuracy import (
@@ -33,6 +31,7 @@ from inference_endpoint.validation.accuracy import (
 )
 from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.pareto import Pareto
+from submission_helpers import OMITTED, Run, write_run, write_upload
 
 pytestmark = pytest.mark.unit
 
@@ -144,6 +143,20 @@ def test_mixed_units_weighted_toward_percent_fail_at_actual_mean(tmp_path):
     assert pareto.accuracy_gate_misses() == (
         "c16: exact_match 72.0000 outside >= 85.0000",
     )
+
+
+@pytest.mark.parametrize(
+    ("score", "unit"),
+    [(0.29, "fraction"), (29.0, "percent")],
+    ids=["fraction", "percent"],
+)
+def test_equivalent_fraction_and_percent_pass_at_shared_floor(tmp_path, score, unit):
+    model = {"accuracy_targets": {"exact_match": {"lower": 29.0}}}
+    entry = _entry(score=score, weight=1, units={"score": unit})
+
+    pareto = _pareto(tmp_path, _document(entry), model=model)
+
+    assert pareto.accuracy_gate_misses() == ()
 
 
 def test_cumulative_min_queries_is_not_an_accuracy_gate_input(tmp_path):
@@ -417,6 +430,20 @@ def test_dataset_name_and_variant_suffix_select_native_scorer(tmp_path):
     document = {"accuracy_scores": {"writer-key": named}}
 
     pareto = _pareto(tmp_path, document, client_config=config)
+
+    assert pareto.accuracy_gate_misses() == ()
+
+
+def test_exact_dataset_config_beats_base_prefix_config(tmp_path):
+    config = {
+        "datasets": [
+            _dataset("dataset", "legacy_mlperf_deepseek_r1"),
+            _dataset("dataset::gptoss", "pass_at_1"),
+        ]
+    }
+    entry = _entry("dataset::gptoss", 0.9)
+
+    pareto = _pareto(tmp_path, _document(entry), client_config=config)
 
     assert pareto.accuracy_gate_misses() == ()
 

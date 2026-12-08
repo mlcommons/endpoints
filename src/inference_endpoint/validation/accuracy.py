@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from inference_endpoint.evaluation.score_units import SCORER_SCORE_UNITS, ScoreUnit
@@ -486,7 +487,8 @@ def _native_accuracy_score_units(
     if not isinstance(raw_name, str) or not raw_name:
         return None, None
     entry_type = entry.get("dataset_type")
-    candidates: list[Mapping[str, Any]] = []
+    exact_candidates: list[Mapping[str, Any]] = []
+    prefix_candidates: list[Mapping[str, Any]] = []
     for dataset in datasets:
         if not isinstance(dataset, Mapping):
             continue
@@ -496,11 +498,11 @@ def _native_accuracy_score_units(
         dataset_type = dataset.get("type", "performance")
         if entry_type in ("accuracy", "performance") and dataset_type != entry_type:
             continue
-        name_matches = raw_name == declared_name or raw_name.startswith(
-            f"{declared_name}::"
-        )
-        if name_matches:
-            candidates.append(dataset)
+        if raw_name == declared_name:
+            exact_candidates.append(dataset)
+        elif raw_name.startswith(f"{declared_name}::"):
+            prefix_candidates.append(dataset)
+    candidates = exact_candidates or prefix_candidates
     if len(candidates) > 1:
         return None, "conflicting native accuracy scorer declarations"
     if not candidates:
@@ -712,8 +714,8 @@ def accuracy_gate_misses(
         catalog (Catalog | None): The catalog used to build the pareto's tree.
         model_name (str | None): The first model name declared by its points.
     Returns:
-        tuple[str, ...]: One `c<N>`-prefixed line per miss. No declared target
-            produces no gate misses.
+        tuple[str, ...]: One `c<N>`-prefixed line per miss. No declared targets
+            or datasets produce no gate misses.
     Raises:
         ValueError: When a present target declaration is malformed.
     """
@@ -737,7 +739,7 @@ def accuracy_gate_misses(
             declared_dataset["targets"],
             context=f"accuracy_datasets.{dataset}.targets",
         )
-    if not bounds and not any(dataset_bounds.values()):
+    if not bounds and not any(dataset_bounds.values()) and not declared_sets:
         return ()
     misses: list[str] = []
     for point in pareto.points:
@@ -871,7 +873,11 @@ def accuracy_gate_misses(
                         f"accuracy score {score} outside [{domain[0]:g}, {domain[1]:g}]"
                     )
                     continue
-                normalized = score * 100.0 if unit is ScoreUnit.FRACTION else score
+                normalized = (
+                    float(Decimal(str(score)) * 100)
+                    if unit is ScoreUnit.FRACTION
+                    else score
+                )
                 normalized_scores[folded_metric] = (unit, normalized)
             for metric, (lower, upper) in own_bounds.items():
                 resolved = normalized_scores.get(metric.casefold())
