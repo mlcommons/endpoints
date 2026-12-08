@@ -19,7 +19,8 @@ Inputs are the original trace records and the request log written by
 ``recording_echo_server.py``. For every session and turn it checks that the
 request the server received matches the recorded request: ``messages``
 (images, placeholders and history exactly), ``tools``, ``tool_choice``,
-``max_completion_tokens == output_length`` and ``ignore_eos`` (absent unless
+``max_completion_tokens`` (the config's ``--max-tokens`` by default, the recorded
+``output_length`` with ``--ignore-eos``) and ``ignore_eos`` (absent unless
 ``--ignore-eos``). It also checks
 that turns of a session arrive in order without overlap and that each turn
 waited at least its recorded delay after the previous response completed.
@@ -105,7 +106,15 @@ def main() -> None:
     parser.add_argument(
         "--ignore-eos",
         action="store_true",
-        help="Expect ignore_eos: true (the dataset was converted with --ignore-eos)",
+        help="Expect ignore_eos: true and max_completion_tokens == output_length "
+        "(the dataset was converted with --ignore-eos)",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=32768,
+        help="Expected max_completion_tokens without --ignore-eos: the config's "
+        "model_params.max_new_tokens",
     )
     parser.add_argument(
         "--skip-delay-check",
@@ -168,10 +177,11 @@ def main() -> None:
                 fail(
                     f"{where}: tool_choice {body.get('tool_choice')!r} != {want_choice!r}"
                 )
-            if body.get("max_completion_tokens") != rec["output_length"]:
+            want_max = rec["output_length"] if args.ignore_eos else args.max_tokens
+            if body.get("max_completion_tokens") != want_max:
                 fail(
                     f"{where}: max_completion_tokens {body.get('max_completion_tokens')} "
-                    f"!= output_length {rec['output_length']}"
+                    f"!= {want_max}"
                 )
             want_ignore_eos = True if args.ignore_eos else None
             if body.get("ignore_eos") != want_ignore_eos:

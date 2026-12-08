@@ -6,8 +6,8 @@
 # Environment overrides (defaults in brackets):
 #   PERF_DATASET     h_cua_perf converted by convert_h_cua_perf.py (required):
 #                    every request is sent verbatim, in recorded order per
-#                    session, after its recorded think time, capped at its
-#                    recorded output length
+#                    session, after its recorded think time; the model
+#                    answers until EOS, up to max_new_tokens below
 #   CONCURRENCY      concurrently replayed sessions [32]
 #   CLIENT_WORKERS   HTTP client worker processes [-1 = auto]
 #   ENDPOINT_URL     server base URL [http://localhost:8000]
@@ -37,7 +37,8 @@ model_params:
   # the trace records none.
   temperature: 1.0
   top_p: 0.95
-  # Fallback only: every converted h_cua_perf row carries its recorded output length.
+  # Output cap of every performance-phase request. Rows converted with
+  # --ignore-eos carry their recorded output length instead.
   max_new_tokens: 32768
   streaming: "on"
 

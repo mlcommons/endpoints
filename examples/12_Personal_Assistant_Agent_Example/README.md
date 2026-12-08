@@ -155,13 +155,15 @@ python3 $EP/examples/12_Personal_Assistant_Agent_Example/convert_h_cua_perf.py \
 | `messages`          | `messages` (unchanged)                     |
 | `tools`             | `tools` (omitted when absent)              |
 | `extra.tool_choice` | `tool_choice`                              |
-| `output_length`     | `max_new_tokens`                           |
 | `delay` (ms)        | `delay_seconds` (absent on the first turn) |
+| `output_length`     | not sent (see below)                       |
 
-Each request is capped at its recorded output length and the model stops at EOS
-as usual. `--max-sessions N` or `--session-ids ...` converts a subset for a
-shorter run; `--ignore-eos` makes the server generate exactly the recorded
-length instead.
+The recorded output length is not sent: the model answers until it stops at EOS,
+up to `max_new_tokens` in the config (32768). MiniMax-M3.1 thinks longer than
+the agent that recorded the trace, so a cap at the recorded length would cut
+many replies off before their tool call. `--max-sessions N` or
+`--session-ids ...` converts a subset for a shorter run; `--ignore-eos` makes
+the server generate exactly the recorded length instead.
 
 **Payload check (optional).** To confirm the client sends exactly what was
 recorded, replay a small subset against a stub server that logs every request,
@@ -259,11 +261,11 @@ desktops start only after the performance phase, so they never affect it.
 ## Settings and results
 
 The performance phase sends temperature 1.0 and top_p 0.95 (`model_params`; the
-trace records no sampling) and each request's recorded output length as its max
-tokens. Salting is off (it would rewrite the recorded system prompt), and so is
-client-side input-length counting (it would count base64 screenshots as text):
-read prompt tokens and prefix-cache hits from the server's `/metrics`. On every
-turn the OSWorld agent sends:
+trace records no sampling) and 32768 max tokens; the model's own replies set the
+output lengths. Salting is off (it would rewrite the recorded system prompt),
+and so is client-side input-length counting (it would count base64 screenshots
+as text): read prompt tokens and prefix-cache hits from the server's `/metrics`.
+On every turn the OSWorld agent sends:
 
 - temperature 1.0, top_p 0.95 and 8192 max tokens;
 - up to 100 steps per task (`OSWORLD_MAX_TURNS`; CUA-Lite's own `lite.osworld`

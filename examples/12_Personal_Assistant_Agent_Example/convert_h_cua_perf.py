@@ -27,8 +27,10 @@ Field mapping (one output row per input record)::
     messages              -> messages (unchanged)
     tools                 -> tools (omitted when the record has none)
     extra.tool_choice     -> tool_choice
-    output_length         -> max_new_tokens (+ ignore_eos with --ignore-eos)
     delay (milliseconds)  -> delay_seconds (absent on the first request)
+    output_length         -> not sent by default: the model answers freely, up to
+                             the config's max_new_tokens; with --ignore-eos it
+                             becomes max_new_tokens + ignore_eos (exact length)
 
 Input is an h_cua_perf JSONL file (``.jsonl``, or ``.jsonl.zst`` decompressed
 with the ``zstd`` CLI), e.g. the dataset itself or a subset produced by the
@@ -92,9 +94,9 @@ def convert_record(record: dict, turn: int, ignore_eos: bool) -> dict:
         "role": "user",
         "content": "",
         "messages": record["messages"],
-        "max_new_tokens": output_length,
     }
     if ignore_eos:
+        row["max_new_tokens"] = output_length
         row["ignore_eos"] = True
     if record.get("tools") is not None:
         row["tools"] = record["tools"]
@@ -124,8 +126,9 @@ def main() -> None:
     parser.add_argument(
         "--ignore-eos",
         action="store_true",
-        help="Make the server generate exactly output_length tokens (ignore_eos); "
-        "by default the model stops at EOS, capped at output_length.",
+        help="Make the server generate exactly output_length tokens (ignore_eos). "
+        "By default the recorded length is not sent: the model stops at EOS, "
+        "capped only by the config's max_new_tokens.",
     )
     args = parser.parse_args()
 
@@ -133,7 +136,7 @@ def main() -> None:
     seen_sessions: list[str] = []
     finished: set[str] = set()
     turn = 0
-    n_rows = n_no_tools = total_output = 0
+    n_rows = n_no_tools = recorded_output = 0
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w") as out:
@@ -157,7 +160,7 @@ def main() -> None:
             out.write(json.dumps(row, ensure_ascii=False) + "\n")
             n_rows += 1
             n_no_tools += "tools" not in row
-            total_output += row["max_new_tokens"]
+            recorded_output += int(record["output_length"])
 
     if wanted is not None and wanted - set(seen_sessions):
         missing = sorted(wanted - set(seen_sessions))
@@ -169,7 +172,7 @@ def main() -> None:
                 "sessions": len(seen_sessions),
                 "requests": n_rows,
                 "requests_without_tools": n_no_tools,
-                "total_output_tokens": total_output,
+                "recorded_output_tokens": recorded_output,
             }
         )
     )
