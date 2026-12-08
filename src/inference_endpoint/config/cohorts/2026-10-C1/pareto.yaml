@@ -2,12 +2,11 @@
 # Policy section it enforces (pinned at 4ba8224dc746).
 #
 # A pareto row may name `pareto.…` facts, the coarser `system.`/`submission.`
-# namespaces, and the per-pareto `derived.*`/`regions.*` names. Counting over
-# the pareto's points is available as `derived.point_count`,
-# `derived.uncovered_regions`, `derived.offline_points` and
-# `derived.accuracy_gate_misses`; what a row still cannot do -- compare a point
-# to the curve's maximum, or place a point in a computed region band -- is
-# listed in ../2026-10-C1.md under "Not yet expressible", with the reason.
+# namespaces, and the per-pareto `derived.*`/`regions.*` names. The derivations
+# cover curve shape, accuracy coverage and placement, entry usability, Offline
+# evidence, power and throughput consistency, agentic targets, and structure.
+# Remaining cross-point limits are listed in ../2026-10-C1.md under
+# "Not yet expressible", with the reason.
 
 pareto_point_cap:
   description: The pareto traces at most 32 measurement points (§5.6's cap).
@@ -147,7 +146,7 @@ pareto_accuracy_gate:
     - { over: derived.accuracy_gate_misses, aggregate: count, op: eq, value: 0 }
 
 pareto_accuracy_entries:
-  description: Every shipped accuracy_results.json carries at least one usable validation dataset entry (§5.3/§15).
+  description: Empty accuracy documents and documents whose non-inline entries lack usable validation evidence are flagged. Nonempty inline-only documents are exempt (§5.3/§15).
   rule: "Endpoints Policy §5.3, Accuracy Runs; §15, Accuracy."
   fix: Re-export the flagged runs' accuracy_results.json with complete, finite validation dataset entries.
   severity: fail
@@ -207,9 +206,9 @@ pareto_metric_consistency_accounting:
       }
 
 pareto_metric_consistency_system_tps:
-  description: Every summary's stored system_tps equals its output tokens over its duration (§9.1).
+  description: Every summary's whole-run full_run_system_tps, falling back to system_tps when absent or null, equals output tokens over its writer-selected duration (§9.1).
   rule: "Endpoints Policy §9.1, Automated Checks; §14, Metric Consistency."
-  fix: Reconcile stored system_tps with output_sequence_lengths.total divided by legacy_loadgen_window_duration_ns when present, or duration_ns.
+  fix: Reconcile full_run_system_tps, or system_tps when that field is absent or null, with output_sequence_lengths.total divided by non-null legacy_loadgen_window_duration_ns, or duration_ns otherwise.
   severity: fail
   assert:
     - {
@@ -220,9 +219,9 @@ pareto_metric_consistency_system_tps:
       }
 
 pareto_tps_utilization:
-  description: Every declared system_desc tps_utilization equals the point's share of its curve's peak throughput (§8.2).
+  description: Every declared system_desc tps_utilization equals its reported system_tps share of the curve's maximum reported system_tps (§8.2).
   rule: "Endpoints Policy §8.2, System Description; §9.1, Automated Checks."
-  fix: Recompute flagged points as their whole-run output tokens divided by whole-run duration, then take each rate's share of the curve's maximum whole-run system_tps.
+  fix: Recompute flagged declarations from each point's reported system_tps divided by the curve's maximum reported system_tps, not from whole-run rates.
   severity: fail
   assert:
     - {

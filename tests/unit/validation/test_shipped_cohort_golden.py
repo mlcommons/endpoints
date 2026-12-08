@@ -288,19 +288,35 @@ class TestShippedCohortGolden:
         assert "pareto_point_count_min" in out
 
     @pytest.mark.unit
+    def test_a_mandatory_band_without_validation_fails_coverage(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        _build_upload(root)
+        (root / "results" / SYSTEM / MODEL / "r16" / "accuracy_results.json").unlink()
+
+        assert main([str(COHORT), str(root)]) == 1
+        assert "FAIL pareto_accuracy_coverage" in capsys.readouterr().out
+
+    @pytest.mark.unit
+    def test_choice_point_validation_fails_result_limits(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        _build_upload(root)
+        _accuracy(root / "results" / SYSTEM / MODEL / "r32")
+
+        assert main([str(COHORT), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert "FAIL pareto_accuracy_result_limits" in out
+        assert "FAIL pareto_accuracy_coverage" not in out
+
+    @pytest.mark.unit
     def test_structure_is_required_only_for_a_submission_root(self, tmp_path, capsys):
         root = tmp_path / "upload"
         system = root / "results" / SYSTEM
         _build_upload(root)
-        (root / "docs").rmdir()
 
-        # A direct-system input resolves pointers under itself. Its existing
-        # model directory supplies these paths without another model directory.
-        for path in system.glob(f"{MODEL}/r*/point.yaml"):
-            config = yaml.safe_load(path.read_text(encoding="utf-8"))
-            config["shared_docs"] = MODEL
-            config["shared_src"] = MODEL
-            path.write_text(yaml.safe_dump(config, sort_keys=True), encoding="utf-8")
+        # Keep the original docs/src pointers. The pool lacks both root directories,
+        # while a direct-system input resolves those pointers beneath itself.
+        for name in ("docs", "src"):
+            (root / name).rename(system / name)
 
         assert main([str(COHORT), str(root)]) == 1
         assert "pareto_structure" in capsys.readouterr().out

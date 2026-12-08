@@ -21,8 +21,8 @@ for.
   `not judged: needs ... did not pass`. Exit codes:
 
   - `0`: everything applicable held, or failed only at `warn`
-  - `1`: a failing `fail` finding
-  - `2`: cohort or submission refused before any check ran
+  - `1`: a failing `fail` finding or a submission-local refusal
+  - `2`: a cohort or input-level fault that prevents collection
 
 - **`check.py`** — the cohort side.
 
@@ -522,9 +522,10 @@ Each formula below is anchored to the Endpoints Policy section it implements.
   validation entries. An elected Offline point still fills its mandatory band.
 - **`Pareto.excess_accuracy_results()`** - duplicate mandatory-band carriers and
   validation evidence at choice or margin points.
-- **`Pareto.entryless_accuracy_points()`** - readable accuracy documents with no
-  usable validation entries. Missing and unreadable documents retain their
-  artifact verdicts instead.
+- **`Pareto.entryless_accuracy_points()`** - readable accuracy documents that
+  are empty or whose non-inline entries lack usable validation evidence.
+  Nonempty inline-only documents are exempt. Missing and unreadable documents
+  retain their artifact verdicts instead.
 - **`Pareto.accuracy_gate_misses()`** - score, unit, sample-count, completeness,
   and per-set evidence misses for the declared model. Fractions normalize to
   percentages before sample-weighted aggregation. Percent and raw metrics retain

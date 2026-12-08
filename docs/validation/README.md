@@ -433,9 +433,10 @@ declare, so a typo cannot land here).
     after loading
   - Examples include `config.concurrency`,
     `system_desc.max_supported_concurrency`, and `result_summary.system_tps`
-  - If a `when` statement is processed that sees a missing "required" `Ref`, the
-    run is aborted before any verdicts are reported, with
-    `row failed to evaluate: required fact ... is absent`; an `assert` row over
+  - If a `when` statement processes a missing required `Ref`, its submission is
+    refused before findings are reported for it. Healthy siblings remain
+    judgeable. The report contains
+    `row failed to evaluate: required fact ... is absent`. An `assert` row over
     one fails with the same message.
   - Some required `Ref`s are enforced at submission upload, but no assumptions
     about this are made to support running the submission checks on local,
@@ -589,15 +590,16 @@ This check will run per point in the submission: i.e. if an `r1024` point passes
 `concurrency_in_range` and `r999999` does not, `accuracy_sane` will still run
 for `r1024`, but is skipped for `r999999`.
 
-The check above judges the document one point carries - it cannot enforce
-coverage. Section 4.3/5.3 require exactly one accuracy validation run at the
-designated point in each mandatory concurrency region (plus the non-agentic
-Offline run), and none at submitter's-choice points; that is a pareto-level
-count over points, from the cohort doc's "Not yet expressible" list.
+The shipped cohort enforces those requirements through
+`pareto_accuracy_coverage`, `pareto_accuracy_result_limits`, and
+`pareto_offline_accuracy`. They check mandatory-band coverage, result placement,
+and usable Offline validation evidence. Result placement rejects duplicate
+mandatory-band results and validation evidence at choice or margin points.
 
-Currently the shipped cohort's `point_accuracy_present` warn is a placeholder
-for it: it warns wherever a point carries no `accuracy_results.json`, optional
-points included.
+`pareto_accuracy_entries` flags empty documents and documents whose non-inline
+entries lack usable validation evidence. Nonempty inline-only documents are
+exempt. Missing and unreadable documents retain their artifact refusals.
+`point_accuracy_present` remains a file-presence warning, not a coverage check.
 
 ### References
 
@@ -675,7 +677,7 @@ check load (each names its cohort file):
 - an empty cohort directory (rather than a clean pass)
 
 At submission load (`Submission.from_directory`, which parses every `Point` and
-`Pareto` -- the `2` exit):
+`Pareto` -- submission-local refusals exit 1 and retain healthy siblings):
 
 - a run directory whose `point.yaml`, `system_desc.json` or
   `result_summary.json` lacks or mistypes a parser-enforced fact (`concurrency`,
@@ -695,7 +697,7 @@ At submission load (`Submission.from_directory`, which parses every `Point` and
 - a `<system>/` directory with no model directories (an empty system cannot hide
   from system-scoped checks)
 
-At `Finding.collect` (per submitted run):
+At `Finding.collect` (submission-local refusals also exit 1):
 
 - an unreadable artifact anywhere in the tree -- the same rule for the documents
   only rows read: a corrupt file is never read as an absent fact
@@ -752,8 +754,9 @@ unchecked).
     points without usable validation evidence.
   - `derived.excess_accuracy_results` - unexpected duplicate, choice-point, or
     margin accuracy carriers.
-  - `derived.entryless_accuracy_points` - readable accuracy documents without
-    complete, finite validation evidence.
+  - `derived.entryless_accuracy_points` - empty readable documents and documents
+    whose non-inline entries lack usable validation evidence. Nonempty
+    inline-only documents are exempt.
   - `derived.accuracy_gate_misses` - target, sample-minimum, completeness, and
     score-unit misses from the declared model's catalog entry.
   - `derived.nodes_used_problems`, `derived.maximal_engagement_problems`, and
