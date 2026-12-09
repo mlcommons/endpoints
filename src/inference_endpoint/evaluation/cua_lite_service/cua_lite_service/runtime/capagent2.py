@@ -281,7 +281,11 @@ class Container:
             if time.time() - t0 > 240:
                 raise RuntimeError('desktop init did not start within 240 s')
             time.sleep(0.2)
-        self.launcher_pid = self.init_pid = pid
+        # the `unshare` that forked PID 1 stays in the container's user namespace (root = this host uid); PID 1 itself
+        # moves into the nested one (uid 1000) when pyxis_init.py finishes, as with armgp_launcher.py
+        self.init_pid = pid
+        self.launcher_pid = int(next(l.split()[1] for l in open('/proc/%d/status' % pid).read().splitlines()
+                                     if l.startswith('PPid:')))
         t_init = time.time()
         lf = os.path.join(self.ctl, 'launcher.log')
         while True:
@@ -305,15 +309,20 @@ class Container:
         if PYXIS:                         # join the desktop's own namespaces only (it shares the node's net, cgroup)
             ns = '/proc/%d/ns/' % self.init_pid
             outer = ['nsenter', '--preserve-credentials']
-            for typ, flag in (('user', '--user'), ('mnt', '--mount'), ('uts', '--uts'), ('ipc', '--ipc'), ('pid', '--pid')):
+            # the container's user namespace (the unshare's), then the desktop's mount/uts/ipc/pid (PID 1's)
+            for path, flag in (('/proc/%d/ns/user' % self.launcher_pid, '--user'), (ns + 'mnt', '--mount'),
+                               (ns + 'uts', '--uts'), (ns + 'ipc', '--ipc'), (ns + 'pid', '--pid')):
                 try:
-                    same = os.stat(ns + typ).st_ino == os.stat('/proc/self/ns/' + typ).st_ino
+                    same = os.stat(path).st_ino == os.stat('/proc/self/ns/' + path.rsplit('/', 1)[1]).st_ino
                 except OSError:
                     same = False
                 if not same:
-                    outer.append('%s=%s%s' % (flag, ns, typ))
+                    outer.append('%s=%s' % (flag, path))
             outer += ['--root=/proc/%d/root' % self.init_pid, '--wd=/proc/%d/cwd' % self.init_pid]
-            return outer + ['--', '/usr/bin/env', '-i'] + ['%s=%s' % kv for kv in self.spec['env'].items()] + list(argv)
+            # then, as in the enroot runtime, PID 1's nested user namespace: the command runs as uid 1000 (`user`)
+            inner = ['/usr/bin/nsenter', '--user=/proc/1/ns/user', '--preserve-credentials', '--',
+                     '/usr/bin/env', '-i'] + ['%s=%s' % kv for kv in self.spec['env'].items()]
+            return outer + ['--'] + inner + list(argv)
         ns = '/proc/%d/ns/' % self.init_pid
         # enroot --root already maps this host uid to 0 in its user namespace (setgroups is denied there), so keep credentials
         outer = ['nsenter', '--preserve-credentials', '--user=/proc/%d/ns/user' % self.launcher_pid, '--mount=' + ns + 'mnt',
@@ -396,7 +405,7 @@ def serve(ctr):
                 conn.sendall(b'EXIT 0\n')
                 done.set()
                 return
-            if not PYXIS and req.get('user') not in (None, '', 'user', '1000'):
+            if req.get('user') not in (None, '', 'user', '1000'):
                 os.write(fds[2], ('armgp: exec as %r is not possible in an unprivileged container\n' % req['user']).encode())
                 conn.sendall(b'EXIT 126\n')
                 return

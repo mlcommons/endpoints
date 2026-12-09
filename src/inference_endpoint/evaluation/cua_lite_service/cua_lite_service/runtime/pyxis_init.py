@@ -21,13 +21,16 @@ runs its containers), under `unshare --pid --uts --ipc --mount --fork --mount-pr
 It gives the desktop what armgp_launcher.py gives it in the enroot runtime, except a network namespace: the desktop
 shares the node's network, and liblite_portmap.so (portmap.c, preloaded) moves its fixed ports and X display :1 to its
 slot. Here: the image's own time zone (enroot binds the host's over /etc/localtime), the desktop's hostname, a
-private 64 MB /dev/shm, then the image CMD as PID 1 with the spec's environment.
+private 64 MB /dev/shm, then, as armgp_launcher.py does, a nested user namespace that maps uid/gid 1000 (`user`) onto
+the container's root, and the image CMD as PID 1 with the spec's environment. The desktop runs as `user`, not root:
+VLC refuses to start as root and VS Code warns, and every OSWorld task expects the `user` session.
 
 usage: pyxis_init.py SPEC.json CTL_ID      (CTL_ID only tags the process so the agent can find its host pid)
 """
 import ctypes, ctypes.util, json, os, sys, time
 
 MS_NOSUID, MS_NODEV, MS_NOEXEC = 2, 4, 8
+CLONE_NEWUSER = 0x10000000
 MNT_DETACH = 2
 libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
 
@@ -61,6 +64,14 @@ def main():
         if libc.mount(b'tmpfs', b'/dev/shm', b'tmpfs', ctypes.c_ulong(MS_NOSUID | MS_NODEV | MS_NOEXEC), opts) != 0:
             notes.append('/dev/shm tmpfs errno %d (host /dev/shm kept)' % ctypes.get_errno())
         os.chdir(spec.get('workdir') or '/')
+        # nested user namespace, as armgp_launcher.py: uid/gid 1000 (`user`) <- this container's root (= the host uid)
+        uid, gid = spec.get('uid', 1000), spec.get('gid', 1000)
+        if libc.unshare(CLONE_NEWUSER) != 0:
+            raise OSError(ctypes.get_errno(), 'unshare(CLONE_NEWUSER)')
+        open('/proc/self/setgroups', 'w').write('deny')
+        open('/proc/self/uid_map', 'w').write('%d 0 1' % uid)
+        open('/proc/self/gid_map', 'w').write('%d 0 1' % gid)
+        notes.append('uid %d gid %d' % (os.getuid(), os.getgid()))
         log('setup done (pyxis: %s); exec %s' % ('; '.join(notes) or 'nothing to adjust', spec['cmd']))
     except BaseException as e:
         log('LAUNCH FAILED: %r' % (e,))
