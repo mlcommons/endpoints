@@ -2,6 +2,10 @@ name: "kimi-k3.1-pro-agentic-benchmark"
 version: "1.0"
 type: "online"
 
+# Agentic replay (C=16) + SWE-bench Verified 200, against SGLang
+# lmsysorg/sglang:v1.0.0-rocm10-mi35x on MI355X (TP8).
+# LiteLLM / mini-swe-agent need an API model id in `name`, not a filesystem path.
+
 submission_ref:
   model: moonshotai/Kimi-K3.1-Pro
   ruleset: mlperf-endpoints-v1.0-2026-10-C1-A
@@ -60,5 +64,6 @@ endpoint_config:
   endpoints:
     - "http://localhost:8000"
   api_type: openai
+  api_key: EMPTY
 
 report_dir: logs/kimi_k3.1_pro_agentic
