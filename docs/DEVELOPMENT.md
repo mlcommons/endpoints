@@ -257,6 +257,54 @@ vulnerabilities:
 uv run pip-audit
 ```
 
+## Releases
+
+Releases are tagged `vYYYY.M.I.F`: year, month, cohort index (`0` or `1`) and a
+release counter within the cohort. A cohort's `.0` tag also creates its branch,
+`release/YYYY-MM-CN`.
+
+Create a release with `scripts/release_tag.py` (stdlib only; `--help` lists the
+flags). It never pushes; it prints the `git push` command to run.
+
+```bash
+python3 scripts/release_tag.py --dry-run   # show the tag without creating it
+python3 scripts/release_tag.py             # create the tag (and branch for a .0)
+```
+
+- **New cohort**: run on `main`. It tags `vYYYY.M.I.0` and creates the cohort
+  branch.
+- **Later release of a cohort**: run on `release/YYYY-MM-CN`. It tags the next
+  `.F`.
+- HEAD must equal `<remote>/<branch>` as of the last fetch (`--remote NAME`,
+  default `origin`). Land fixes on the cohort branch through a PR, then fetch
+  and fast-forward before running the script.
+- Fixes reach `main` by cherry-pick, never by merging a cohort branch. If a
+  cohort branch was merged into `main` by accident, `--allow-merged-release`
+  overrides the refusal.
+- If nothing has merged since the last tag, the script skips the cohort.
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`. It builds, then
+`scripts/check_release.py` verifies that the build carries exactly that version
+and commit, that the tag sits on `origin/main` (`.0`) or the cohort branch
+(`.F`), and that the cohort numbering is consistent. It smoke-tests the wheel
+and uploads the `dist` artifact. It then publishes the image, tagged with the
+tag name (for example `ghcr.io/mlcommons/endpoints:v2026.12.0.0`). If the image
+job fails because the commit's `:<sha>` image already exists (e.g. `main`'s tip
+was published by hand before tagging), re-run it by dispatching
+`publish-image.yml` with `ref=<tag>` and `force=true`.
+
+How the version is reported (`inference-endpoint --version`):
+
+| Where                  | Version source                                                     |
+| ---------------------- | ------------------------------------------------------------------ |
+| Git checkout           | Live from git; dirty means tracked changes under `_DIRTY_PATHSPEC` |
+| Built wheel or sdist   | Baked in at build time; dirty means any tracked change             |
+| No git and no metadata | `0+unknown`                                                        |
+
+Contributors must fetch the upstream tags (`git fetch upstream --tags`). Without
+release tags a checkout reports `1.devN+unknown.g<sha9>`; with only the upstream
+tags and no CalVer tag yet, it reports `0.6.devN+g<sha9>`.
+
 ## Performance Considerations
 
 Code in `load_generator/`, `endpoint_client/worker.py`, and

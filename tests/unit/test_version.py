@@ -15,14 +15,21 @@
 
 """Tests for version utilities."""
 
+import datetime
+import importlib.metadata
 import os
+import re
 import shutil
 import subprocess
+import tomllib
+import types
 from pathlib import Path
 
 import pytest
 from inference_endpoint import __version__
 from inference_endpoint.utils import version as version_mod
+
+from tests.test_helpers import git
 
 # Fixed mtime for files committed by _commit_tree. Keeping it well before the
 # index write means no entry is "racily clean", so git trusts the index stat data.
@@ -32,38 +39,10 @@ _PAST_MTIME = 1_000_000_000
 @pytest.fixture(autouse=True)
 def _fresh_process_provenance():
     version_mod._process_git_sha.cache_clear()
+    version_mod._process_version.cache_clear()
     yield
     version_mod._process_git_sha.cache_clear()
-
-
-def _hermetic_git_env() -> dict[str, str]:
-    """Env for git calls that build throwaway repos.
-
-    Drops every ambient ``GIT_*`` variable (a stray ``GIT_DIR`` would redirect
-    commits into a foreign repo) and the user's global/system config (commit
-    signing, hooks, templates), and supplies an identity.
-    """
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_AUTHOR_NAME="t",
-        GIT_AUTHOR_EMAIL="t@t.co",
-        GIT_COMMITTER_NAME="t",
-        GIT_COMMITTER_EMAIL="t@t.co",
-    )
-    return env
-
-
-def _git(*args: str, cwd: Path) -> str:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        env=_hermetic_git_env(),
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
+    version_mod._process_version.cache_clear()
 
 
 def _commit_tree(repo: Path, files: dict[str, str], *add_flags: str) -> Path:
@@ -71,14 +50,14 @@ def _commit_tree(repo: Path, files: dict[str, str], *add_flags: str) -> Path:
     if shutil.which("git") is None:
         pytest.skip("git not available")
     repo.mkdir(parents=True)
-    _git("init", "-q", cwd=repo)
+    git("init", "-q", cwd=repo)
     for rel, content in files.items():
         path = repo / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
         os.utime(path, (_PAST_MTIME, _PAST_MTIME))
-    _git(*add_flags, "add", "-A", cwd=repo)
-    _git("commit", "-q", "-m", "init", cwd=repo)
+    git(*add_flags, "add", "-A", cwd=repo)
+    git("commit", "-q", "-m", "init", cwd=repo)
     return repo
 
 
@@ -322,7 +301,7 @@ def test_get_git_sha_is_endpoints_repo_not_cwd(tmp_path, monkeypatch):
     """Launching from an unrelated repo must not record that repo's SHA."""
     expected = _real_checkout_sha()
     other = _commit_tree(tmp_path / "other_repo", {"f.txt": "unrelated\n"})
-    other_sha = _git("rev-parse", "--short=7", "HEAD", cwd=other)
+    other_sha = git("rev-parse", "--short=7", "HEAD", cwd=other)
     assert other_sha != expected
 
     monkeypatch.chdir(other)
@@ -384,7 +363,7 @@ def test_get_git_sha_ignores_stray_git_dir(tmp_path, monkeypatch):
     """
     our_sha = _real_checkout_sha()
     foreign = _commit_tree(tmp_path / "foreign", {"f.txt": "foreign\n"})
-    foreign_sha = _git("rev-parse", "--short=7", "HEAD", cwd=foreign)
+    foreign_sha = git("rev-parse", "--short=7", "HEAD", cwd=foreign)
     assert foreign_sha != our_sha
 
     monkeypatch.setenv("GIT_DIR", str(foreign / ".git"))
@@ -531,14 +510,56 @@ def test_resolve_git_sha_outside_a_checkout(tmp_path, monkeypatch, live, env, ex
 
 
 @pytest.mark.unit
-def test_resolve_git_sha_uses_env_for_installed_package(monkeypatch):
+@pytest.mark.parametrize(
+    ("commit_id", "dirty", "expected"),
+    [
+        ("g45648f586a733b9dcc3339e9ca167df4e8ab84ba", False, ("45648f5", "build")),
+        (
+            "g45648f586a733b9dcc3339e9ca167df4e8ab84ba",
+            True,
+            ("45648f5-dirty", "build"),
+        ),
+        (None, False, ("def5678", "env")),
+        ("g\x1b[31m", False, ("def5678", "env")),
+    ],
+    ids=["clean", "dirty", "no-node-falls-through", "invalid-falls-through"],
+)
+def test_resolve_git_sha_prefers_build_for_installed_package(
+    monkeypatch, commit_id, dirty, expected
+):
     monkeypatch.setattr(version_mod, "_REPO_ROOT", None)
+    monkeypatch.setattr(
+        version_mod,
+        "_build_info",
+        types.SimpleNamespace(__commit_id__=commit_id, __dirty__=dirty),
+    )
+    monkeypatch.setenv("ENDPOINTS_GIT_SHA", "def5678")
+    assert version_mod.resolve_git_sha() == expected
+
+
+@pytest.mark.unit
+def test_build_info_ignored_in_source_layout(tmp_path, monkeypatch):
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", tmp_path)  # no .git
+    monkeypatch.setattr(version_mod, "get_git_sha", lambda: None)
+    monkeypatch.setattr(
+        version_mod,
+        "_build_info",
+        types.SimpleNamespace(__commit_id__="g45648f5", __dirty__=False),
+    )
     monkeypatch.setenv("ENDPOINTS_GIT_SHA", "def5678")
     assert version_mod.resolve_git_sha() == ("def5678", "env")
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
+def test_resolve_git_sha_uses_env_for_installed_package(monkeypatch):
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", None)
+    monkeypatch.setattr(version_mod, "_build_info", None)
+    monkeypatch.setenv("ENDPOINTS_GIT_SHA", "def5678")
+    assert version_mod.resolve_git_sha() == ("def5678", "env")
+
+
+# A bind-mounted checkout whose ``.git`` points outside the mount.
+_UNREADABLE_GIT = pytest.mark.parametrize(
     "make_git",
     [
         lambda git: git.write_text("gitdir: /nonexistent/.git/worktrees/x\n"),
@@ -546,18 +567,27 @@ def test_resolve_git_sha_uses_env_for_installed_package(monkeypatch):
     ],
     ids=["gitfile-outside-mount", "dangling-symlink"],
 )
+
+
+def _unreadable_checkout(tmp_path: Path, monkeypatch, make_git) -> Path:
+    """A source layout whose ``.git`` git can't read, set as the source root."""
+    root = tmp_path / "mnt"
+    (root / "src" / "inference_endpoint").mkdir(parents=True)
+    make_git(root / ".git")
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", root.resolve())
+    return root
+
+
+@pytest.mark.unit
+@_UNREADABLE_GIT
 def test_unreadable_checkout_reports_none_not_env(
     tmp_path, monkeypatch, caplog, make_git
 ):
     """A checkout git can't read reports no SHA; the env SHA describes other code.
 
-    Models a bind-mounted checkout whose ``.git`` points outside the mount: the
-    image's ENDPOINTS_GIT_SHA names the image's commit, not this tree's.
+    The image's ENDPOINTS_GIT_SHA names the image's commit, not this tree's.
     """
-    root = tmp_path / "mnt"
-    (root / "src" / "inference_endpoint").mkdir(parents=True)
-    make_git(root / ".git")
-    monkeypatch.setattr(version_mod, "_REPO_ROOT", root.resolve())
+    root = _unreadable_checkout(tmp_path, monkeypatch, make_git)
     monkeypatch.setenv("ENDPOINTS_GIT_SHA", "def5678")
 
     with caplog.at_level("WARNING", logger=version_mod.__name__):
@@ -584,8 +614,8 @@ def test_source_tree_without_git_uses_env(tmp_path, monkeypatch):
 def test_get_version_info_shape():
     info = version_mod.get_version_info()
     assert set(info) == {"version", "git_sha", "git_sha_source"}
-    assert info["version"] == __version__
-    assert info["git_sha_source"] in {"env", "git", "none"}
+    assert info["version"] == version_mod.get_version()
+    assert info["git_sha_source"] in {"env", "git", "build", "none"}
     assert (info["git_sha"] is None) == (info["git_sha_source"] == "none")
 
 
@@ -604,11 +634,146 @@ def test_get_version_info_resolves_once_per_process(monkeypatch):
     second = version_mod.get_version_info()
 
     assert second == {
-        "version": __version__,
+        "version": version_mod.get_version(),
         "git_sha": "abc1234",
         "git_sha_source": "git",
     }
     assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Live version
+# ---------------------------------------------------------------------------
+
+SHA = "a83b4697e7aece679c0fe0c46807ed55fdb5f770"
+DAY = datetime.date(2026, 12, 7)
+_SRC_FILE = "src/inference_endpoint/mod.py"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("tag", "distance", "dirty", "expected"),
+    [
+        ("2026.12.0.0", 0, False, "2026.12.0.0"),
+        ("2026.12.0.0", 3, False, "2026.12.0.1.dev3+ga83b4697e"),
+        ("2026.12.0.0", 3, True, "2026.12.0.1.dev3+ga83b4697e.d20261207"),
+        ("2026.12.0.0", 0, True, "2026.12.0.1.dev0+ga83b4697e.d20261207"),
+        ("0.5", 94, False, "0.6.dev94+ga83b4697e"),
+        ("0+unknown", 1, False, "1.dev1+unknown.ga83b4697e"),
+        ("0+unknown", 1, True, "1.dev1+unknown.ga83b4697e.d20261207"),
+    ],
+)
+def test_dev_version_matches_setuptools_scm_rules(tag, distance, dirty, expected):
+    assert version_mod._dev_version(tag, distance, SHA, dirty, DAY) == expected
+
+
+def _live_repo(monkeypatch, tmp_path: Path) -> Path:
+    """A one-commit repo with a tracked source file, set as the source root."""
+    repo = _commit_tree(tmp_path / "repo", {_SRC_FILE: "x = 1\n"})
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", repo.resolve())
+    return repo
+
+
+def _empty_commit(repo: Path, count: int = 1) -> None:
+    for _ in range(count):
+        git("commit", "-q", "--allow-empty", "-m", "c", cwd=repo)
+
+
+@pytest.mark.unit
+def test_live_version_on_tag(monkeypatch, tmp_path):
+    repo = _live_repo(monkeypatch, tmp_path)
+    git("tag", "-a", "v2026.12.0.0", "-m", "t", cwd=repo)
+    assert version_mod.get_git_version() == "2026.12.0.0"
+
+
+@pytest.mark.unit
+def test_live_version_after_tag(monkeypatch, tmp_path):
+    repo = _live_repo(monkeypatch, tmp_path)
+    git("tag", "-a", "v2026.12.0.0", "-m", "t", cwd=repo)
+    _empty_commit(repo, 2)
+    assert version_mod.get_git_version().startswith("2026.12.0.1.dev2+g")
+
+
+@pytest.mark.unit
+def test_live_version_ignores_launch_tag(monkeypatch, tmp_path):
+    repo = _live_repo(monkeypatch, tmp_path)
+    git("tag", "-a", "v2026.12.0.0", "-m", "t", cwd=repo)
+    _empty_commit(repo)
+    git("tag", "-a", "v1.0.0-launch", "-m", "t", cwd=repo)
+    _empty_commit(repo)
+    assert version_mod.get_git_version().startswith("2026.12.0.1.dev2+g")
+
+
+@pytest.mark.unit
+def test_live_version_without_tags(monkeypatch, tmp_path):
+    repo = _live_repo(monkeypatch, tmp_path)
+    _empty_commit(repo, 2)
+    assert re.fullmatch(
+        r"1\.dev3\+unknown\.g[0-9a-f]{9}", version_mod.get_git_version()
+    )
+
+
+@pytest.mark.unit
+def test_live_version_dirty_on_tag(monkeypatch, tmp_path):
+    repo = _live_repo(monkeypatch, tmp_path)
+    git("tag", "-a", "v2026.12.0.0", "-m", "t", cwd=repo)
+    (repo / _SRC_FILE).write_text("x = 2\n")
+    today = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d")
+    version = version_mod.get_git_version()
+    assert version.startswith("2026.12.0.1.dev0+g")
+    assert version.endswith(f".d{today}")
+
+
+@pytest.mark.unit
+def test_version_falls_back_to_metadata_outside_source_layout(monkeypatch):
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", None)
+    assert version_mod.get_git_version() is None
+    assert version_mod.get_version() == __version__
+
+
+@pytest.mark.unit
+def test_source_tree_without_git_reports_metadata_version(tmp_path, monkeypatch):
+    """A source layout with no .git (an image's COPY of src/) is the installed build."""
+    root = tmp_path / "image"
+    (root / "src" / "inference_endpoint").mkdir(parents=True)
+    monkeypatch.setattr(version_mod, "_REPO_ROOT", root.resolve())
+    assert version_mod.get_version() == __version__
+    assert version_mod.get_version_info()["version"] == __version__
+
+
+@pytest.mark.unit
+@_UNREADABLE_GIT
+def test_unreadable_checkout_reports_unknown_version(tmp_path, monkeypatch, make_git):
+    """The install metadata describes the image's build, not the mounted checkout."""
+    _unreadable_checkout(tmp_path, monkeypatch, make_git)
+    assert version_mod.get_version() == "0+unknown"
+    assert version_mod.get_version_info()["version"] == "0+unknown"
+
+
+@pytest.mark.unit
+def test_checkout_with_malformed_describe_reports_unknown_version(
+    monkeypatch, tmp_path
+):
+    _live_repo(monkeypatch, tmp_path)
+    monkeypatch.setattr(version_mod, "_git_output", lambda *args: "not-a-describe")
+    assert version_mod.get_git_version() is None
+    assert version_mod.get_version() == "0+unknown"
+
+
+@pytest.mark.unit
+def test_untagged_base_matches_pyproject():
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    scm = tomllib.loads(pyproject.read_text())["tool"]["setuptools_scm"]
+    assert version_mod.UNTAGGED_BASE_VERSION == scm["fallback_version"]
+
+
+@pytest.mark.unit
+def test_describe_filter_matches_pyproject():
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    scm = tomllib.loads(pyproject.read_text())["tool"]["setuptools_scm"]
+    command = scm["scm"]["git"]["describe_command"]
+    assert command[command.index("--match") + 1] == version_mod.RELEASE_TAG_MATCH
+    assert command[command.index("--exclude") + 1] == version_mod.RELEASE_TAG_EXCLUDE
 
 
 # ---------------------------------------------------------------------------
@@ -637,3 +802,8 @@ def test_resolve_repo_root_in_source_layout(monkeypatch):
 def test_resolve_repo_root_none_outside_source_layout(monkeypatch, module_path):
     monkeypatch.setattr(version_mod, "__file__", module_path)
     assert version_mod._resolve_repo_root() is None
+
+
+@pytest.mark.unit
+def test_version_is_installed_metadata():
+    assert __version__ == importlib.metadata.version("inference-endpoint")

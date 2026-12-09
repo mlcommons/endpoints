@@ -30,7 +30,6 @@ from typing import Annotated
 
 import cyclopts
 
-from inference_endpoint import __version__
 from inference_endpoint.commands.info import execute_info
 from inference_endpoint.commands.init import execute_init
 from inference_endpoint.commands.probe import ProbeConfig, execute_probe
@@ -43,6 +42,7 @@ from inference_endpoint.exceptions import (
     SetupError,
 )
 from inference_endpoint.utils.logging import setup_logging
+from inference_endpoint.utils.version import get_version
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 app = cyclopts.App(
     name="inference-endpoint",
     help="MLPerf Inference Endpoint Benchmarking System.",
-    version=__version__,
+    version=get_version,
     error_formatter=cli_error_formatter,
 )
 

@@ -1,4 +1,5 @@
-# Manually-triggered build+push of the endpoints client image to GHCR.
+# Build+push of the endpoints client image to GHCR, run by hand or called by
+# release.yml (workflow_call) for a pushed release tag.
 #
 # Run it from the Actions tab ("Run workflow"): pick the branch/tag in the UI (that
 # selection is github.sha), or type an explicit SHA/branch/tag in the `ref` input.
@@ -54,6 +55,38 @@ on:
           - "false"
           - "true"
 
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to build (branch/tag/SHA)."
+        required: false
+        type: string
+      platforms:
+        description: "Target platform(s)"
+        required: false
+        default: linux/amd64
+        type: string
+      provision_dsr1:
+        description: "Bake in the DeepSeek-R1 accuracy evaluator"
+        required: false
+        default: "1"
+        type: string
+      provision_vbench:
+        description: "Bake in the WAN 2.2 VBench accuracy scorer"
+        required: false
+        default: "1"
+        type: string
+      no_cache:
+        description: "Build with --no-cache"
+        required: false
+        default: "true"
+        type: string
+      force:
+        description: "Overwrite an existing :<sha> tag"
+        required: false
+        default: "false"
+        type: string
+
 # GITHUB_TOKEN needs packages:write to push to the org's GHCR package.
 permissions:
   contents: read
@@ -88,6 +121,10 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # push_docker_image.sh computes the package version with `uvx`.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
 
       - name: Build and push
         env:

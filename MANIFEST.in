@@ -1,0 +1,13 @@
+# Ship the package tree as-is, so a tree without git metadata yields the same
+# files that a git checkout does.
+graft src/inference_endpoint
+global-exclude *.py[cod] __pycache__
+prune src/inference_endpoint/evaluation/legacy_mlperf_deepseek_r1
+prune src/inference_endpoint/evaluation/swebench_service
+exclude src/inference_endpoint/evaluation/livecodebench/_server.py
+prune .claude
+prune .github
+prune docs
+prune examples
+prune scripts
+prune tests
