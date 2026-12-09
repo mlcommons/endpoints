@@ -412,6 +412,10 @@ def rollout_env(
         TOKENIZERS_PARALLELISM="false",
         OMP_NUM_THREADS="1",
         MKL_NUM_THREADS="1",
+        # The graders need no GPU. easyocr (compare_image_text) defaults to
+        # gpu=True and, seeing the GPUs the model server holds, wraps itself in
+        # DataParallel; its cross-GPU broadcast segfaulted rollout.py.
+        CUDA_VISIBLE_DEVICES="",
         NO_PROXY="127.0.0.1,localhost",
         no_proxy="127.0.0.1,localhost",
     )
