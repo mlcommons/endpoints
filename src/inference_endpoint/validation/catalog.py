@@ -34,20 +34,27 @@ import yaml
 
 from inference_endpoint.config.ruleset_registry import get_ruleset
 from inference_endpoint.config.rulesets.mlcommons.rules import RoundRuleset
-from inference_endpoint.validation.tree import StrictLoader
+from inference_endpoint.config.strict_yaml import StrictLoader
 
 
 class Catalog:
-    """`models` and `datasets` mappings of a ruleset directory."""
+    """`models` and `datasets` mappings with optional cohort identity."""
 
-    __slots__ = ("datasets", "models")
+    __slots__ = ("datasets", "models", "initial_cohort")
 
-    def __init__(self, models: dict[str, Any], datasets: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        models: dict[str, Any],
+        datasets: dict[str, Any],
+        *,
+        initial_cohort: str | None = None,
+    ) -> None:
         self.models = models
         self.datasets = datasets
+        self.initial_cohort = initial_cohort
 
     @classmethod
-    def from_ruleset(cls, name: str) -> Catalog:
+    def from_ruleset(cls, name: str, *, initial_cohort: str | None = None) -> Catalog:
         """The catalog the registered ruleset `name` carries.
 
         The checker reads packaged rulesets only: a cohort's manifest names
@@ -58,6 +65,8 @@ class Catalog:
 
         Args:
             name (str): A registered ruleset name (`config/ruleset_registry.py`).
+            initial_cohort (str | None): The cohort directory identity used to bind
+                initial seed declarations. (Default: None)
         Returns:
             Catalog: The ruleset's `models` and `datasets` mappings, values as
                 plain dictionaries.
@@ -78,14 +87,18 @@ class Catalog:
         for model in ruleset.benchmark_rulesets:
             models[model.name] = asdict(model)
             datasets[model.dataset.description] = asdict(model.dataset)
-        return cls(models, datasets)
+        return cls(models, datasets, initial_cohort=initial_cohort)
 
     @classmethod
-    def from_directory(cls, root: Path) -> Catalog:
+    def from_directory(
+        cls, root: Path, *, initial_cohort: str | None = None
+    ) -> Catalog:
         """Load `models.yaml` and `datasets.yaml` under `root`.
 
         Args:
             root (Path): The ruleset directory holding both catalog files.
+            initial_cohort (str | None): The cohort directory identity used to bind
+                initial seed declarations. (Default: None)
         Returns:
             Catalog: The loaded `models` and `datasets` mappings.
         Raises:
@@ -103,6 +116,7 @@ class Catalog:
         return cls(
             _load_mapping(root / "models.yaml"),
             _load_mapping(root / "datasets.yaml"),
+            initial_cohort=initial_cohort,
         )
 
     def scopes(self) -> dict[str, dict[str, Any]]:

@@ -483,6 +483,7 @@ src/inference_endpoint/
 ├── config/
 │   ├── schema.py              # Declared YAML/CLI surface (pydantic): settings incl. Timeouts, workload (model_params/datasets), roots + audit: block
 │   ├── runtime_settings.py    # RuntimeSettings + SampleOrderSpec dataclasses
+│   ├── strict_yaml.py         # Shared duplicate-key- and alias-safe YAML loader
 │   ├── ruleset_base.py        # BenchmarkSuiteRuleset base
 │   ├── ruleset_registry.py    # Ruleset registry
 │   ├── user_config.py         # UserConfig dataclass for ruleset user overrides
@@ -506,17 +507,20 @@ src/inference_endpoint/
 │   ├── __init__.py
 │   └── checker.py             # check_submission() + Check/ComplianceReport (Edge-Agentic ruleset)
 ├── validation/                # Cohort checker: YAML rule cohorts run against a submission upload (docs/validation/)
-│   ├── __main__.py            # CLI entry: Cohort.from_directory + Catalog.from_ruleset + Finding.collect
-│   ├── check.py               # Check block model + Cohort (scope files, valid_refs.yaml, cohort.yaml)
+│   ├── __main__.py            # CLI entry: Cohort/Catalog loading + Finding.collect
+│   ├── accuracy.py            # Canonical accuracy documents and raw score/sample evidence
+│   ├── check.py               # Check block model + Cohort loading and identity propagation
 │   ├── catalog.py             # Catalog.from_ruleset (packaged round) / from_directory (development catalogs)
 │   ├── compare.py             # Compare/Aggregate rows, Predicate resolution, Verdict boundary
 │   ├── operations.py          # Op family (eq/in/exists/...) + Predicate
 │   ├── ranges.py              # Interval (in-range literals, tolerance pairs)
 │   ├── refs.py                # Ref/RefTable: row fact names, required/default notes
 │   ├── regions.py             # Section 5.5 region kinds (coverage/by_kind)
+│   ├── point.py               # Immutable Point records and per-run declaration projection
+│   ├── pareto.py              # Pareto topology, shared declarations, and lazy derivations
 │   ├── sentinels.py           # The shared MISSING sentinel
-│   ├── submission.py          # Submission/System/Pareto/Point nodes over an upload root
-│   ├── tree.py                # Node reads: strict loader, scopes, name->nodes resolution
+│   ├── submission.py          # Submission discovery and node-to-Pareto lookup
+│   ├── tree.py                # Node reads: bounded artifacts, scopes, name->nodes resolution
 │   ├── runner.py              # Finding.collect: runs every check, resolves gates
 │   └── typo_checks.py         # One-edit name matcher for "did you mean" hints
 ├── plugins/                   # Plugin system

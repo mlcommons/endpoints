@@ -27,9 +27,11 @@ from typing import Any
 
 import pytest
 from inference_endpoint.validation.check import Check, Cohort
+from inference_endpoint.validation.pareto import Pareto
+from inference_endpoint.validation.point import Point
 from inference_endpoint.validation.runner import CheckRun, Finding
 from inference_endpoint.validation.sentinels import MISSING
-from inference_endpoint.validation.submission import Pareto, Point, Submission
+from inference_endpoint.validation.submission import Submission
 from inference_endpoint.validation.tree import SubmissionNode
 from submission_helpers import (
     OMITTED,
@@ -54,7 +56,7 @@ def _submission(
         tmp_path (Path): The root the upload is written under.
         concurrencies (list[int]): The concurrency of each written run.
         extras (Mapping[int, Mapping[str, Any]] | None): The `extras` mapping
-            adds named optional facts to a run's `point.yaml` (e.g. `nodes_used`), so
+            adds named optional facts to a run's `point.yaml` (e.g. `gate_value`), so
             `when` rows can gate per point. (Default: None)
     """
     runs = [
@@ -76,7 +78,7 @@ def _check(id: str, **kwargs) -> Check:
 
 
 LITERAL_ROW = {"left": 1, "op": "eq", "right": 1}
-NODES_USED_ONE = {"left": "point.config.nodes_used", "op": "eq", "right": 1}
+GATE_VALUE_ONE = {"left": "point.config.gate_value", "op": "eq", "right": 1}
 
 OMITTED_OFFLINE_GATE = """
 dedicated_only:
@@ -585,7 +587,7 @@ class TestNeedsGatePerNode:
         # A system-scoped dependent with a point-scoped `when`-gated upstream
         # vouches via the points where the upstream claims and holds --
         # NOT_APPLICABLE neighbors neither vouch nor disavow.
-        upstream = _check("upstream", when=[NODES_USED_ONE], assert_=[LITERAL_ROW])
+        upstream = _check("upstream", when=[GATE_VALUE_ONE], assert_=[LITERAL_ROW])
         dependent = _check(
             "dependent",
             scope="system",
@@ -594,7 +596,7 @@ class TestNeedsGatePerNode:
         )
         findings = Finding.collect(
             Cohort((upstream, dependent)),
-            _submission(tmp_path, [16, 512], extras={16: {"nodes_used": 1}}),
+            _submission(tmp_path, [16, 512], extras={16: {"gate_value": 1}}),
         ).findings
         got = [(f.check_id, f.node_directory.name, f.verdict.ok) for f in findings]
         assert sorted(got) == [
@@ -604,12 +606,12 @@ class TestNeedsGatePerNode:
 
     @pytest.mark.unit
     def test_a_silenced_upstream_silences_through_its_dependents(self, tmp_path):
-        bottom = _check("bottom", when=[NODES_USED_ONE], assert_=[LITERAL_ROW])
+        bottom = _check("bottom", when=[GATE_VALUE_ONE], assert_=[LITERAL_ROW])
         middle = _check("middle", needs=["bottom"], assert_=[LITERAL_ROW])
         top = _check("top", needs=["middle"], assert_=[LITERAL_ROW])
         findings = Finding.collect(
             Cohort((bottom, middle, top)),
-            _submission(tmp_path, [16], extras={16: {"nodes_used": 2}}),
+            _submission(tmp_path, [16], extras={16: {"gate_value": 2}}),
         ).findings
         assert findings == ()
 
@@ -644,14 +646,14 @@ class TestNeedsGatePerNode:
         # `upstream` holds at r16 and fails at r512: the dependent runs at r16
         # and is blocked at r512 -- its rows are silenced there, and the skip
         # is reported rather than passing by omission.
-        upstream = _check("upstream", assert_=[NODES_USED_ONE])
+        upstream = _check("upstream", assert_=[GATE_VALUE_ONE])
         dependent = _check("dependent", needs=["upstream"], assert_=[LITERAL_ROW])
         findings = Finding.collect(
             Cohort((upstream, dependent)),
             _submission(
                 tmp_path,
                 [16, 512],
-                extras={16: {"nodes_used": 1}, 512: {"nodes_used": 2}},
+                extras={16: {"gate_value": 1}, 512: {"gate_value": 2}},
             ),
         ).findings
         got = sorted(
@@ -669,7 +671,7 @@ class TestNeedsGatePerNode:
         # The claims list mixes HOLDS (r16) and FAILS (r512): one failing claim
         # disavows, so the system-scoped dependent must not run off r16's hold.
         # Its skip is reported: a blocking finding naming the failed claim.
-        upstream = _check("upstream", assert_=[NODES_USED_ONE])
+        upstream = _check("upstream", assert_=[GATE_VALUE_ONE])
         dependent = _check(
             "dependent",
             scope="system",
@@ -681,7 +683,7 @@ class TestNeedsGatePerNode:
             _submission(
                 tmp_path,
                 [16, 512],
-                extras={16: {"nodes_used": 1}, 512: {"nodes_used": 2}},
+                extras={16: {"gate_value": 1}, 512: {"gate_value": 2}},
             ),
         ).findings
         assert [(f.check_id, f.verdict.ok) for f in findings] == [
@@ -695,14 +697,14 @@ class TestNeedsGatePerNode:
 
     @pytest.mark.unit
     def test_an_upstream_that_makes_no_claim_at_a_node_does_not_vouch(self, tmp_path):
-        upstream = _check("upstream", when=[NODES_USED_ONE], assert_=[LITERAL_ROW])
+        upstream = _check("upstream", when=[GATE_VALUE_ONE], assert_=[LITERAL_ROW])
         dependent = _check("dependent", needs=["upstream"], assert_=[LITERAL_ROW])
         findings = Finding.collect(
             Cohort((upstream, dependent)),
             _submission(
                 tmp_path,
                 [16, 512],
-                extras={16: {"nodes_used": 2}, 512: {"nodes_used": 1}},
+                extras={16: {"gate_value": 2}, 512: {"gate_value": 1}},
             ),
         ).findings
         got = [(f.check_id, f.node_directory.name) for f in findings]
@@ -712,14 +714,14 @@ class TestNeedsGatePerNode:
     def test_an_upstream_that_ran_nowhere_never_vouches(self, tmp_path):
         # Every node gates the upstream off: no claims at all, so the dependent
         # stays an empty-vouch silence with no finding (nothing to judge).
-        upstream = _check("upstream", when=[NODES_USED_ONE], assert_=[LITERAL_ROW])
+        upstream = _check("upstream", when=[GATE_VALUE_ONE], assert_=[LITERAL_ROW])
         dependent = _check("dependent", needs=["upstream"], assert_=[LITERAL_ROW])
         findings = Finding.collect(
             Cohort((upstream, dependent)),
             _submission(
                 tmp_path,
                 [16, 512],
-                extras={16: {"nodes_used": 2}, 512: {"nodes_used": 2}},
+                extras={16: {"gate_value": 2}, 512: {"gate_value": 2}},
             ),
         ).findings
         assert findings == ()
@@ -729,7 +731,7 @@ class TestNeedsGatePerNode:
         # `bottom` fails at r512, `middle` is SILENCED there and holds at r16;
         # the system-scoped `top` must not run off middle's r16 hold -- and both
         # skips are reported: an indirect failure surfaces as blocking findings.
-        bottom = _check("bottom", assert_=[NODES_USED_ONE])
+        bottom = _check("bottom", assert_=[GATE_VALUE_ONE])
         middle = _check("middle", needs=["bottom"], assert_=[LITERAL_ROW])
         top = _check("top", scope="system", needs=["middle"], assert_=[LITERAL_ROW])
         findings = Finding.collect(
@@ -737,7 +739,7 @@ class TestNeedsGatePerNode:
             _submission(
                 tmp_path,
                 [16, 512],
-                extras={16: {"nodes_used": 1}, 512: {"nodes_used": 2}},
+                extras={16: {"gate_value": 1}, 512: {"gate_value": 2}},
             ),
         ).findings
         got = [(f.check_id, f.node_directory.name, f.verdict.ok) for f in findings]
@@ -973,11 +975,11 @@ class TestCheckRunRecords:
 
     @pytest.mark.unit
     def test_gated_and_silenced_nodes_are_counted(self, tmp_path):
-        upstream = _check("upstream", when=[NODES_USED_ONE], assert_=[LITERAL_ROW])
+        upstream = _check("upstream", when=[GATE_VALUE_ONE], assert_=[LITERAL_ROW])
         dependent = _check("dependent", needs=["upstream"], assert_=[LITERAL_ROW])
         collected = Finding.collect(
             Cohort((upstream, dependent)),
-            _submission(tmp_path, [16, 512], extras={16: {"nodes_used": 1}}),
+            _submission(tmp_path, [16, 512], extras={16: {"gate_value": 1}}),
         )
         assert collected.runs["upstream"] == CheckRun(ran_at=1, gated_off=1, silenced=0)
         assert collected.runs["dependent"] == CheckRun(

@@ -118,3 +118,20 @@ class TestCatalogFromRuleset:
         catalog = Catalog.from_ruleset("mlperf-endpoints-current")
         assert catalog.models == {}
         assert catalog.datasets == {}
+
+
+class TestCatalogIdentity:
+    """Catalog identity is absent unless a caller supplies it."""
+
+    @pytest.mark.unit
+    def test_hand_built_and_directory_catalogs_have_no_implicit_identity(
+        self, tmp_path
+    ):
+        assert Catalog({}, {}).initial_cohort is None
+        assert _catalog(tmp_path).initial_cohort is None
+
+    @pytest.mark.unit
+    def test_explicit_identity_is_retained(self):
+        catalog = Catalog({}, {}, initial_cohort="2026-10-C1")
+
+        assert catalog.initial_cohort == "2026-10-C1"
