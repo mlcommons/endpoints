@@ -23,7 +23,10 @@ shares the node's network, and liblite_portmap.so (portmap.c, preloaded) moves i
 slot. Here: the image's own time zone (enroot binds the host's over /etc/localtime), the desktop's hostname, a
 private 64 MB /dev/shm, then, as armgp_launcher.py does, a nested user namespace that maps uid/gid 1000 (`user`) onto
 the container's root, and the image CMD as PID 1 with the spec's environment. The desktop runs as `user`, not root:
-VLC refuses to start as root and VS Code warns, and every OSWorld task expects the `user` session.
+VLC refuses to start as root and VS Code warns, and every OSWorld task expects the `user` session. Before that, the
+image's own account files (/etc/passwd, group, shadow, gshadow; prepare_node.sh extracts them from the sqsh and mounts
+them read-only at /.lite_pristine_etc) are copied back over what enroot's start hooks wrote (they add the invoking host
+account, e.g. its name and home, and map it to uid 0), as armgp_launcher.py's restore_etc does for the enroot runtime.
 
 usage: pyxis_init.py SPEC.json CTL_ID      (CTL_ID only tags the process so the agent can find its host pid)
 """
@@ -32,12 +35,34 @@ import ctypes, ctypes.util, json, os, sys, time
 MS_NOSUID, MS_NODEV, MS_NOEXEC = 2, 4, 8
 CLONE_NEWUSER = 0x10000000
 MNT_DETACH = 2
+PRISTINE_ETC = '/.lite_pristine_etc'
 libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
 
 
 def log(msg):
     with open('/armgp_ctl/launcher.log', 'a') as f:
         f.write('%.3f %s\n' % (time.time(), msg))
+
+
+def restore_accounts(notes):
+    """Copy the image's account files back over enroot's edits: content only, so the file, its mode and anything
+    mounted on it stay (enroot hooks may write to them; nothing is bind-mounted over /etc/passwd)."""
+    if not os.path.isdir(PRISTINE_ETC):
+        notes.append('no %s (account files as enroot left them)' % PRISTINE_ETC)
+        return
+    for f in ('passwd', 'group', 'shadow', 'gshadow'):
+        ref, cur = os.path.join(PRISTINE_ETC, f), '/etc/' + f
+        if not os.path.isfile(ref):
+            continue
+        data = open(ref, 'rb').read()
+        try:
+            old = open(cur, 'rb').read()
+        except OSError:
+            old = None
+        if old != data:
+            with open(cur, 'wb') as fo:
+                fo.write(data)
+            notes.append('restored /etc/' + f)
 
 
 def main():
@@ -63,6 +88,7 @@ def main():
         opts = ('mode=1777,size=%s' % spec.get('shm_size', '64m')).encode()
         if libc.mount(b'tmpfs', b'/dev/shm', b'tmpfs', ctypes.c_ulong(MS_NOSUID | MS_NODEV | MS_NOEXEC), opts) != 0:
             notes.append('/dev/shm tmpfs errno %d (host /dev/shm kept)' % ctypes.get_errno())
+        restore_accounts(notes)
         os.chdir(spec.get('workdir') or '/')
         # nested user namespace, as armgp_launcher.py: uid/gid 1000 (`user`) <- this container's root (= the host uid)
         uid, gid = spec.get('uid', 1000), spec.get('gid', 1000)
