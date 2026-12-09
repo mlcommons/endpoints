@@ -29,6 +29,62 @@ IMG=$(readlink -f "$1"); JSON=$(readlink -f "$2"); W=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOSTPY=/usr/bin/python3; [ -x $HOSTPY ] || HOSTPY=$(command -v python3)
 for tool in enroot nsenter mksquashfs; do command -v $tool >/dev/null || { echo "prepare_node: $tool not found"; exit 2; }; done
+if [ "${CUALITE_RUNTIME:-}" = pyxis ]; then
+  # Desktops as `srun --container-image` steps of this job, sharing the node's network (no network namespace, no
+  # slirp4netns, no unprivileged mounts here). Nothing is unpacked: the image's 4 files that need the patches below are
+  # extracted, patched and bind-mounted over the image in every desktop, with liblite_portmap.so (portmap.c, built
+  # with the image's own gcc) preloaded to move each desktop's fixed ports and X display :1 to its slot.
+  : "${SLURM_JOB_ID:?the pyxis runtime starts desktops as srun steps of this job}" "${SLURMD_NODENAME:?}"
+  command -v srun unsquashfs >/dev/null || { echo "prepare_node: srun and unsquashfs are needed"; exit 2; }
+  mkdir -p "$W"; W=$(readlink -f "$W"); BASE=$W/base; X=$W/pyxis-files; OV=$W/pyxis-lib
+  rm -rf "$BASE" "$X" "$OV" "$W/dtmp"
+  mkdir -p "$BASE"/{ctr,specs,shimstate} "$OV" "$W/dtmp" "$W/logs"
+  t0=$(date +%s)
+  unsquashfs -q -n -d "$X" "$IMG" etc/supervisor usr/share/dbus-1/system.conf usr/local/bin/google-chrome \
+    opt/lite/stdio_server.py etc/localtime > "$W/logs/template.log" 2>&1
+  ZONE=$(readlink "$X/etc/localtime" || true)
+  $HOSTPY -I "$HERE/armgp_unpriv_patch.py" "$X" > "$W/logs/unpriv_patch.json"
+  [ "${CUALITE_FAST_SCREENSHOT:-1}" = 0 ] || $HOSTPY -I "$HERE/fast_screenshot_patch.py" "$X" >> "$W/logs/template.log"
+  PAGESIZE=$(getconf PAGESIZE)
+  if [ "$PAGESIZE" -gt 4096 ]; then
+    f=$X/usr/local/bin/google-chrome
+    grep -q -- '--no-zygote' "$f" || sed -i 's/--use-angle=swiftshader /--use-angle=swiftshader --no-zygote /' "$f"
+    grep -q -- '--no-zygote' "$f" || { echo "prepare_node: could not add --no-zygote to $f"; exit 3; }
+  fi
+  srun --overlap --jobid="$SLURM_JOB_ID" -N1 -n1 --nodelist="$SLURMD_NODENAME" --job-name=lite-portmap-build \
+    --container-image="$IMG" --container-remap-root --no-container-mount-home --container-mounts="$HERE:/lite-rt,$OV:/lite-out" \
+    gcc -O2 -shared -fPIC -o /lite-out/liblite_portmap.so /lite-rt/portmap.c -ldl >> "$W/logs/template.log" 2>&1 ||
+    { echo "prepare_node: building liblite_portmap.so failed (logs/template.log)"; exit 3; }
+  echo /usr/local/lib/liblite_portmap.so > "$OV/ld.so.preload"
+  MOUNTS="$X/etc/supervisor:/etc/supervisor,$X/usr/share/dbus-1/system.conf:/usr/share/dbus-1/system.conf"
+  MOUNTS="$MOUNTS,$X/usr/local/bin/google-chrome:/usr/local/bin/google-chrome,$X/opt/lite/stdio_server.py:/opt/lite/stdio_server.py"
+  MOUNTS="$MOUNTS,$OV/liblite_portmap.so:/usr/local/lib/liblite_portmap.so,$OV/ld.so.preload:/etc/ld.so.preload"
+  $HOSTPY - "$JSON" "$BASE/capshim.json" "$HERE" <<'EOF'
+import json, sys
+ins = json.load(open(sys.argv[1]))
+ins = ins[0] if isinstance(ins, list) else ins
+arch = {'aarch64': 'arm64', 'x86_64': 'amd64'}.get(ins.get('Architecture'), ins.get('Architecture'))
+rec = {'image': 'desktop', 'id': ins['Id'], 'config': ins['Config'], 'tags': ins.get('RepoTags', []),
+       'digests': ins.get('RepoDigests', []), 'size': ins.get('Size', 0), 'architecture': arch}
+json.dump({'images': {t: rec for t in rec['tags']}, 'agent_dir': sys.argv[3], 'netns': False, 'runtime': 'pyxis'},
+          open(sys.argv[2], 'w'), indent=1)
+EOF
+  cat > "$W/runtime.env" <<EOF
+ARMGP_BASE=$BASE
+CAPSHIM_CONF=$BASE/capshim.json
+CAPSHIM_AGENT=capagent2.py
+CUALITE_ROOTFS_MODE=pyxis
+CUALITE_RUNTIME=pyxis
+CAP_PYXIS_IMAGE=$IMG
+CAP_PYXIS_MOUNTS=$MOUNTS
+CAP_PYXIS_TMP=$W/dtmp
+CAP_PYXIS_LOCALTIME=$ZONE
+ARMGP_LOGS=$W/logs/containers
+CAP_J=$W/logs
+EOF
+  echo "prepare_node: $(basename "$IMG") -> pyxis desktops (srun --container-image, shared network, liblite_portmap.so) in $(( $(date +%s) - t0 ))s; page size $PAGESIZE; zone ${ZONE:-?}"
+  exit 0
+fi
 # ovl_works DIR: can this user mount a kernel overlayfs with its upper dir under DIR (tmpfs needs user xattrs)?
 ovl_works() {
   local t; t=$(mktemp -d "$1/ovlprobe.XXXXXX") || return 1

@@ -60,7 +60,7 @@ IMAGES: dict[str, ImagePin] = {
     # CUA-Lite publishes no arm64 image: built from CUA-Lite main 2af6926 (the published x86 image's source, same
     # lite.src_hash) with the x86 image's package versions, by docker/arm64/build_osworld_arm64.sh (docker/README.md).
     "aarch64": ImagePin(
-        docker_image_id="sha256:6eb22820f2dcbb6bc7155fb01c3cc641fce0433a843f7dfb0d8c83adeedef803",
+        docker_image_id="sha256:daaadca9f271247958d54ea05a57820ff10e443fe68feb307d4e766683e3be8a",
     ),
 }
 
