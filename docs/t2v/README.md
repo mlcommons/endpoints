@@ -64,8 +64,8 @@ Two choices on 32 GPUs, with `C_min = 1`. Each pick matches a replica count:
 
 - **33** is the smallest legal `C_max` (it needs a written justification to the
   WG, §5.4); one server always holds 2 requests. **64** puts 2 requests on every
-  server. Both need 1200 s (§6.2): size `N_SAMPLES` to last that long (the
-  example uses 496, two passes).
+  server. Both need 600 s (§6.2, video: 600 s at any concurrency): size
+  `N_SAMPLES` to last that long.
 - **Offline** is the elected `C_max` point (§5.7.2 Option 2), declared in its
   `point.yaml`, or a dedicated run (Option 1) with concurrency at least `C_max`
   and throughput at least 0.98 x the `C_max` point. Either way it generates at

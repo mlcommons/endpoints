@@ -44,9 +44,9 @@ settings:
     # issues every prompt once.
     n_samples_to_issue: "${N_SAMPLES:-248}"
     # Runaway guard only, well above the expected run time. The 6.2 minimum
-    # duration (600 s at concurrency 1-32, 1200 s above) is met by count: size
-    # N_SAMPLES so the run lasts at least that long (README.md uses 496 above
-    # 32). A binding cap would stop the point short of N_SAMPLES (6.4).
+    # duration (600 s at any concurrency for video) is met by count: size
+    # N_SAMPLES so the run lasts at least that long. A binding cap would stop
+    # the point short of N_SAMPLES (6.4).
     max_issue_duration_ms: 10800000 # 3 hours
 
   load_pattern:

@@ -11,11 +11,11 @@ Each point is one run. `CONCURRENCY` sets the point; `N_SAMPLES` is at least 50
 (proposed; §6.4 asks for one full pass, see
 [`docs/t2v/README.md`](../../docs/t2v/README.md#open-items)) and 248 for an
 Offline point (one full pass), and large enough to meet the §6.2 minimum
-duration (600 s at concurrency 1-32, 1200 s above). The accuracy run covers all
-248 prompts once. `ENDPOINT` and `SERVED_MODEL` default to
-`http://localhost:8000` and `wan22`. `RULESET` binds the run to a published seed
-set and defaults to set C (`mlperf-endpoints-v1.0-2026-12-C0-C`); the shipped
-2026-10-C1 cohort checks set A (`RULESET=mlperf-endpoints-v1.0-2026-10-C1-A`).
+duration (600 s at any concurrency for video). The accuracy run covers all 248
+prompts once. `ENDPOINT` and `SERVED_MODEL` default to `http://localhost:8000`
+and `wan22`. `RULESET` binds the run to a published seed set and defaults to set
+C (`mlperf-endpoints-v1.0-2026-12-C0-C`); the shipped 2026-10-C1 cohort checks
+set A (`RULESET=mlperf-endpoints-v1.0-2026-10-C1-A`).
 
 - `endpoints_point_wan22.yaml`: performance, then VBench accuracy on the same
   endpoint. Use it for every point that carries an accuracy result.

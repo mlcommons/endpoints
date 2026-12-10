@@ -173,8 +173,20 @@ point_duration_minimum_high_concurrency:
   when:
     - { left: point.config.concurrency, op: gt, right: 32 }
     - { left: derived.agentic, op: eq, right: false }
+    - { left: derived.token_output, op: eq, right: true }
   assert:
     - { left: point.result_summary.duration_ns, op: ge, right: 1200000000000 }
+
+point_duration_minimum_video:
+  description: The >32-concurrency video run measured for at least the ten-minute floor.
+  rule: "Endpoints Policy §6.2, Minimum Run Duration (video: 600 s at any concurrency); §9.1, Run duration."
+  fix: Re-run at this concurrency for at least 600 s and re-submit.
+  severity: warn
+  when:
+    - { left: point.config.concurrency, op: gt, right: 32 }
+    - { left: derived.token_output, op: eq, right: false }
+  assert:
+    - { left: point.result_summary.duration_ns, op: ge, right: 600000000000 }
 
 point_duration_minimum_high_concurrency_agentic:
   description: The >32-concurrency agentic run measured for at least the forty-minute floor.
