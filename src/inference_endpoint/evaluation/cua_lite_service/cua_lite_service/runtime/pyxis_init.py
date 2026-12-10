@@ -21,7 +21,7 @@ runs its containers), under `unshare --pid --uts --ipc --mount --fork --mount-pr
 It gives the desktop what armgp_launcher.py gives it in the enroot runtime, except a network namespace: the desktop
 shares the node's network, and liblite_portmap.so (portmap.c, preloaded) moves its fixed ports and X display :1 to its
 slot. Here: the image's own time zone (enroot binds the host's over /etc/localtime), the desktop's hostname, a
-private 64 MB /dev/shm, then, as armgp_launcher.py does, a nested user namespace that maps uid/gid 1000 (`user`) onto
+private 64 MB /dev/shm, the image's own /run, then, as armgp_launcher.py does, a nested user namespace that maps uid/gid 1000 (`user`) onto
 the container's root, and the image CMD as PID 1 with the spec's environment. The desktop runs as `user`, not root:
 VLC refuses to start as root and VS Code warns, and every OSWorld task expects the `user` session. Before that, the
 image's own account files (/etc/passwd, group, shadow, gshadow; prepare_node.sh extracts them from the sqsh and mounts
@@ -32,7 +32,7 @@ usage: pyxis_init.py SPEC.json CTL_ID      (CTL_ID only tags the process so the 
 """
 import ctypes, ctypes.util, json, os, sys, time
 
-MS_NOSUID, MS_NODEV, MS_NOEXEC = 2, 4, 8
+MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_BIND = 2, 4, 8, 4096
 CLONE_NEWUSER = 0x10000000
 MNT_DETACH = 2
 PRISTINE_ETC = '/.lite_pristine_etc'
@@ -65,6 +65,27 @@ def restore_accounts(notes):
             notes.append('restored /etc/' + f)
 
 
+def own_run(notes):
+    """The image's own /run, as Docker and armgp_launcher.py give it. Some clusters' enroot config binds the host's
+    /run over it: its /run/user is then owned by nobody here, so start-gnome.sh cannot create /run/user/1000 and
+    GNOME never starts, and /run/dbus/system_bus_socket is the host's system bus. A non-recursive bind of / reaches
+    the image's directory under those mounts."""
+    top = '/.lite_root'
+    os.makedirs(top, exist_ok=True)
+    if libc.mount(b'/', top.encode(), None, ctypes.c_ulong(MS_BIND), None) != 0:
+        notes.append('bind / errno %d (/run as enroot left it)' % ctypes.get_errno())
+        os.rmdir(top)
+        return
+    try:
+        if libc.mount((top + '/run').encode(), b'/run', None, ctypes.c_ulong(MS_BIND), None) != 0:
+            notes.append('/run bind errno %d (/run as enroot left it)' % ctypes.get_errno())
+        else:
+            notes.append("image's /run")
+    finally:
+        libc.umount2(top.encode(), MNT_DETACH)
+        os.rmdir(top)
+
+
 def main():
     spec = json.load(open(sys.argv[1]))
     notes = []
@@ -88,6 +109,7 @@ def main():
         opts = ('mode=1777,size=%s' % spec.get('shm_size', '64m')).encode()
         if libc.mount(b'tmpfs', b'/dev/shm', b'tmpfs', ctypes.c_ulong(MS_NOSUID | MS_NODEV | MS_NOEXEC), opts) != 0:
             notes.append('/dev/shm tmpfs errno %d (host /dev/shm kept)' % ctypes.get_errno())
+        own_run(notes)
         restore_accounts(notes)
         os.chdir(spec.get('workdir') or '/')
         # nested user namespace, as armgp_launcher.py: uid/gid 1000 (`user`) <- this container's root (= the host uid)
