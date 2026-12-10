@@ -271,24 +271,16 @@ Submitters must not modify the sampling parameters or the thinking effort.
 `temperature` and `top_p` are MiniMax's recommended values from the
 MiniMax-M3.1-Flash model card (the checkpoint's `generation_config.json`), and
 they must agree with it. The model card recommends no output cap, so
-`max_new_tokens` is set by this benchmark: in the performance phase it only
-stops a runaway generation (every reply ends at EOS), and in the OSWorld phase
-it is the value of CUA-Lite's MiniMax-M3.1 recipe, which leaves room for the
-model's thinking before its tool call. The values in `minimax_osworld.yaml` are
-authoritative and are repeated below for completeness.
-
-Performance phase (`model_params`):
+`max_new_tokens` is set by this benchmark, and it is the same in both phases: it
+only stops a runaway generation. Every reply ends at EOS, and the model's
+thinking is never cut short by a lower cap. The values in `model_params` of
+`minimax_osworld.yaml` are authoritative, apply to every request of the
+performance phase and every agent turn of the OSWorld phase, and are repeated
+below for completeness:
 
 - `temperature: 1.0`
 - `top_p: 0.95`
 - `max_new_tokens: 32768`
-
-OSWorld phase (every agent turn: `model_params` merged with the dataset's
-`generation_config_override`):
-
-- `temperature: 1.0`
-- `top_p: 0.95`
-- `max_new_tokens: 8192`
 
 Both phases send these values explicitly, even though they equal the
 checkpoint's defaults, so the result does not depend on whether the server reads
@@ -311,7 +303,8 @@ and so is client-side input-length counting (it would count base64 screenshots
 as text): read prompt tokens and prefix-cache hits from the server's `/metrics`.
 On every turn the OSWorld agent sends:
 
-- temperature 1.0, top_p 0.95 and 8192 max tokens;
+- temperature 1.0, top_p 0.95 and 32768 max tokens (`model_params`, as in the
+  performance phase; CUA-Lite's own MiniMax-M3.1 recipe says 8192);
 - up to 100 steps per task (`OSWORLD_MAX_TURNS`; CUA-Lite's own `lite.osworld`
   recipe says 30).
 

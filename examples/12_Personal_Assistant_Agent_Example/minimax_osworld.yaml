@@ -37,8 +37,9 @@ model_params:
   # the trace records none.
   temperature: 1.0
   top_p: 0.95
-  # Output cap of every performance-phase request. Rows converted with
-  # --ignore-eos carry their recorded output length instead.
+  # Output cap of every request, performance and OSWorld alike: it only stops a
+  # runaway generation; replies end at EOS. Rows converted with --ignore-eos
+  # carry their recorded output length instead (not for official runs).
   max_new_tokens: 32768
   streaming: "on"
 
@@ -54,13 +55,10 @@ datasets:
       stop_issuing_on_first_user_complete: false
   # OSWorld on the same server, run by the CUA-Lite service after the
   # performance phase (back to back, never during it). Every agent turn sends
-  # temperature, top_p and max_new_tokens from model_params merged with the
-  # override below (8192 tokens leave room for the model's thinking before its
-  # tool call, as CUA-Lite's minimax_m3 recipe does). Skipped by --mode perf.
+  # temperature, top_p and max_new_tokens from model_params (they override
+  # CUA-Lite's own minimax_m3 recipe). Skipped by --mode perf.
   - name: cua_lite_osworld
     type: accuracy
-    generation_config_override:
-      max_new_tokens: 8192
     accuracy_config:
       eval_method: cua_lite_osworld
       ground_truth: task_id
