@@ -2275,3 +2275,6 @@ from .cua_lite_osworld_scorer import (  # noqa: E402
     CuaLiteOSWorldScorer as CuaLiteOSWorldScorer,
 )
 from .swe_bench_scorer import SWEBenchScorer as SWEBenchScorer  # noqa: E402
+from .tool_call_match_scorer import (  # noqa: E402
+    AgenticToolCallInlineScorer as AgenticToolCallInlineScorer,
+)

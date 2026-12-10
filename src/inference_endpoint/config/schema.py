@@ -139,6 +139,7 @@ class ScorerMethod(str, Enum):
     CODE_BENCH = "code_bench_scorer"
     SHOPIFY_CATEGORY_F1 = "shopify_category_f1"
     AGENTIC_INFERENCE_INLINE = "agentic_inference_inline"
+    AGENTIC_TOOL_CALL_INLINE = "agentic_tool_call_inline"
     VBENCH = "vbench"
     BFCL_V4 = "bfcl_v4"
     LEGACY_MLPERF_DEEPSEEK_R1 = "legacy_mlperf_deepseek_r1"

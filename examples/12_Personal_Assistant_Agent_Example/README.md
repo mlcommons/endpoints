@@ -400,6 +400,17 @@ at least 99% of the reference mean:
 The reference runs scored 60.45%, 61.56%, 61.63%, 61.13% and 61.37%. This bar is
 a temporary decision and may change.
 
+The benchmark computes this score after every run that includes the performance
+phase (`--mode perf` or `--mode both`), from `events.jsonl`:
+`minimax_osworld.yaml` sets
+`accuracy_config.eval_method: agentic_tool_call_inline` on the performance
+dataset. `report.txt` prints it under `Accuracy` as the `performance` entry, a
+fraction (`0.6062` is the bar), and `accuracy/accuracy_results.json` carries it
+as the entry with `"dataset_type": "performance"`. `scores.json` in `REPORT_DIR`
+breaks it down: the turns scored, the tool-name-only match, and how often each
+tool and shell category was called, recorded and by the model. An issued turn
+that returned no reply scores 0.
+
 #### Output length
 
 The per-turn mean output length (OSL) of an official run must lie within 10% of

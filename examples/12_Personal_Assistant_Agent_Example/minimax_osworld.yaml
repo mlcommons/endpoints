@@ -50,6 +50,11 @@ datasets:
   - name: h_cua_perf
     type: performance
     path: "${PERF_DATASET}"
+    # Inline accuracy, scored after the run from events.jsonl: the first tool
+    # call of each reply against the recorded reply's (README, inline accuracy).
+    accuracy_config:
+      eval_method: agentic_tool_call_inline
+      num_repeats: 1
     agentic_inference:
       turn_timeout_s: 3600.0
       # Official runs: a whole multiple of the 477 sessions (README, minimum run
