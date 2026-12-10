@@ -21,8 +21,8 @@ for.
   `not judged: needs ... did not pass`. Exit codes:
 
   - `0`: everything applicable held, or failed only at `warn`
-  - `1`: a failing `fail` finding
-  - `2`: cohort or submission refused before any check ran
+  - `1`: a failing `fail` finding or a submission-local refusal
+  - `2`: a cohort or input-level fault that prevents collection
 
 - **`check.py`** — the cohort side.
 
@@ -216,30 +216,31 @@ for.
 - **`pareto.py`** — the per-pareto derivation unit and its lazy derived fields.
 
   - `Pareto` (frozen `system_desc` + ordered `points`) is one
-    `results/<system>/<model>/` and the unit every policy derivation is per;
+    `results/<system>/<model>/` and the unit every policy derivation is per; Its
+    methods cover the point-count and region shapes, accuracy evidence,
+    allocation and throughput consistency, exact-model agentic targets, and the
+    captured structural root. Domain functions live in `accuracy.py`,
+    `agentic.py`, `power.py`, `throughput.py`, `structure.py`, and
+    `seed_checks.py`. `Pareto` delegates to them through named methods, then
+    exposes those methods lazily through `derived()` and `DERIVATION_NAMES`. The
+    public `catalog` property supplies the exact-model lookup. `seed_policy`
+    loads the pinned policy only when a seed derivation needs it.
     `Pareto.from_nodes` latches that pareto's `regions` root on its tree node.
-    Its methods: `offline_ordering` (Section 5.7.2's two clauses), `point_cap`
-    (Section 5.6's `<= 32`), `point_count`/`point_count_min` (Section 5.3),
-    `uncovered_regions` (Section 5.4's coverage gaps), `offline_points` (Section
-    5.7's presence), `accuracy_run_count`/ `accuracy_run_count_requirement`
-    (Section 4.3), `agentic` (the catalog's benchmark flag), the public
-    `catalog` property, `seed_policy` (the catalog's lazily loaded policy), and
-    the three seed methods delegated to `seed_checks.py`. The remaining methods
-    are `out_of_range_points` (Section 5.4's Concurrency-in-range row),
-    `derived()` (the lazy `derived.<name>` facts-projection), and
-    `_validate_shape`, which refuses shapes the derivations would trip on.
-    Points must agree on their `max_supported_concurrency`/`c_min_override` by
-    presence and typed value (`_shared_facts`), so a later run's `null` override
-    cannot compare equal to a first run's omission.
+    `_validate_shape` refuses shapes derivations cannot judge. Points must agree
+    on `max_supported_concurrency` and `c_min_override` by presence and typed
+    value, so a later run's omitted key cannot equal a prior `null`. All points
+    must also agree on `model_name`, so an exact-model gate cannot apply another
+    point's target to this curve.
 
-- **`submission.py`** — the uploaded tree and its node-to-pareto lookup.
+- **`submission.py`** — submission discovery and its canonical refusal records.
 
-  - `Submission` (frozen `tree` + `paretos`) is built by
-    `Submission.from_directory(root, ruleset=...)` — one `Pareto` per
-    `<system>/<model>`, refusing a `<system>` with no model directories and a
-    `<model>` with no run directories (an empty system cannot hide from
-    system-scoped checks); `pareto_at(node)` locates the pareto a tree node
-    belongs to.
+  - `Submission` holds a `tree` + `paretos` tuple and the immutable `refused`
+    snapshot. `Submission.from_directory(root, ruleset=...)` builds one `Pareto`
+    per healthy `<system>/<model>` and retains local refusal records beside it.
+    Faults in a model or point do not hide healthy siblings. Empty systems and
+    model directories without runs become refusals. Root listing failures and
+    other input-level faults still prevent collection. `pareto_at(node)` locates
+    the pareto a tree node belongs to.
 
 - **`runner.py`** — `Finding` (the audit-trail record: `check_id`/`severity`/
   `scope`/`node_directory`/`verdict`/`rule`), `Finding.collect` (whose phases
@@ -379,6 +380,24 @@ flowchart LR
   MAIN -.-> RUN
 ```
 
+### Captured structure and local refusals
+
+`Node` owns `layout`, a `LoadedLayout | None` field. The walk and subsequent
+capture share one observation of the input shape. `capture_layout` records
+directory presence, containment, implementation README evidence, and each
+distinct shared-path declaration. Derivations read this snapshot rather than the
+live filesystem. Filesystem read failures stay in the captured layout instead of
+becoming submission refusals.
+
+The public raw walk keeps artifact-budget failures fatal. The high-level
+submission loader localizes one model's budget exhaustion, so another model's
+healthy curve can still be judged. Listing and parse refusals live on the
+nearest affected node. `Submission.__post_init__` merges those records without
+duplicates into the immutable `Submission.refused` tuple. Collection adds local
+refusals for artifact, declared-value, and unjudgeable condition failures.
+Verdicts use only those two canonical refusal snapshots. They do not infer
+refusal state from node mutations made during collection.
+
 ## 5. The runner's cascade and emission
 
 `Finding.collect(cohort, submission)` returns a `Collected` record (the row
@@ -484,9 +503,6 @@ Each formula below is anchored to the Endpoints Policy section it implements.
   the C_max point is `elected` as the Offline result (`7`), Section 5.3's
   one-fewer-distinct-run derivation. `agentic()` decides the shape.
 
-- **`Pareto.accuracy_run_count_requirement()`** — `4` for an agentic pareto, `5`
-  otherwise, Section 4.3's `N`. `agentic()` decides the shape.
-
 - **`Pareto.point_count()`** — `len(points)`, Section 5.3/9.1's Point-count
   row's measured side.
 
@@ -499,10 +515,56 @@ Each formula below is anchored to the Endpoints Policy section it implements.
   `tuple(p for p in points if p.offline is not None)`, Section 5.7's presence
   rule (`_validate_shape` refuses more than one).
 
-- **`Pareto.accuracy_run_count()`** — count of points whose run directory
-  carries a parsable `accuracy_results.json`, Section 9.1's Accuracy-run-count
-  row's measured side. The row gates it on `agentic()` false: an agentic file
-  cannot be told inline from validation.
+- **`Pareto.accuracy_uncovered_regions()`** - mandatory regions with no usable
+  validation entry. Complete finite validation scores and valid sample metadata
+  supply coverage. Typed performance entries do not.
+- **`Pareto.offline_points_missing_accuracy()`** - Offline points without usable
+  validation entries. An elected Offline point still fills its mandatory band.
+- **`Pareto.excess_accuracy_results()`** - duplicate mandatory-band carriers and
+  validation evidence at choice or margin points.
+- **`Pareto.entryless_accuracy_points()`** - readable accuracy documents that
+  are empty or whose non-inline entries lack usable validation evidence.
+  Nonempty inline-only documents are exempt. Missing and unreadable documents
+  retain their artifact verdicts instead.
+- **`Pareto.accuracy_gate_misses()`** - score, unit, sample-count, completeness,
+  and per-set evidence misses for the declared model. Fractions normalize to
+  percentages before sample-weighted aggregation. Percent and raw metrics retain
+  their values. Native scorer provenance and explicit `score_units` must agree.
+  Each declared set supplies `unit_samples * num_repeats` issued samples.
+  Missing or malformed evidence does not enter an aggregate or satisfy a target.
+
+- **`Pareto.agentic_inline_accuracy_misses()`** - the exact model's inline
+  fraction floor applied once per performance point. Typed performance roles and
+  supported legacy aliases supply evidence. Missing, duplicate, incomplete, or
+  out-of-range fractions cannot pass.
+- **`Pareto.agentic_swebench_accuracy_misses()`** - the unweighted mean of one
+  unique SWE-bench fraction from one actual carrier in each mandatory band.
+  Choice points and inline results do not enter the mean. Incomplete or
+  malformed selected evidence suppresses a shorter mean.
+- **`Pareto.agentic_osl_band_misses()`** - every performance point's complete,
+  non-partial full-run `output_sequence_lengths.avg` must fall within the exact
+  model's inclusive band. Windowed OSL does not substitute for full-run
+  evidence.
+
+- **Power and rate derivations** - `nodes_used_problems` validates allocation,
+  parallelism evidence, and unique declared ensemble IDs. Shared node-set faults
+  appear once. `maximal_engagement_problems` checks maximum data parallelism or
+  its documented shortfall. `tps_per_kw_mismatches` compares stored normalized
+  power with the point denominator. The throughput derivations require
+  `completed == issued` with `0 <= failed <= completed`. System TPS uses
+  `legacy_loadgen_window_duration_ns` when non-null, or `duration_ns` otherwise.
+  A zero derived rate matches only stored zero. Utilization uses reported
+  `Point.system_tps` against the curve peak, including a steady-window alias.
+  Finite utilization declarations require a positive peak. Per-user TPS uses
+  TPOT P90.
+
+- **Structure derivations** - `input_shape` distinguishes a captured pool root
+  from a system-only input. `structure_misses` reports the captured root's
+  directory and README problems. `unresolved_shared_paths` reports captured
+  shared-path declarations whose directories do not resolve under that root.
+  Detached paretos and uncaptured trees do not invent structural findings.
+  Whole-pool structure checks apply only to a submission root; shared-pointer
+  resolution also applies to a direct-system input.
 
 - **`Pareto.agentic()`** — the catalog's `agentic` flag for the declared
   `model_name` (`node.root().ruleset`, the cohort's catalog), falling back to
@@ -547,10 +609,23 @@ Each formula below is anchored to the Endpoints Policy section it implements.
   the performance dataset's cardinality (Section 5.7).
 
 - **`Point.point_power_kw(provisioned_power_kw, engaged_nodes, provisioned_nodes)`**
-  — `round(provisioned_power_kw * engaged_nodes / provisioned_nodes, 2)`,
+  — `round(provisioned_power_kw * (engaged_nodes / provisioned_nodes), 2)`,
   Section 4.5.2/4.5.3's `P_prov x Y/N`, rounded to 2dp once per Section 4.5's
   Units-and-rounding rule. Matches Appendix C's golden rows:
-  `152.10 x 16/18 = 135.2` and `152.10 x 18/18 = 152.1`.
+  `152.10 x 16/18 = 135.2` and `152.10 x 18/18 = 152.1`. Compute the fraction
+  before multiplying to avoid intermediate overflow.
+
+- **Score-unit provenance is explicit.** `evaluation.score_units.ScoreUnit`
+  declares `fraction`, `percent`, and `raw`. `SCORER_SCORE_UNITS` maps every
+  supported scorer to its native metric units. Fractions normalize individually
+  per dataset before sample-weighted aggregation. Fraction values must lie in
+  `[0, 1]`; percent values must lie in `[0, 100]`. Raw values retain their
+  domain semantics. Weighted means normalize their weights and scale scores by
+  maximum magnitude before aggregation. No unit is inferred from score or target
+  magnitude. Declared per-dataset targets are enforced independently of
+  cumulative targets. Exact dataset identity precedes prefix matching; multiple
+  prefix matches select no declaration. Target declarations must carry finite
+  ordered bounds and a factor in `[0, 1]`.
 
 ## 7. Known boundaries (deliberate, priced)
 
@@ -583,18 +658,21 @@ Each formula below is anchored to the Endpoints Policy section it implements.
 
 - **Derivations are exposed as fields `Ref` reads, and that exposure is
   priced.** The `derived.<name>` names are exactly `_DERIVATION_METHODS`' keys,
-  published as `DERIVATION_NAMES`. The thirteen names are `offline_ordering`,
-  `point_cap`, `point_count`, `point_count_min`, `accuracy_run_count`,
-  `accuracy_run_count_requirement`, `uncovered_regions`, `offline_points`,
-  `agentic`, `unknown_seed_sets`, `seed_adoption_misses`,
-  `seed_runtime_mismatch_points`, and `out_of_range_points`.
-  `Point.point_power_kw` and `Interval.for_accuracy_gate` stay **method-only**:
-  their inputs (provisioned/engaged node counts; the per-model reference score
-  and gate factor) are carried on no fact the rows can reach today, so they
-  price into the rows that need them (the per-point denominator and
-  accuracy-gate rows) together with the carries those rows bring.
-  `Regions.covers`' row use is `regions.by_kind.<kind>` membership (`op: in`) —
-  the shape the stub cohort in `tests/assets/cohorts/stub/` writes.
+  published as `DERIVATION_NAMES`. The twenty-nine names are `offline_ordering`,
+  `point_cap`, `point_count`, `point_count_min`, `accuracy_uncovered_regions`,
+  `accuracy_gate_misses`, `offline_points_missing_accuracy`,
+  `excess_accuracy_results`, `entryless_accuracy_points`, `nodes_used_problems`,
+  `maximal_engagement_problems`, `tps_per_kw_mismatches`,
+  `accounting_mismatch_points`, `system_tps_mismatch_points`,
+  `tps_utilization_mismatch_points`, `tps_per_user_mismatches`,
+  `agentic_inline_accuracy_misses`, `agentic_swebench_accuracy_misses`,
+  `agentic_osl_band_misses`, `structure_misses`, `input_shape`,
+  `unresolved_shared_paths`, `uncovered_regions`, `offline_points`, `agentic`,
+  `unknown_seed_sets`, `seed_adoption_misses`, `seed_runtime_mismatch_points`,
+  and `out_of_range_points`. `Point.point_power_kw` stays method-only; the
+  point-power derivation consumes its public contract. `Regions.covers`' row use
+  is `regions.by_kind.<kind>` membership (`op: in`) — the shape the stub cohort
+  in `tests/assets/cohorts/stub/` writes.
 
 - **One immutable parser supplies configuration and validation.** The shared
   `config/seed_policy.py` module parses the pinned manifest through

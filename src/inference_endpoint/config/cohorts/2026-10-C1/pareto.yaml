@@ -2,12 +2,11 @@
 # Policy section it enforces (pinned at 4ba8224dc746).
 #
 # A pareto row may name `pareto.…` facts, the coarser `system.`/`submission.`
-# namespaces, and the per-pareto `derived.*`/`regions.*` names. Counting over
-# the pareto's points is available as `derived.point_count`,
-# `derived.uncovered_regions`, `derived.offline_points` and
-# `derived.accuracy_run_count`; what a row still cannot do -- compare a point
-# to the curve's maximum, or place a point in a computed region band -- is
-# listed in ../2026-10-C1.md under "Not yet expressible", with the reason.
+# namespaces, and the per-pareto `derived.*`/`regions.*` names. The derivations
+# cover curve shape, accuracy coverage and placement, entry usability, Offline
+# evidence, power and throughput consistency, agentic targets, and structure.
+# Remaining cross-point limits are listed in ../2026-10-C1.md under
+# "Not yet expressible", with the reason.
 
 pareto_point_cap:
   description: The pareto traces at most 32 measurement points (§5.6's cap).
@@ -99,16 +98,216 @@ pareto_seed_runtime_match:
       op: eq
       value: 0
 
-pareto_accuracy_run_count:
-  description: A non-agentic pareto carries exactly N accuracy validation results.
-  rule: "Endpoints Policy §4.3, Accuracy Metric; §9.1, Accuracy run count."
-  fix: Ship exactly one accuracy result at each mandatory point and none at submitter's-choice points.
+pareto_accuracy_coverage:
+  description: The pareto's accuracy validation runs cover each §5.3 mandatory region.
+  rule: "Endpoints Policy §4.3, Accuracy Metric; §5.3, Accuracy Runs."
+  fix: Run and ship an accuracy result at a point in each uncovered region.
   severity: fail
-  when:
-    - { left: derived.agentic, op: eq, right: false }
   assert:
     - {
-        left: derived.accuracy_run_count,
+        over: derived.accuracy_uncovered_regions,
+        aggregate: count,
         op: eq,
-        right: derived.accuracy_run_count_requirement,
+        value: 0,
+      }
+
+pareto_accuracy_result_limits:
+  description: At most one validation result per mandatory band and one Offline result, none at choice points (§4.3).
+  rule: "Endpoints Policy §4.3, Accuracy Metric; §5.3, Accuracy Runs."
+  fix: Ship only the mandatory-band validation results, plus the Offline result for non-agentic runs; do not put validation dataset entries at choice points.
+  severity: fail
+  assert:
+    - {
+        over: derived.excess_accuracy_results,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_offline_accuracy:
+  description: The Offline point carries its §4.3 accuracy validation result.
+  rule: "Endpoints Policy §4.3, Accuracy Metric; §5.7, Offline Result."
+  fix: Run and ship the Offline point's accuracy result.
+  severity: fail
+  assert:
+    - {
+        over: derived.offline_points_missing_accuracy,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_accuracy_gate:
+  description: Every accuracy-carrying run meets the catalog's Section 15 gates for its declared model (§15).
+  rule: "Endpoints Policy §15, Accuracy; §12, Dataset Requirements."
+  fix: Re-run the flagged points; the sample-weighted score must reach the model's target and the issued samples its minimum count.
+  severity: fail
+  assert:
+    - { over: derived.accuracy_gate_misses, aggregate: count, op: eq, value: 0 }
+
+pareto_accuracy_entries:
+  description: Empty accuracy documents and documents whose non-inline entries lack usable validation evidence are flagged. Nonempty inline-only documents are exempt (§5.3/§15).
+  rule: "Endpoints Policy §5.3, Accuracy Runs; §15, Accuracy."
+  fix: Re-export the flagged runs' accuracy_results.json with complete, finite validation dataset entries.
+  severity: fail
+  assert:
+    - {
+        over: derived.entryless_accuracy_points,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_nodes_used:
+  description: Every point's nodes_used names provisions the system has and holds the accelerators its parallelism engages (§4.5.3).
+  rule: "Endpoints Policy §9.1, Automated Checks; §4.5.3, Power Normalization; Appendix E, Power Descriptor."
+  fix: Declare nodes_used against the node sets in system_power.json, within each set's provisioned count and holding the engaged accelerators.
+  severity: fail
+  assert:
+    - { over: derived.nodes_used_problems, aggregate: count, op: eq, value: 0 }
+
+pareto_maximal_engagement:
+  description: Every point's DP reaches floor(A_provisioned / A_replica), or declares why it cannot (§9.1).
+  rule: "Endpoints Policy §9.1, Automated Checks; §4.5.3, Power Normalization."
+  fix: Replicate data-parallel to the maximum, or declare a dp_shortfall naming the actual and formula DP.
+  severity: fail
+  assert:
+    - {
+        over: derived.maximal_engagement_problems,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_tps_per_kw:
+  description: Every stored system_tps_per_kw equals system_tps / point_power_kw within one percent (§9.1).
+  rule: "Endpoints Policy §9.1, Automated Checks; §4.5.2, Power Reporting; §4.5.3, Power Normalization."
+  fix: Recompute the point denominator from the declared nodes_used and re-export result_summary.json.
+  severity: fail
+  assert:
+    - {
+        over: derived.tps_per_kw_mismatches,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_metric_consistency_accounting:
+  description: Every summary has completed == issued and 0 <= failed <= completed (§14).
+  rule: "Endpoints Policy §14, Metric Consistency; §9.1, Automated Checks."
+  fix: Re-run the flagged points. Completed samples include failed samples; their count must equal the issued count.
+  severity: fail
+  assert:
+    - {
+        over: derived.accounting_mismatch_points,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_metric_consistency_system_tps:
+  description: Every summary's whole-run full_run_system_tps, falling back to system_tps when absent or null, equals output tokens over its writer-selected duration (§9.1).
+  rule: "Endpoints Policy §9.1, Automated Checks; §14, Metric Consistency."
+  fix: Reconcile full_run_system_tps, or system_tps when that field is absent or null, with output_sequence_lengths.total divided by non-null legacy_loadgen_window_duration_ns, or duration_ns otherwise.
+  severity: fail
+  assert:
+    - {
+        over: derived.system_tps_mismatch_points,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_tps_utilization:
+  description: Every declared system_desc tps_utilization equals its reported system_tps share of the curve's maximum reported system_tps (§8.2).
+  rule: "Endpoints Policy §8.2, System Description; §9.1, Automated Checks."
+  fix: Recompute flagged declarations from each point's reported system_tps divided by the curve's maximum reported system_tps, not from whole-run rates.
+  severity: fail
+  assert:
+    - {
+        over: derived.tps_utilization_mismatch_points,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_tps_per_user:
+  description: Every stored tps_per_user equals 1000 / tpot_p90_ms within one percent (§9.1).
+  rule: "Endpoints Policy §9.1, Automated Checks; §4.1, Metrics; §4.4, Latency."
+  fix: Recompute tps_per_user from the run's tpot P90 and re-export result_summary.json.
+  severity: fail
+  assert:
+    - {
+        over: derived.tps_per_user_mismatches,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_agentic_inline_accuracy:
+  description: Every performance point meets the declared model's inline accuracy floor.
+  rule: "Endpoints Policy §4.3, Accuracy Metric; §15, Accuracy."
+  fix: Re-run the flagged points with complete inline accuracy evidence at or above the target floor.
+  severity: fail
+  when:
+    - { left: derived.agentic, op: eq, right: true }
+  assert:
+    - {
+        over: derived.agentic_inline_accuracy_misses,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_agentic_swebench_accuracy:
+  description: The four mandatory-role SWE-bench fractions meet the declared model's mean floor.
+  rule: "Endpoints Policy §4.3, Accuracy Metric; §15, Accuracy."
+  fix: Supply one usable SWE-bench result per mandatory role, with a passing unweighted four-role mean.
+  severity: fail
+  when:
+    - { left: derived.agentic, op: eq, right: true }
+  assert:
+    - {
+        over: derived.agentic_swebench_accuracy_misses,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_agentic_osl_band:
+  description: Every performance point's full-run OSL average stays within the declared model's inclusive band.
+  rule: "Endpoints Policy §4.3, Accuracy Metric; §15, Accuracy."
+  fix: Supply complete, non-partial full-run OSL evidence within the declared model's band.
+  severity: fail
+  when:
+    - { left: derived.agentic, op: eq, right: true }
+  assert:
+    - {
+        over: derived.agentic_osl_band_misses,
+        aggregate: count,
+        op: eq,
+        value: 0,
+      }
+
+pareto_structure:
+  description: The submission tree carries docs/ and src/ with one README per implementation (§8.1/§2.2.1).
+  rule: "Endpoints Policy §8.1, Submission Layout; §2.2.1, Source."
+  fix: Add docs/ and src/<implementation>/README.md beside results/.
+  severity: fail
+  when:
+    - { left: derived.input_shape, op: eq, right: submission }
+  assert:
+    - { over: derived.structure_misses, aggregate: count, op: eq, value: 0 }
+
+pareto_shared_path_resolution:
+  description: Every declared shared_src/shared_docs pointer resolves under the actual input root (§9.1).
+  rule: "Endpoints Policy §9.1, Automated Checks; §8.1, Submission Layout."
+  fix: Point the flagged fields at an existing directory under the actual input root.
+  severity: fail
+  assert:
+    - {
+        over: derived.unresolved_shared_paths,
+        aggregate: count,
+        op: eq,
+        value: 0,
       }

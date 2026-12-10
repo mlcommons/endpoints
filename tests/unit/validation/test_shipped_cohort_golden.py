@@ -57,6 +57,11 @@ OFFLINE_CONCURRENCY = FLOOR
 # Accuracy results sit at the five §5.3 mandatory points only; the three
 # submitter's-choice points get non-blocking `point_accuracy_present` warns.
 ACCURACY_POINTS = (8, 16, 64, 2048, OFFLINE_CONCURRENCY)
+ACCURACY_DATASETS = (
+    ("aime25", 30, 8),
+    ("gpqa", 198, 5),
+    ("livecodebench", 1055, 3),
+)
 FAILED_SAMPLE_POINT = 64
 _PUBLISHED_SEED = load_seedset().seed_sets[0]
 _RUNTIME_SEEDS = {
@@ -183,7 +188,18 @@ def _config_yaml(path: Path) -> None:
             "endpoints": ["http://localhost:8000"],
             "api_type": "openai",
         },
-        datasets=[{"name": "perf", "type": "performance", "path": "dataset.jsonl"}],
+        datasets=[
+            {"name": "perf", "type": "performance", "path": "dataset.jsonl"},
+            *(
+                {
+                    "name": name,
+                    "type": "accuracy",
+                    "path": f"{name}.jsonl",
+                    "accuracy_config": {"eval_method": "pass_at_1"},
+                }
+                for name, _, _ in ACCURACY_DATASETS
+            ),
+        ],
     ).to_yaml_file(path)
 
 
@@ -193,11 +209,14 @@ def _accuracy(run_dir: Path) -> None:
         run_dir,
         [
             {
-                "dataset_name": DATASET,
+                "dataset_name": name,
                 "score": 0.99,
-                "unit_samples": FLOOR,
-                "total_samples": FLOOR,
+                "unit_samples": unit_samples,
+                "total_samples": unit_samples * repeats,
+                "num_repeats": repeats,
+                "complete": True,
             }
+            for name, unit_samples, repeats in ACCURACY_DATASETS
         ],
         token_count_source=DEFAULT_SOURCE,
     )
@@ -243,6 +262,10 @@ def _build_upload(root: Path, *, api_key: str = "<redacted>") -> None:
         ),
         encoding="utf-8",
     )
+    (root / "docs").mkdir()
+    readme = root / "src" / "impl" / "README.md"
+    readme.parent.mkdir(parents=True)
+    readme.write_text("# Implementation\n", encoding="utf-8")
 
 
 class TestShippedCohortGolden:
@@ -263,6 +286,50 @@ class TestShippedCohortGolden:
         out = capsys.readouterr().out
         assert "pareto_offline_present" in out
         assert "pareto_point_count_min" in out
+
+    @pytest.mark.unit
+    def test_a_mandatory_band_without_validation_fails_coverage(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        _build_upload(root)
+        (root / "results" / SYSTEM / MODEL / "r16" / "accuracy_results.json").unlink()
+
+        assert main([str(COHORT), str(root)]) == 1
+        assert "FAIL pareto_accuracy_coverage" in capsys.readouterr().out
+
+    @pytest.mark.unit
+    def test_choice_point_validation_fails_result_limits(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        _build_upload(root)
+        _accuracy(root / "results" / SYSTEM / MODEL / "r32")
+
+        assert main([str(COHORT), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert "FAIL pareto_accuracy_result_limits" in out
+        assert "FAIL pareto_accuracy_coverage" not in out
+
+    @pytest.mark.unit
+    def test_structure_is_required_only_for_a_submission_root(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        system = root / "results" / SYSTEM
+        _build_upload(root)
+
+        # Keep the original docs/src pointers. The pool lacks both root directories,
+        # while a direct-system input resolves those pointers beneath itself.
+        for name in ("docs", "src"):
+            (root / name).rename(system / name)
+
+        assert main([str(COHORT), str(root)]) == 1
+        assert "pareto_structure" in capsys.readouterr().out
+        assert main([str(COHORT), str(system)]) == 0
+
+    @pytest.mark.unit
+    def test_direct_system_shared_paths_are_checked(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        system = root / "results" / SYSTEM
+        _build_upload(root)
+
+        assert main([str(COHORT), str(system)]) == 1
+        assert "pareto_shared_path_resolution" in capsys.readouterr().out
 
     @pytest.mark.unit
     def test_a_live_api_key_fails_the_cohort(self, tmp_path, capsys):

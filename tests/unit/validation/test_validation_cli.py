@@ -16,8 +16,9 @@
 """CLI tests: `__main__.main`'s exit codes and report lines.
 
 Severity-aware exit: a failing `warn` finding is reported and passes through
-(exit 0). A failing `fail` finding blocks (exit 1). A refused cohort or upload
-prints `refused:` to stderr and exits 2 before any check runs.
+(exit 0). A failing `fail` finding blocks (exit 1). A refused cohort or input-level
+fault prints `refused:` to stderr and exits 2 before any check runs. Submission-local
+refusals exit 1 while healthy siblings retain their verdicts.
 """
 
 from pathlib import Path
@@ -102,7 +103,7 @@ def _upload(tmp_path: Path) -> Path:
 
 
 class TestExitCodes:
-    """Exit 0 reports-only/warning failures, 1 blocking, 2 refusal."""
+    """Exit 0 for warnings, 1 for blocking or local refusal, 2 for input refusal."""
 
     @pytest.mark.unit
     def test_only_warn_findings_failing_exits_zero(self, tmp_path):
@@ -519,6 +520,34 @@ class TestSubmissionVerdicts:
         out = capsys.readouterr().out
         assert "submission sys/model: accepted" in out
         assert "submission sys/bad-model: refused (" in out
+
+    @pytest.mark.unit
+    def test_an_allowlist_fault_refuses_only_its_own_submission(self, tmp_path, capsys):
+        refs = (
+            "point:\n"
+            "  config:\n"
+            "    region: { type: str, allowlist: [low_latency, low_concurrency] }\n"
+        )
+        root = tmp_path / "upload"
+        write_upload(
+            root,
+            {
+                ("sys", "model"): [
+                    Run(concurrency=16, config_extra={"region": "low_latency"})
+                ],
+                ("sys", "bad-model"): [
+                    Run(concurrency=16, config_extra={"region": "bogus"})
+                ],
+            },
+        )
+        cohort = write_cohort(tmp_path / "cohort", refs=refs, point=HOLD_CHECK)
+
+        assert main([str(cohort), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert "submission sys/model: accepted" in out
+        assert "submission sys/bad-model: refused (" in out
+        assert "is not one of" in out
+        assert "2 submission(s): 1 accepted, 0 rejected, 1 refused" in out
 
     @pytest.mark.unit
     def test_a_system_level_artifact_fault_refuses_every_tuple_below(
