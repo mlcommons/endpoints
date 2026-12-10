@@ -258,6 +258,50 @@ If the server and the desktops share one node, keep them on separate CPUs, for
 example with `docker run --cpuset-cpus` and `taskset` for the service. The
 desktops start only after the performance phase, so they never affect it.
 
+## Official submission rules
+
+The YAML configuration gives submitters flexibility to configure the benchmark
+for their systems, but official submissions must follow the requirements below.
+All MLPerf Endpoint Benchmark rules apply in full. Where a requirement below is
+more specific to this benchmark, the more specific requirement takes precedence.
+
+### Sampling parameters and thinking effort
+
+Submitters must not modify the sampling parameters or the thinking effort.
+`temperature` and `top_p` are MiniMax's recommended values from the
+MiniMax-M3.1-Flash model card (the checkpoint's `generation_config.json`), and
+they must agree with it. The model card recommends no output cap, so
+`max_new_tokens` is set by this benchmark: in the performance phase it only
+stops a runaway generation (every reply ends at EOS), and in the OSWorld phase
+it is the value of CUA-Lite's MiniMax-M3.1 recipe, which leaves room for the
+model's thinking before its tool call. The values in `minimax_osworld.yaml` are
+authoritative and are repeated below for completeness.
+
+Performance phase (`model_params`):
+
+- `temperature: 1.0`
+- `top_p: 0.95`
+- `max_new_tokens: 32768`
+
+OSWorld phase (every agent turn: `model_params` merged with the dataset's
+`generation_config_override`):
+
+- `temperature: 1.0`
+- `top_p: 0.95`
+- `max_new_tokens: 8192`
+
+Both phases send these values explicitly, even though they equal the
+checkpoint's defaults, so the result does not depend on whether the server reads
+`generation_config.json`. Any sampling parameter not listed above, such as
+`top_k`, `min_p`, penalties, `seed` or `ignore_eos`, must be omitted. Submitters
+must not introduce additional sampling parameters.
+
+The thinking effort is left at the model's default. MiniMax-M3.1-Flash always
+thinks before it answers, and its chat template has one switch for how much,
+`reasoning_effort`, which must stay unset: neither phase may send
+`reasoning_effort` or any other `chat_template_kwargs`. The server must render
+the checkpoint's own `chat_template.jinja`, without a chat-template override.
+
 ## Settings and results
 
 The performance phase sends temperature 1.0 and top_p 0.95 (`model_params`; the
