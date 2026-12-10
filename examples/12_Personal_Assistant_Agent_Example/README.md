@@ -294,6 +294,31 @@ thinks before it answers, and its chat template has one switch for how much,
 `reasoning_effort` or any other `chat_template_kwargs`. The server must render
 the checkpoint's own `chat_template.jinja`, without a chat-template override.
 
+### Approved checkpoint and speculative-decoding head
+
+Under the MLPerf Endpoint Benchmark rules, submitters must use only the approved
+model checkpoint and speculative-decoding head listed below. New artifacts may
+be added to this list only after approval from the Personal Assistant Agent
+taskforce.
+
+Approved model checkpoint:
+
+- [MiniMaxAI/MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash/tree/ce7f4df87d2e05262f5775f373dac4772f134041)
+  (`ce7f4df87d2e05262f5775f373dac4772f134041`)
+
+The checkpoint ships quantized (MXFP8 weights, NVFP4 MoE experts) and includes
+its native DSpark speculative-decoding head (its `dspark/` subfolder,
+`DSparkMiniMaxDraftModel`, quantized the same way). That head is the only
+approved one. vLLM loads it when `--speculative-config` names
+`"method": "dspark"` and no draft model, as `serve_minimax_vllm.sh` does.
+
+Speculative decoding is optional. A submission that uses it must use the native
+DSpark head as the checkpoint ships it: not another draft model, not a retrained
+or re-quantized copy of the head, and no other speculative-decoding method. Its
+runtime settings may be tuned, for example `num_speculative_tokens`, the draft
+sampling and rejection methods, the draft attention backend and its KV-cache
+dtype.
+
 ## Settings and results
 
 The performance phase sends temperature 1.0 and top_p 0.95 (`model_params`; the
