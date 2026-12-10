@@ -31,7 +31,7 @@ HOSTPY=/usr/bin/python3; [ -x $HOSTPY ] || HOSTPY=$(command -v python3)
 for tool in enroot nsenter mksquashfs; do command -v $tool >/dev/null || { echo "prepare_node: $tool not found"; exit 2; }; done
 if [ "${CUALITE_RUNTIME:-}" = pyxis ]; then
   # Desktops as `srun --container-image` steps of this job, sharing the node's network (no network namespace, no
-  # slirp4netns, no unprivileged mounts here). Nothing is unpacked: the image's 4 files that need the patches below are
+  # slirp4netns, no unprivileged mounts here). Nothing is unpacked: the image's 5 files that need the patches below are
   # extracted, patched and bind-mounted over the image in every desktop, with liblite_portmap.so (portmap.c, built
   # with the image's own gcc) preloaded to move each desktop's fixed ports and X display :1 to its slot.
   : "${SLURM_JOB_ID:?the pyxis runtime starts desktops as srun steps of this job}" "${SLURMD_NODENAME:?}"
@@ -41,12 +41,19 @@ if [ "${CUALITE_RUNTIME:-}" = pyxis ]; then
   mkdir -p "$BASE"/{ctr,specs,shimstate} "$OV" "$W/dtmp" "$W/logs"
   t0=$(date +%s)
   unsquashfs -q -n -d "$X" "$IMG" etc/supervisor usr/share/dbus-1/system.conf usr/local/bin/google-chrome \
-    opt/lite/stdio_server.py etc/localtime > "$W/logs/template.log" 2>&1
+    opt/lite/stdio_server.py etc/localtime usr/local/bin/wait-for-gnome-ready.sh > "$W/logs/template.log" 2>&1
   ZONE=$(readlink "$X/etc/localtime" || true)
   # the image's account files, which pyxis_init.py copies back over enroot's edits (host account added, mapped to root)
   unsquashfs -q -n -d "$PE.x" "$IMG" etc/passwd etc/group etc/shadow etc/gshadow >> "$W/logs/template.log" 2>&1
   mkdir -p "$PE"; mv "$PE.x"/etc/* "$PE"/; rm -rf "$PE.x"
   [ -s "$PE/passwd" ] && [ -s "$PE/group" ] || { echo "prepare_node: etc/passwd or etc/group missing in $IMG"; exit 3; }
+  # One synthetic key event (Shift) before the desktop reports ready. In these desktops GNOME ignores the first
+  # XTest key chord a client sends (python-xlib's, e.g. pyautogui) until any key event has reached the X server, so
+  # OSWorld setups that open their terminal with pyautogui's Ctrl+Alt+T got no terminal (osworld_os_5c1075ca and the
+  # other Ctrl+Alt+T tasks). On fresh desktops that setup opened its terminal in 0 of 6 without the Shift, 6 of 6 with it.
+  f=$X/usr/local/bin/wait-for-gnome-ready.sh
+  sed -i 's|^\( *\)touch /tmp/gnome-ready$|\1DISPLAY=:1 /opt/env/bin/xdotool key shift >/dev/null 2>\&1 \|\| true; sleep 0.5\n\1touch /tmp/gnome-ready|' "$f"
+  grep -q 'xdotool key shift' "$f" || { echo "prepare_node: could not add the key event to $f"; exit 3; }
   $HOSTPY -I "$HERE/armgp_unpriv_patch.py" "$X" > "$W/logs/unpriv_patch.json"
   [ "${CUALITE_FAST_SCREENSHOT:-1}" = 0 ] || $HOSTPY -I "$HERE/fast_screenshot_patch.py" "$X" >> "$W/logs/template.log"
   PAGESIZE=$(getconf PAGESIZE)
@@ -63,7 +70,7 @@ if [ "${CUALITE_RUNTIME:-}" = pyxis ]; then
   MOUNTS="$X/etc/supervisor:/etc/supervisor,$X/usr/share/dbus-1/system.conf:/usr/share/dbus-1/system.conf"
   MOUNTS="$MOUNTS,$X/usr/local/bin/google-chrome:/usr/local/bin/google-chrome,$X/opt/lite/stdio_server.py:/opt/lite/stdio_server.py"
   MOUNTS="$MOUNTS,$OV/liblite_portmap.so:/usr/local/lib/liblite_portmap.so,$OV/ld.so.preload:/etc/ld.so.preload"
-  MOUNTS="$MOUNTS,$PE:/.lite_pristine_etc:ro"
+  MOUNTS="$MOUNTS,$PE:/.lite_pristine_etc:ro,$X/usr/local/bin/wait-for-gnome-ready.sh:/usr/local/bin/wait-for-gnome-ready.sh"
   $HOSTPY - "$JSON" "$BASE/capshim.json" "$HERE" <<'EOF'
 import json, sys
 ins = json.load(open(sys.argv[1]))
