@@ -168,7 +168,8 @@ the server generate exactly the recorded length instead.
 **Payload check (optional).** To confirm the client sends exactly what was
 recorded, replay a small subset against a stub server that logs every request,
 then compare the log with the trace (messages, images, tools, tool choice,
-output cap, per-session order and think times):
+output cap, per-session order and think times). The check turns salting off
+(`ENABLE_SALT=false`), since salt changes each session's system prompt:
 
 ```bash
 E=$EP/examples/12_Personal_Assistant_Agent_Example
@@ -183,7 +184,7 @@ for l in sys.stdin:
 python3 $E/convert_h_cua_perf.py --input check.trace.jsonl --output check.endpoints.jsonl
 python3 $E/recording_echo_server.py --port 12345 --out check.captured.jsonl &
 PERF_DATASET=$W/perf/check.endpoints.jsonl ENDPOINT_URL=http://127.0.0.1:12345 \
-TOKENIZER=$EP/tests/assets/tokenizers/char_chat REPORT_DIR=$W/perf/check CONCURRENCY=4 \
+TOKENIZER=$EP/tests/assets/tokenizers/char_chat REPORT_DIR=$W/perf/check CONCURRENCY=4 ENABLE_SALT=false \
   "$EP/.venv/bin/inference-endpoint" benchmark from-config -c $E/minimax_osworld.yaml --mode perf
 python3 $E/verify_payloads.py --trace check.trace.jsonl --captured check.captured.jsonl
 kill %1
@@ -319,14 +320,47 @@ runtime settings may be tuned, for example `num_speculative_tokens`, the draft
 sampling and rejection methods, the draft attention backend and its KV-cache
 dtype.
 
+### Minimum run length
+
+The performance phase of an official run must meet all three of these
+requirements at once:
+
+1. **At least 40 minutes.** The performance window lasts 40 minutes or more
+   (`Duration` in `report.txt`, `duration_ns` in the performance results). The
+   window ends at the first trajectory to finish after the last one has started;
+   turns issued after that run outside it.
+2. **Whole passes of the dataset.** Every one of the 477 trajectories in
+   `h_cua_perf` is replayed the same number of times, at least once:
+   `agentic_inference.num_trajectories_to_issue` (`NUM_TRAJECTORIES`) is a
+   positive whole multiple of 477, so valid values are `477`, `954`, `1431`, and
+   so on.
+3. **At least one full trajectory per slot.** Every concurrency slot finishes at
+   least one full trajectory: `num_trajectories_to_issue` is at least the target
+   concurrency (`CONCURRENCY`, `settings.load_pattern.target_concurrency`).
+
+At low concurrency one pass meets all three. At higher concurrency the window of
+one pass ends sooner, and above 477 slots one pass cannot fill every slot: raise
+`num_trajectories_to_issue` by whole passes until all three hold. Each pass
+after the first replays the recorded sessions again under new conversation ids.
+
+Official runs must also set:
+
+- `agentic_inference.enable_salt: true` (`ENABLE_SALT`, on by default in
+  `minimax_osworld.yaml`), so that a repeated session is not served from the
+  server's prefix cache. Salt markers around the system prompt make every
+  session unique. The replay then differs from the recorded trace in the system
+  prompt only, which is accepted.
+- `agentic_inference.stop_issuing_on_first_user_complete: false`, so every
+  started trajectory runs to its end.
+
 ## Settings and results
 
 The performance phase sends temperature 1.0 and top_p 0.95 (`model_params`; the
 trace records no sampling) and 32768 max tokens; the model's own replies set the
-output lengths. Salting is off (it would rewrite the recorded system prompt),
-and so is client-side input-length counting (it would count base64 screenshots
-as text): read prompt tokens and prefix-cache hits from the server's `/metrics`.
-On every turn the OSWorld agent sends:
+output lengths. Salting is on (see the minimum run length rules), and
+client-side input-length counting is off (it would count base64 screenshots as
+text): read prompt tokens and prefix-cache hits from the server's `/metrics`. On
+every turn the OSWorld agent sends:
 
 - temperature 1.0, top_p 0.95 and 32768 max tokens (`model_params`, as in the
   performance phase; CUA-Lite's own MiniMax-M3.1 recipe says 8192);

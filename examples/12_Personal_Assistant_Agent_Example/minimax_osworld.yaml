@@ -9,6 +9,9 @@
 #                    session, after its recorded think time; the model
 #                    answers until EOS, up to max_new_tokens below
 #   CONCURRENCY      concurrently replayed sessions [32]
+#   NUM_TRAJECTORIES sessions started; a whole multiple of 477 [477, one pass]
+#   ENABLE_SALT      salt each session's system prompt [true; false only for the
+#                    payload check in README.md]
 #   CLIENT_WORKERS   HTTP client worker processes [-1 = auto]
 #   ENDPOINT_URL     server base URL [http://localhost:8000]
 #   MODEL_NAME       served model name [MiniMaxAI/MiniMax-M3.1-Flash]
@@ -49,8 +52,12 @@ datasets:
     path: "${PERF_DATASET}"
     agentic_inference:
       turn_timeout_s: 3600.0
-      # Salt rewrites the system prompt, so the replay would no longer match the trace.
-      enable_salt: false
+      # Official runs: a whole multiple of the 477 sessions (README, minimum run
+      # length), salted so a repeated session is not served from the prefix
+      # cache. Salt marks the system prompt of every session, so the replay
+      # differs from the trace there; the payload check turns it off.
+      num_trajectories_to_issue: ${NUM_TRAJECTORIES:-477}
+      enable_salt: ${ENABLE_SALT:-true}
       inject_tool_delay: true
       stop_issuing_on_first_user_complete: false
   # OSWorld on the same server, run by the CUA-Lite service after the
