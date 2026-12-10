@@ -1,0 +1,108 @@
+# MiniMax-M3.1-Flash: a performance phase that replays recorded computer-use
+# agent requests (H Company h_cua_perf), then, back to back on the same server,
+# OSWorld task success through the CUA-Lite service (CUA-Lite's lite.osworld env,
+# its MiniMax-M3.1 agent and the OSWorld evaluators; see README.md).
+#
+# Environment overrides (defaults in brackets):
+#   PERF_DATASET     h_cua_perf converted by convert_h_cua_perf.py (required):
+#                    every request is sent verbatim, in recorded order per
+#                    session, after its recorded think time; the model
+#                    answers until EOS, up to max_new_tokens below
+#   CONCURRENCY      concurrently replayed sessions [32]
+#   NUM_TRAJECTORIES sessions started; a whole multiple of 477 [477, one pass]
+#   ENABLE_SALT      salt each session's system prompt [true; false only for the
+#                    payload check in README.md]
+#   CLIENT_WORKERS   HTTP client worker processes [-1 = auto]
+#   ENDPOINT_URL     server base URL [http://localhost:8000]
+#   MODEL_NAME       served model name [MiniMaxAI/MiniMax-M3.1-Flash]
+#   TOKENIZER        tokenizer for client-side token metrics, e.g. the local model
+#                    dir [MODEL_NAME]
+#   REPORT_DIR       report output directory [logs/cua_lite_osworld]
+#
+# OSWorld task success (only with --mode both or --mode acc):
+#   CUA_LITE_SERVICE_URL    CUA-Lite service root URL (required in those modes)
+#   CUA_LITE_SERVICE_TOKEN  its auth token [none]
+#   OSWORLD_CONCURRENCY     desktops at once on the service's node [32]
+#   OSWORLD_TASK_SET        the task set [cua_lite_osworld_216]
+#   OSWORLD_NUM_TASKS       first N tasks of the task set [all]
+#   OSWORLD_MAX_TURNS       steps per episode [100, the limit cua_lite_osworld_216 was
+#                           selected at; CUA-Lite's lite.osworld recipe says 30]
+#   OSWORLD_POST_ACTION_DELAY_S  wait after each action before the screenshot
+#                           [0.5; CUA-Lite's own lite.osworld config says 2.0]
+name: "minimax-cua-lite-osworld"
+version: "1.0"
+type: "online"
+
+model_params:
+  name: "${MODEL_NAME:-MiniMaxAI/MiniMax-M3.1-Flash}"
+  tokenizer_name: "${TOKENIZER:-}"
+  # MiniMax's recommended sampling (the model card's generation_config.json);
+  # the trace records none.
+  temperature: 1.0
+  top_p: 0.95
+  # Output cap of every request, performance and OSWorld alike: it only stops a
+  # runaway generation; replies end at EOS. Rows converted with --ignore-eos
+  # carry their recorded output length instead (not for official runs).
+  max_new_tokens: 32768
+  streaming: "on"
+
+datasets:
+  - name: h_cua_perf
+    type: performance
+    path: "${PERF_DATASET}"
+    # Inline accuracy, scored after the run from events.jsonl: the first tool
+    # call of each reply against the recorded reply's (README, inline accuracy).
+    accuracy_config:
+      eval_method: agentic_tool_call_inline
+      num_repeats: 1
+    agentic_inference:
+      turn_timeout_s: 3600.0
+      # Official runs: a whole multiple of the 477 sessions (README, minimum run
+      # length), salted so a repeated session is not served from the prefix
+      # cache. Salt marks the system prompt of every session, so the replay
+      # differs from the trace there; the payload check turns it off.
+      num_trajectories_to_issue: ${NUM_TRAJECTORIES:-477}
+      enable_salt: ${ENABLE_SALT:-true}
+      inject_tool_delay: true
+      stop_issuing_on_first_user_complete: false
+  # OSWorld on the same server, run by the CUA-Lite service after the
+  # performance phase (back to back, never during it). Every agent turn sends
+  # temperature, top_p and max_new_tokens from model_params (they override
+  # CUA-Lite's own minimax_m3 recipe). Skipped by --mode perf.
+  - name: cua_lite_osworld
+    type: accuracy
+    accuracy_config:
+      eval_method: cua_lite_osworld
+      ground_truth: task_id
+      extras:
+        cua_lite_service_url: "${CUA_LITE_SERVICE_URL:-}"
+        cua_lite_service_auth_token: "${CUA_LITE_SERVICE_TOKEN:-}"
+        task_set: "${OSWORLD_TASK_SET:-cua_lite_osworld_216}"
+        num_tasks: "${OSWORLD_NUM_TASKS:-}"
+        max_turns: "${OSWORLD_MAX_TURNS:-100}"
+        concurrency: "${OSWORLD_CONCURRENCY:-32}"
+        post_action_delay_s: "${OSWORLD_POST_ACTION_DELAY_S:-}"
+
+settings:
+  # Client-side ISL would tokenize base64 screenshots as text; read prompt
+  # tokens from the server's metrics instead.
+  metrics_isl: false
+  load_pattern:
+    type: agentic_inference
+    target_concurrency: ${CONCURRENCY:-32}
+  client:
+    num_workers: ${CLIENT_WORKERS:--1} # -1 = auto-size from available CPUs
+    worker_initialization_timeout: 300.0
+    warmup_connections: 0
+    max_idle_time: 0.5
+  timeouts:
+    # The metrics aggregator loads the tokenizer before it signals ready: past
+    # the 30 s default from a cold page cache on some CPU nodes.
+    service_ready_timeout_s: 180.0
+
+endpoint_config:
+  endpoints:
+    - "${ENDPOINT_URL:-http://localhost:8000}"
+  api_type: openai
+
+report_dir: "${REPORT_DIR:-logs/cua_lite_osworld}"

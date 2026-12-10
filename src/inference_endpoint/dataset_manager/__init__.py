@@ -29,6 +29,7 @@ try:
 except ImportError:
     BFCLv4 = None  # type: ignore[assignment,misc]
 from .predefined.cnndailymail import CNNDailyMail
+from .predefined.cua_lite_osworld import CuaLiteOSWorld
 from .predefined.gpqa import GPQA
 from .predefined.legacy_mlperf_deepseek_r1 import LegacyMLPerfDeepSeekR1
 from .predefined.livecodebench import LiveCodeBench
@@ -66,6 +67,7 @@ __all__ = [
     "LegacyMLPerfDeepSeekR1",
     "GPQA",
     "OpenOrca",
+    "CuaLiteOSWorld",
     "LiveCodeBench",
     "CNNDailyMail",
     "RandomDataset",
