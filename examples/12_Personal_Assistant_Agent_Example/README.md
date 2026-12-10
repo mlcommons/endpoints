@@ -219,6 +219,10 @@ export PATH=$W/bin:$PATH                 # a static slirp4netns, if the build st
 # Nodes without squashfuse: keep the desktops' rootfs in RAM
 # command -v squashfuse >/dev/null || export CUALITE_ROOTFS_DIR=/dev/shm/$USER-cualite
 export CUA_LITE_SERVICE_TOKEN=$(openssl rand -hex 16) CUA_LITE_SERVICE_URL=http://127.0.0.1:18091
+# Optional: a Hugging Face token for OSWorld's task-file downloads, which are anonymous otherwise and
+# can hit Hugging Face's rate limit when many desktops start (HTTP 429 fails the task). Set HF_TOKEN
+# here, or add --hf-token <token> below; the variable keeps it out of the process list.
+# export HF_TOKEN=<your Hugging Face token>
 (cd "$SVC" && exec .venv/bin/python -m cua_lite_service --host 127.0.0.1 --port 18091 \
    --auth-token "$CUA_LITE_SERVICE_TOKEN" --artifact-root "$W/runs/service" \
    --cua-lite-dir "$W/cua-lite" --image-sqsh "$LOCAL/desktop.sqsh" \

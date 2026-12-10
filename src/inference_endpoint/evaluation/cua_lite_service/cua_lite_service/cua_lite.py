@@ -427,6 +427,8 @@ def rollout_env(
         no_proxy="127.0.0.1,localhost",
     )
     env.update(cfg.extra_env)
+    if cfg.hf_token:
+        env["HF_TOKEN"] = cfg.hf_token
     # CUA-Lite waits longer for ``docker run`` than the shim waits for the desktop,
     # so the shim gives up first: it stops the desktop and says why, and a slow
     # start is not abandoned while it completes.

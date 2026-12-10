@@ -268,7 +268,9 @@ class Container:
                 '/usr/bin/env', '-i'] + ['%s=%s' % kv for kv in env.items()] + [
                 '/usr/bin/unshare', '--pid', '--uts', '--ipc', '--mount', '--fork', '--mount-proc',
                 s.get('launcher_python', '/usr/bin/python3'), '/armgp_ctl/pyxis_init.py', '/armgp_ctl/spec.json', tag]
-        senv = {k: v for k, v in os.environ.items() if not k.startswith('ENROOT_')}
+        # the desktop step never sees host credentials (CUA-Lite fetches task files with HF_TOKEN on the host)
+        senv = {k: v for k, v in os.environ.items()
+                if not k.startswith('ENROOT_') and k not in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN')}
         self.enroot = subprocess.Popen(argv, env=senv, stdin=subprocess.DEVNULL,
                                        stdout=open(os.path.join(self.ctl, 'enroot.log'), 'ab'), stderr=subprocess.STDOUT,
                                        start_new_session=True)

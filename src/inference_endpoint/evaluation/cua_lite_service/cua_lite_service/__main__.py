@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import resource
 from pathlib import Path
 
@@ -33,6 +34,19 @@ def _raise_limits() -> None:
         soft, hard = resource.getrlimit(limit)
         if soft != hard:
             resource.setrlimit(limit, (hard, hard))
+
+
+def hf_token(flag: str | None) -> str | None:
+    """The Hugging Face token for the rollouts: ``--hf-token``, else ``HF_TOKEN`` (or
+    ``HUGGING_FACE_HUB_TOKEN``) from the service's environment, else none."""
+    for value in (
+        flag,
+        os.environ.get("HF_TOKEN"),
+        os.environ.get("HUGGING_FACE_HUB_TOKEN"),
+    ):
+        if value and value.strip():
+            return value.strip()
+    return None
 
 
 def main() -> None:
@@ -76,6 +90,15 @@ def main() -> None:
         help="episodes in flight per rollout process; a run is split into several",
     )
     parser.add_argument(
+        "--hf-token",
+        help=(
+            "optional Hugging Face token for OSWorld's task-file downloads, which "
+            "otherwise run anonymously and can hit Hugging Face's rate limit; the "
+            "HF_TOKEN environment variable does the same and, unlike this flag, is "
+            "not visible to other users in the process list"
+        ),
+    )
+    parser.add_argument(
         "--skip-image-hash",
         action="store_true",
         help="do not hash the image at startup (development only)",
@@ -92,6 +115,7 @@ def main() -> None:
         hf_home=Path(args.hf_home).resolve(),
         work_root=Path(args.work_root).resolve(),
         max_desktops_per_process=args.max_desktops_per_process,
+        hf_token=hf_token(args.hf_token),
     )
     artifact_root = Path(args.artifact_root).resolve()
     artifact_root.mkdir(parents=True, exist_ok=True)

@@ -20,6 +20,9 @@ import time
 import pandas as pd
 import pytest
 from inference_endpoint.evaluation.cua_lite_service.cua_lite_service import (
+    __main__ as service_main,
+)
+from inference_endpoint.evaluation.cua_lite_service.cua_lite_service import (
     cua_lite,
     pins,
 )
@@ -220,7 +223,7 @@ def _run_dir(tmp_path):
 
 class TestRunnerChecks:
     def test_pins(self):
-        assert pins.CUA_LITE_COMMIT == "8aa3f03fbd2b5d72964f8d63fc0995f8d3a782ee"
+        assert pins.CUA_LITE_COMMIT == "ece0140034c1a359b02cd589dd7c1b37039e25b4"
         assert cua_lite.ENV_ID == "lite.osworld"
         assert MODEL in pins.MODELS
         assert pins.MODELS[MODEL].config_path.endswith("/lite.osworld.yaml")
@@ -832,3 +835,34 @@ def test_an_errored_episode_is_unscored_not_zero(tmp_path):
     eps = {e["task_id"]: e for e in cua_lite.read_episodes(tmp_path)}
     assert eps["t1"]["reward"] is None and "EnvDepsMissingError" in eps["t1"]["error"]
     assert eps["t2"]["reward"] == 1.0 and eps["t2"]["error"] is None
+
+
+class TestHuggingFaceToken:
+    """The optional Hugging Face token reaches the rollouts as HF_TOKEN only when
+    configured: ``--hf-token``, else HF_TOKEN in the service's environment."""
+
+    def _env(self, cfg, tmp_path):
+        return cua_lite.rollout_env(
+            cfg, {}, api_key=None, shim_state=tmp_path / "shimstate"
+        )
+
+    def test_not_passed_unless_configured(self, lite_cfg, tmp_path, monkeypatch):
+        cfg, _ = lite_cfg
+        monkeypatch.setenv("HF_TOKEN", "hf_from_env")
+        assert "HF_TOKEN" not in self._env(cfg, tmp_path)
+
+    def test_configured_token_is_passed(self, lite_cfg, tmp_path):
+        cfg, _ = lite_cfg
+        cfg = dataclasses.replace(cfg, hf_token="hf_configured")
+        assert self._env(cfg, tmp_path)["HF_TOKEN"] == "hf_configured"
+        assert "hf_configured" not in repr(cfg)
+
+    def test_flag_then_environment_then_none(self, monkeypatch):
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+        assert service_main.hf_token(None) is None
+        monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "hf_hub ")
+        assert service_main.hf_token(None) == "hf_hub"
+        monkeypatch.setenv("HF_TOKEN", "hf_env")
+        assert service_main.hf_token(None) == "hf_env"
+        assert service_main.hf_token("hf_flag") == "hf_flag"

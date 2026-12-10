@@ -52,6 +52,11 @@ class CuaLiteConfig:
     # re-run, whatever its reward.
     max_attempts: int = 3
     extra_env: dict[str, str] = field(default_factory=dict)
+    # Optional Hugging Face token for OSWorld's task-file downloads, passed to the
+    # rollouts as HF_TOKEN (``--hf-token``, else HF_TOKEN in the service's
+    # environment; credentials in the environment are otherwise not passed on).
+    # Kept out of repr so it never reaches a log.
+    hf_token: str | None = field(default=None, repr=False)
 
     @property
     def python(self) -> Path:

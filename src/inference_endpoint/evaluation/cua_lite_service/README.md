@@ -80,6 +80,15 @@ does not work in them; a task that needs it (`osworld_os_5812b315`; not in
 | `--hf-home`      | An `HF_HOME` for the rollouts (read offline; `lite.osworld` keeps its task assets in the checkout).                                                      |
 | `--work-root`    | A node-local directory for the desktops' runtime.                                                                                                        |
 
+Optional: a Hugging Face token for OSWorld's task files. Graders and task setup
+download them from Hugging Face, anonymously unless a token is given, and with
+many desktops starting at once anonymous downloads can hit Hugging Face's rate
+limit (HTTP 429), which fails the task before its first turn. Set `HF_TOKEN` (or
+`HUGGING_FACE_HUB_TOKEN`) in the service's environment, or pass `--hf-token`;
+the environment variable keeps the token out of the process list. The service
+hands it to CUA-Lite's rollouts on this host only; it never reaches a desktop or
+a log. Without a token the downloads stay anonymous.
+
 The node needs `enroot`, `nsenter`, `mksquashfs` and `slirp4netns`; no Docker
 daemon and no privileges. The desktops are unprivileged Enroot containers
 started by the `docker` shim in
