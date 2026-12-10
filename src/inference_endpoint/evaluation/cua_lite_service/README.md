@@ -176,7 +176,11 @@ has the config and the commands for both, server included.
    split evenly), each under `shards/shard-<i>/` with CUA-Lite's own log layout
    (`task/<id>/sample_00/` with `summary.json`, `trajectory.parquet` and the
    per-turn screenshots). A desktop that fails to start is retried by CUA-Lite
-   (3 attempts); an episode that ends in a terminal env error is reported
+   (3 attempts). A desktop gets `CAPSHIM_RUN_TIMEOUT` seconds to start
+   (default 180) and CUA-Lite waits 30 s longer for it
+   (`LITE_DOCKER_RUN_TIMEOUT_S`), so a desktop that misses its limit is stopped,
+   not left running with nobody to remove it; either can be set in the service's
+   environment. An episode that ends in a terminal env error is reported
    unscored, never as a zero. Cancelling the run stops every shard; after the
    run every desktop of the node is stopped (`reap.log`).
 4. **Result.** `osworld_results.json` and `trials.tsv`: every resolved episode

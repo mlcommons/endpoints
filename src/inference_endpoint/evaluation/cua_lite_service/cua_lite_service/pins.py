@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-CUA_LITE_COMMIT = "648f7809954553a2713a88151927a93223fa793a"
+CUA_LITE_COMMIT = "8aa3f03fbd2b5d72964f8d63fc0995f8d3a782ee"
 
 #: The ``lite.src_hash`` label of the image: CUA-Lite's env-source freshness hash
 #: of ``lite.osworld`` at ``CUA_LITE_COMMIT`` (``python -m
@@ -60,7 +60,7 @@ IMAGES: dict[str, ImagePin] = {
     # CUA-Lite publishes no arm64 image: built from CUA-Lite main 2af6926 (the published x86 image's source, same
     # lite.src_hash) with the x86 image's package versions, by docker/arm64/build_osworld_arm64.sh (docker/README.md).
     "aarch64": ImagePin(
-        docker_image_id="sha256:6eb22820f2dcbb6bc7155fb01c3cc641fce0433a843f7dfb0d8c83adeedef803",
+        docker_image_id="sha256:daaadca9f271247958d54ea05a57820ff10e443fe68feb307d4e766683e3be8a",
     ),
 }
 

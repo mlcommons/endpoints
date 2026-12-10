@@ -53,6 +53,13 @@ _POST_ACTION_DELAY = re.compile(r"^(\s*post_action_delay:\s*)(\S+)(.*)$", re.MUL
 # Environment variables a rollout process must not inherit: provider keys (the
 # env's optional LLM judge would call out with them), env-server routing and
 # proxies (the desktops and the server are on this cluster).
+#: How long the runtime's ``docker`` shim waits for a desktop to start
+#: (``CAPSHIM_RUN_TIMEOUT``), and how much longer CUA-Lite waits for that
+#: ``docker run`` (``LITE_DOCKER_RUN_TIMEOUT_S``). Either can be set in the
+#: service's environment or ``extra_env``.
+SHIM_RUN_TIMEOUT_S = 180
+DOCKER_RUN_SLACK_S = 30
+
 _DROP_ENV = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -412,10 +419,19 @@ def rollout_env(
         TOKENIZERS_PARALLELISM="false",
         OMP_NUM_THREADS="1",
         MKL_NUM_THREADS="1",
+        # The graders need no GPU. easyocr (compare_image_text) defaults to
+        # gpu=True and, seeing the GPUs the model server holds, wraps itself in
+        # DataParallel; its cross-GPU broadcast segfaulted rollout.py.
+        CUDA_VISIBLE_DEVICES="",
         NO_PROXY="127.0.0.1,localhost",
         no_proxy="127.0.0.1,localhost",
     )
     env.update(cfg.extra_env)
+    # CUA-Lite waits longer for ``docker run`` than the shim waits for the desktop,
+    # so the shim gives up first: it stops the desktop and says why, and a slow
+    # start is not abandoned while it completes.
+    shim_s = float(env.setdefault("CAPSHIM_RUN_TIMEOUT", str(SHIM_RUN_TIMEOUT_S)))
+    env.setdefault("LITE_DOCKER_RUN_TIMEOUT_S", f"{shim_s + DOCKER_RUN_SLACK_S:g}")
     if env_config is not None:
         env[CONFIG_ENV_VAR] = str(env_config)
     if api_key:

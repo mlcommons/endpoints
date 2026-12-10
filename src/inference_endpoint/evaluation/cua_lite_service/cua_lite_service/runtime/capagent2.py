@@ -42,7 +42,8 @@ import array, hashlib, json, os, shutil, signal, socket, subprocess, sys, thread
 
 BASE = os.environ.get('ARMGP_BASE', '/tmp/armgp')
 HERE = os.path.dirname(os.path.abspath(__file__))
-DATA = os.environ['ENROOT_DATA_PATH']
+DATA = os.environ.get('ENROOT_DATA_PATH', '')   # unused in the pyxis runtime
+PYXIS = os.environ.get('CUALITE_RUNTIME') == 'pyxis'
 
 
 def ctl_id(name):
@@ -97,6 +98,29 @@ def drop_overlay(name):
     return 'overlay dropped' + (' (upper left)' if os.path.exists(up) else '')
 
 
+def find_pyxis_init(tag):
+    """Host pid of a pyxis desktop's PID 1, or None. pyxis_init.py execs the image CMD at once, so its own cmdline
+    does not keep the tag; the `unshare --fork` that started it does, for the desktop's whole life: take its child."""
+    for d in os.listdir('/proc'):
+        if not d.isdigit():
+            continue
+        try:
+            cmd = open('/proc/%s/cmdline' % d, 'rb').read().split(b'\0')
+            if not cmd or not cmd[0].endswith(b'unshare') or tag.encode() not in cmd \
+                    or b'/armgp_ctl/pyxis_init.py' not in cmd:
+                continue
+            for kid in open('/proc/%s/task/%s/children' % (d, d)).read().split():
+                st = open('/proc/%s/status' % kid).read()
+                state = next((l.split()[1] for l in st.splitlines() if l.startswith('State:')), '')
+                nspid = next((l.split()[1:] for l in st.splitlines() if l.startswith('NSpid:')), [])
+                # the desktop's PID 1: alive and pid 1 in its own pid namespace (unshare can leave a zombie helper)
+                if state not in ('Z', 'X') and len(nspid) >= 2 and nspid[-1] == '1':
+                    return int(kid)
+        except OSError:
+            continue
+    return None
+
+
 def claim_rootfs(image, name, ctl):
     """Rename a ready pool rootfs to `name` (atomic claim through the marker file)."""
     pdir = os.path.join(BASE, 'pool', image)
@@ -147,6 +171,8 @@ class Container:
         self.started = None
 
     def start(self):
+        if PYXIS:
+            return self.start_pyxis()
         s = self.spec
         t0 = time.time()
         prefix = []
@@ -215,7 +241,88 @@ class Container:
         event(ev='start', name=self.name, how=how, claim_s=round(t_claim - t0, 3), init_s=round(t_init - t_claim, 3),
               total_s=round(self.started - t0, 3), agent_pid=os.getpid())
 
+    def start_pyxis(self):
+        """CUALITE_RUNTIME=pyxis: the desktop is a `srun --container-image` step of this job (the cluster's supported
+        container path, as the swebench service runs its containers), sharing the node's network: no network namespace,
+        no slirp4netns. pyxis_init.py, under unshare --pid --uts --ipc --mount, is its PID 1; liblite_portmap.so moves its
+        fixed ports and X display :1 to the slot the docker shim assigned (<ctl>/slot)."""
+        s = self.spec
+        t0 = time.time()
+        tag = ctl_id(self.name)
+        shutil.copy(os.path.join(HERE, 'pyxis_init.py'), os.path.join(self.ctl, 'pyxis_init.py'))
+        with open(os.path.join(self.ctl, 'hosts'), 'w') as f:
+            f.write('127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.1.1\t%s\n' % s['hostname'])
+        tmp = os.path.join(os.environ['CAP_PYXIS_TMP'], tag)
+        os.makedirs(tmp, exist_ok=True)
+        os.chmod(tmp, 0o1777)
+        mounts = [m for m in os.environ.get('CAP_PYXIS_MOUNTS', '').split(',') if m]
+        mounts += ['%s:/armgp_ctl' % self.ctl, '%s:/tmp' % tmp, '%s:/etc/hosts' % os.path.join(self.ctl, 'hosts')]
+        s['localtime'] = os.environ.get('CAP_PYXIS_LOCALTIME', '')
+        with open(os.path.join(self.ctl, 'spec.json'), 'w') as f:
+            json.dump(s, f, indent=1)
+        env = dict(s['env'])
+        argv = ['srun', '--overlap', '--jobid=%s' % os.environ['SLURM_JOB_ID'], '-N1', '-n1',
+                '--nodelist=%s' % os.environ['SLURMD_NODENAME'], '--job-name=lite-desktop',
+                '--container-image=%s' % os.environ['CAP_PYXIS_IMAGE'], '--container-writable', '--container-remap-root',
+                '--no-container-mount-home', '--container-mounts=' + ','.join(mounts),
+                '/usr/bin/env', '-i'] + ['%s=%s' % kv for kv in env.items()] + [
+                '/usr/bin/unshare', '--pid', '--uts', '--ipc', '--mount', '--fork', '--mount-proc',
+                s.get('launcher_python', '/usr/bin/python3'), '/armgp_ctl/pyxis_init.py', '/armgp_ctl/spec.json', tag]
+        senv = {k: v for k, v in os.environ.items() if not k.startswith('ENROOT_')}
+        self.enroot = subprocess.Popen(argv, env=senv, stdin=subprocess.DEVNULL,
+                                       stdout=open(os.path.join(self.ctl, 'enroot.log'), 'ab'), stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+        while True:                       # the host pid of the desktop's PID 1: tagged cmdline, innermost NSpid == 1
+            pid = find_pyxis_init(tag)
+            if pid:
+                break
+            if self.enroot.poll() is not None:
+                raise RuntimeError('srun exited rc=%s before init (see enroot.log/launcher.log)' % self.enroot.returncode)
+            if time.time() - t0 > 240:
+                raise RuntimeError('desktop init did not start within 240 s')
+            time.sleep(0.2)
+        # the `unshare` that forked PID 1 stays in the container's user namespace (root = this host uid); PID 1 itself
+        # moves into the nested one (uid 1000) when pyxis_init.py finishes, as with armgp_launcher.py
+        self.init_pid = pid
+        self.launcher_pid = int(next(l.split()[1] for l in open('/proc/%d/status' % pid).read().splitlines()
+                                     if l.startswith('PPid:')))
+        t_init = time.time()
+        lf = os.path.join(self.ctl, 'launcher.log')
+        while True:
+            try:
+                txt = open(lf).read()
+            except OSError:
+                txt = ''
+            if 'setup done' in txt:
+                break
+            if 'LAUNCH FAILED' in txt or self.enroot.poll() is not None:
+                raise RuntimeError('container launcher failed (see launcher.log)')
+            if time.time() - t0 > 240:
+                raise RuntimeError('container setup did not finish within 240 s')
+            time.sleep(0.05)
+        self.started = time.time()
+        log(self.ctl, 'started (pyxis) slot=%s init=%s in %.2fs' % (s.get('slot'), self.init_pid, self.started - t0))
+        event(ev='start', name=self.name, how='pyxis', claim_s=0.0, init_s=round(t_init - t0, 3),
+              total_s=round(self.started - t0, 3), agent_pid=os.getpid())
+
     def exec_argv(self, argv, workdir=None):
+        if PYXIS:                         # join the desktop's own namespaces only (it shares the node's net, cgroup)
+            ns = '/proc/%d/ns/' % self.init_pid
+            outer = ['nsenter', '--preserve-credentials']
+            # the container's user namespace (the unshare's), then the desktop's mount/uts/ipc/pid (PID 1's)
+            for path, flag in (('/proc/%d/ns/user' % self.launcher_pid, '--user'), (ns + 'mnt', '--mount'),
+                               (ns + 'uts', '--uts'), (ns + 'ipc', '--ipc'), (ns + 'pid', '--pid')):
+                try:
+                    same = os.stat(path).st_ino == os.stat('/proc/self/ns/' + path.rsplit('/', 1)[1]).st_ino
+                except OSError:
+                    same = False
+                if not same:
+                    outer.append('%s=%s' % (flag, path))
+            outer += ['--root=/proc/%d/root' % self.init_pid, '--wd=/proc/%d/cwd' % self.init_pid]
+            # then, as in the enroot runtime, PID 1's nested user namespace: the command runs as uid 1000 (`user`)
+            inner = ['/usr/bin/nsenter', '--user=/proc/1/ns/user', '--preserve-credentials', '--',
+                     '/usr/bin/env', '-i'] + ['%s=%s' % kv for kv in self.spec['env'].items()]
+            return outer + ['--'] + inner + list(argv)
         ns = '/proc/%d/ns/' % self.init_pid
         # enroot --root already maps this host uid to 0 in its user namespace (setgroups is denied there), so keep credentials
         outer = ['nsenter', '--preserve-credentials', '--user=/proc/%d/ns/user' % self.launcher_pid, '--mount=' + ns + 'mnt',
@@ -253,7 +360,10 @@ class Container:
                     log(self.ctl, 'pid %d did not exit within 20 s after SIGKILL' % proc.pid)
         t1 = time.time()
         src, how = os.path.join(DATA, self.name), 'absent'
-        if os.environ.get('CAP_ROOTFS') == 'image':
+        if PYXIS:
+            shutil.rmtree(os.path.join(os.environ.get('CAP_PYXIS_TMP', '/nonexistent'), ctl_id(self.name)), ignore_errors=True)
+            how = 'pyxis step (its rootfs goes with it)'
+        elif os.environ.get('CAP_ROOTFS') == 'image':
             how = 'image (nothing to delete)'
         elif os.environ.get('CAP_ROOTFS') == 'overlay':
             how = drop_overlay(self.name)

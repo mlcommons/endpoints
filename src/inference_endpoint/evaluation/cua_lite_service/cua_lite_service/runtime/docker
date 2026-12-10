@@ -11,8 +11,10 @@ containers on THIS node, one capagent.py per container (no ssh, no slots):
 Config: $CAPSHIM_CONF (JSON: images {tag: {image, id, config, tags, size, architecture}}, agent_dir, netns).
 Agent:  $CAPSHIM_AGENT (default capagent.py; capagent2.py adds the copy-on-write root filesystem, CAP_ROOTFS=overlay).
 Node:   $ARMGP_BASE (ctl dirs, pool, images), $ENROOT_DATA_PATH.  State: $ARMGP_SHIM_STATE (one JSON per container).
+run:    waits up to $CAPSHIM_RUN_TIMEOUT s (default 180) for the desktop to start; on that limit, or on SIGTERM/SIGINT,
+        it stops the agent, so a desktop nobody waits for any more does not come up later.
 """
-import hashlib, json, os, re, signal, subprocess, sys, time, uuid
+import fcntl, hashlib, json, os, re, signal, subprocess, sys, time, uuid
 
 CONF = json.load(open(os.environ['CAPSHIM_CONF']))
 BASE = os.environ['ARMGP_BASE']
@@ -40,6 +42,29 @@ def image_rec(ref):
         if r.get('id') in (ref, 'sha256:' + ref) or r.get('image') == ref:
             return r
     return None
+
+
+def claim_slot(ctl):
+    """Desktops that share the node's network (pyxis runtime): the lowest free slot 0..999, recorded in <ctl>/slot,
+    where liblite_portmap.so reads it. A slot is free when its claim is missing or its desktop's ctl dir is gone."""
+    d = os.path.join(BASE, 'slots')
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(BASE, 'slots.lock'), 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for s in range(1000):
+            p = os.path.join(d, str(s))
+            try:
+                owner = open(p).read().strip()
+            except OSError:
+                owner = None
+            if owner and os.path.isdir(owner):
+                continue
+            with open(p, 'w') as f:
+                f.write(ctl)
+            with open(os.path.join(ctl, 'slot'), 'w') as f:
+                f.write('%d\n' % s)
+            return s
+    err('capshim: no free desktop slot', 125)
 
 
 def state_of(name):
@@ -83,6 +108,9 @@ def cmd_run(a):
             'shm_size': '64m', 'docker_run_argv': sys.argv[1:], 'launcher_python': rec.get('launcher_python', '/usr/bin/python3')}
     ctl = os.path.join(BASE, 'ctr', ctl_id(name))
     os.makedirs(ctl, exist_ok=True)
+    if CONF.get('runtime') == 'pyxis':
+        spec['slot'] = claim_slot(ctl)
+        spec['runtime'] = 'pyxis'
     os.makedirs(os.path.join(BASE, 'specs'), exist_ok=True)
     sp = os.path.join(BASE, 'specs', ctl_id(name) + '.json')
     json.dump(spec, open(sp, 'w'), indent=1)
@@ -90,6 +118,18 @@ def cmd_run(a):
     t0 = time.time()
     p = subprocess.Popen([HOSTPY, '-I', os.path.join(AGENT_DIR, os.environ.get('CAPSHIM_AGENT', 'capagent.py')), 'run', sp], stdin=subprocess.DEVNULL,
                          stdout=open(outp, 'ab'), stderr=subprocess.STDOUT, start_new_session=True)
+
+    def stopped(signum, _frame):
+        # the caller gave up on this `docker run` (CUA-Lite sends SIGTERM when its own limit passes): a desktop left
+        # starting would come up after the caller's `docker rm -f` found nothing to remove, and nobody would remove it
+        try:
+            os.kill(p.pid, signal.SIGTERM)       # the agent stops whatever it started
+        except ProcessLookupError:
+            pass
+        err('docker run %s stopped by signal %d (capshim, %.1fs)' % (name, signum, time.time() - t0), 125)
+
+    signal.signal(signal.SIGTERM, stopped)
+    signal.signal(signal.SIGINT, stopped)
     timeout = float(os.environ.get('CAPSHIM_RUN_TIMEOUT', '180'))
     out = ''
     while time.time() - t0 < timeout:

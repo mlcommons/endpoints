@@ -168,7 +168,8 @@ the server generate exactly the recorded length instead.
 **Payload check (optional).** To confirm the client sends exactly what was
 recorded, replay a small subset against a stub server that logs every request,
 then compare the log with the trace (messages, images, tools, tool choice,
-output cap, per-session order and think times):
+output cap, per-session order and think times). The check turns salting off
+(`ENABLE_SALT=false`), since salt changes each session's system prompt:
 
 ```bash
 E=$EP/examples/12_Personal_Assistant_Agent_Example
@@ -183,7 +184,7 @@ for l in sys.stdin:
 python3 $E/convert_h_cua_perf.py --input check.trace.jsonl --output check.endpoints.jsonl
 python3 $E/recording_echo_server.py --port 12345 --out check.captured.jsonl &
 PERF_DATASET=$W/perf/check.endpoints.jsonl ENDPOINT_URL=http://127.0.0.1:12345 \
-TOKENIZER=$EP/tests/assets/tokenizers/char_chat REPORT_DIR=$W/perf/check CONCURRENCY=4 \
+TOKENIZER=$EP/tests/assets/tokenizers/char_chat REPORT_DIR=$W/perf/check CONCURRENCY=4 ENABLE_SALT=false \
   "$EP/.venv/bin/inference-endpoint" benchmark from-config -c $E/minimax_osworld.yaml --mode perf
 python3 $E/verify_payloads.py --trace check.trace.jsonl --captured check.captured.jsonl
 kill %1
@@ -258,16 +259,178 @@ If the server and the desktops share one node, keep them on separate CPUs, for
 example with `docker run --cpuset-cpus` and `taskset` for the service. The
 desktops start only after the performance phase, so they never affect it.
 
+## Official submission rules
+
+The YAML configuration gives submitters flexibility to configure the benchmark
+for their systems, but official submissions must follow the requirements below.
+All MLPerf Endpoint Benchmark rules apply in full. Where a requirement below is
+more specific to this benchmark, the more specific requirement takes precedence.
+
+### Sampling parameters and thinking effort
+
+Submitters must not modify the sampling parameters or the thinking effort.
+`temperature` and `top_p` are MiniMax's recommended values from the
+MiniMax-M3.1-Flash model card (the checkpoint's `generation_config.json`), and
+they must agree with it. The model card recommends no output cap, so
+`max_new_tokens` is set by this benchmark, and it is the same in both phases: it
+only stops a runaway generation. Every reply ends at EOS, and the model's
+thinking is never cut short by a lower cap. The values in `model_params` of
+`minimax_osworld.yaml` are authoritative, apply to every request of the
+performance phase and every agent turn of the OSWorld phase, and are repeated
+below for completeness:
+
+- `temperature: 1.0`
+- `top_p: 0.95`
+- `max_new_tokens: 32768`
+
+Both phases send these values explicitly, even though they equal the
+checkpoint's defaults, so the result does not depend on whether the server reads
+`generation_config.json`. Any sampling parameter not listed above, such as
+`top_k`, `min_p`, penalties, `seed` or `ignore_eos`, must be omitted. Submitters
+must not introduce additional sampling parameters.
+
+The thinking effort is left at the model's default. MiniMax-M3.1-Flash always
+thinks before it answers, and its chat template has one switch for how much,
+`reasoning_effort`, which must stay unset: neither phase may send
+`reasoning_effort` or any other `chat_template_kwargs`. The server must render
+the checkpoint's own `chat_template.jinja`, without a chat-template override.
+
+### Approved checkpoint and speculative-decoding head
+
+Under the MLPerf Endpoint Benchmark rules, submitters must use only the approved
+model checkpoint and speculative-decoding head listed below. New artifacts may
+be added to this list only after approval from the Personal Assistant Agent
+taskforce.
+
+Approved model checkpoint:
+
+- [MiniMaxAI/MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash/tree/ce7f4df87d2e05262f5775f373dac4772f134041)
+  (`ce7f4df87d2e05262f5775f373dac4772f134041`)
+
+The checkpoint ships quantized (MXFP8 weights, NVFP4 MoE experts) and includes
+its native DSpark speculative-decoding head (its `dspark/` subfolder,
+`DSparkMiniMaxDraftModel`, quantized the same way). That head is the only
+approved one. vLLM loads it when `--speculative-config` names
+`"method": "dspark"` and no draft model, as `serve_minimax_vllm.sh` does.
+
+Speculative decoding is optional. A submission that uses it must use the native
+DSpark head as the checkpoint ships it: not another draft model, not a retrained
+or re-quantized copy of the head, and no other speculative-decoding method. Its
+runtime settings may be tuned, for example `num_speculative_tokens`, the draft
+sampling and rejection methods, the draft attention backend and its KV-cache
+dtype.
+
+### Minimum run length
+
+The performance phase of an official run must meet all three of these
+requirements at once:
+
+1. **At least 40 minutes.** The performance window lasts 40 minutes or more
+   (`Duration` in `report.txt`, `duration_ns` in the performance results). The
+   window ends at the first trajectory to finish after the last one has started;
+   turns issued after that run outside it.
+2. **Whole passes of the dataset.** Every one of the 477 trajectories in
+   `h_cua_perf` is replayed the same number of times, at least once:
+   `agentic_inference.num_trajectories_to_issue` (`NUM_TRAJECTORIES`) is a
+   positive whole multiple of 477, so valid values are `477`, `954`, `1431`, and
+   so on.
+3. **At least one full trajectory per slot.** Every concurrency slot finishes at
+   least one full trajectory: `num_trajectories_to_issue` is at least the target
+   concurrency (`CONCURRENCY`, `settings.load_pattern.target_concurrency`).
+
+At low concurrency one pass meets all three. At higher concurrency the window of
+one pass ends sooner, and above 477 slots one pass cannot fill every slot: raise
+`num_trajectories_to_issue` by whole passes until all three hold. Each pass
+after the first replays the recorded sessions again under new conversation ids.
+
+Official runs must also set:
+
+- `agentic_inference.enable_salt: true` (`ENABLE_SALT`, on by default in
+  `minimax_osworld.yaml`), so that a repeated session is not served from the
+  server's prefix cache. Salt markers around the system prompt make every
+  session unique. The replay then differs from the recorded trace in the system
+  prompt only, which is accepted.
+- `agentic_inference.stop_issuing_on_first_user_complete: false`, so every
+  started trajectory runs to its end.
+
+### Inline accuracy
+
+The performance phase replays recorded requests and the model writes its own
+replies, so the replies show whether the served model behaves like the
+reference: which tool each reply calls, and how long the replies are. An
+official run must pass both checks below. Each reference is five runs of one
+full pass with `serve_minimax_vllm.sh` as this README runs it.
+
+#### Tool-call match (temporary)
+
+Each replayed turn's reply is compared with the recorded reply to the same turn
+(the assistant message that the trace's next turn appends), on the first tool
+call of each:
+
+1. **The tool must match**, among the 10 tools the trace declares:
+   `update_plan`, `shell`, `poll_execution`, `send_execution_input`,
+   `terminate_execution`, `read_file`, `write_file`, `search_replace`,
+   `document_ocr` and `answer`.
+2. **For `shell`, the command's category must match too.** The command is split
+   into its pieces (on `&&`, `||`, `;`, `|` and line breaks, after any leading
+   `cd`), and each piece is named by its first word (skipping `timeout`,
+   `nohup`, `env`, `exec` and `VAR=...`). The command takes the first of these
+   categories that any of its pieces falls in:
+   1. GUI input (click, key, text, scroll, drag);
+   2. application launch (code, soffice, vlc, google-chrome, ...);
+   3. window management (focus, wmctrl, xdotool);
+   4. Python;
+   5. system (pip, gsettings, kill, git, curl, ...);
+   6. file write (cp, mv, rm, sed, tar, a `>` redirection, ...);
+   7. file read (ls, cat, grep, find, echo, ...);
+   8. GUI observation (screenshot, zoom, show);
+   9. wait (sleep), when that is all the command does;
+   10. other.
+
+The score is the share of matching turns. A turn is not scored when its recorded
+reply cannot be read off the trace (the last turn of each session, and a turn
+whose next turn starts over after a context reset) or calls a tool outside the
+10: 17,662 of the 18,224 turns of a pass are scored. An official run must score
+at least 99% of the reference mean:
+
+| Metric                         | Requirement (reference) |
+| ------------------------------ | ----------------------- |
+| Tool-call match (tool + shell) | `>= 60.62%` (`61.23%`)  |
+
+The reference runs scored 60.45%, 61.56%, 61.63%, 61.13% and 61.37%. This bar is
+a temporary decision and may change.
+
+#### Output length
+
+The per-turn mean output length (OSL) of an official run must lie within 10% of
+the reference mean:
+
+| Metric             | Requirement (reference)        |
+| ------------------ | ------------------------------ |
+| OSL per-turn mean¹ | `715.8-874.9` tokens (`795.3`) |
+
+The reference runs measured 805.0, 791.6, 773.5, 803.6 and 802.9 tokens.
+
+¹ The line `OSL per-turn mean (accuracy, all turns)` in `report.txt`, the same
+value as `output_sequence_lengths_full_run.output_sequence_lengths.avg` in the
+performance results. It counts every turn of the run, not only the performance
+window, with the checkpoint's tokenizer (`TOKENIZER`) on the default client
+basis: do not switch the run to `--token-count-source server`, whose count
+differs. The windowed `output_sequence_lengths.avg` depends on the concurrency
+and must not be used. A run is not valid for this check when `report.txt` marks
+the line `PARTIAL` or the run incomplete, or prints no value.
+
 ## Settings and results
 
 The performance phase sends temperature 1.0 and top_p 0.95 (`model_params`; the
 trace records no sampling) and 32768 max tokens; the model's own replies set the
-output lengths. Salting is off (it would rewrite the recorded system prompt),
-and so is client-side input-length counting (it would count base64 screenshots
-as text): read prompt tokens and prefix-cache hits from the server's `/metrics`.
-On every turn the OSWorld agent sends:
+output lengths. Salting is on (see the minimum run length rules), and
+client-side input-length counting is off (it would count base64 screenshots as
+text): read prompt tokens and prefix-cache hits from the server's `/metrics`. On
+every turn the OSWorld agent sends:
 
-- temperature 1.0, top_p 0.95 and 8192 max tokens;
+- temperature 1.0, top_p 0.95 and 32768 max tokens (`model_params`, as in the
+  performance phase; CUA-Lite's own MiniMax-M3.1 recipe says 8192);
 - up to 100 steps per task (`OSWORLD_MAX_TURNS`; CUA-Lite's own `lite.osworld`
   recipe says 30).
 
