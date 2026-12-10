@@ -127,6 +127,8 @@ class Pareto:
                 declaration (§9.1, Offline point present). When an `elected` declaration
                 sits off the C_max point (§9.1, Offline point present). When a dedicated
                 Offline run lacks exactly one C_max point (§9.1, Offline ordering).
+                When points disagree on `model_name` (§8.5, Curve Consistency;
+                §8.3, Measurement Point).
         """
         if not self.points:
             raise ValueError("a pareto needs at least one measurement point")
@@ -140,6 +142,13 @@ class Pareto:
                 "a pareto's points must declare one integer "
                 "max_supported_concurrency (Endpoints Policy §8.3; §9.1, "
                 "Max concurrency declared)"
+            )
+        model_name = self.points[0].model_name
+        if any(point.model_name != model_name for point in self.points):
+            raise ValueError(
+                "every point of one pareto must declare the same model_name "
+                "(Endpoints Policy §8.5, Curve Consistency; "
+                "§8.3, Measurement Point)"
             )
         declared, elected, dedicated = self._offline_partition()
         if len(declared) > 1:
@@ -299,7 +308,7 @@ class Pareto:
         return _seed_runtime_mismatch_points(self)
 
     def _model_name(self) -> str | None:
-        """The first `model_name` the pareto's points declare."""
+        """The shared `model_name` declared by the pareto's points, if any."""
         return next((p.model_name for p in self.points if p.model_name), None)
 
     def point_count(self) -> int:

@@ -40,12 +40,17 @@ import yaml
 from inference_endpoint.config.strict_yaml import StrictLoader
 from inference_endpoint.validation.regions import RegionKind, Regions
 from inference_endpoint.validation.sentinels import MISSING
+from inference_endpoint.validation.structure import LoadedLayout, capture_layout
 
 if TYPE_CHECKING:  # circular-avoidance
     from inference_endpoint.validation.catalog import Catalog
 
 _MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 _POINT_DIR_PATTERN = re.compile(r"r(\d+)")
+
+# A direct system can retain its implementation and documentation beside its
+# models. These directories are shared artifacts, not model submissions.
+_DIRECT_SYSTEM_SHARED_DIRECTORIES = frozenset({"docs", "src"})
 
 # Each `<system, model>` tuple's artifact bytes: the per-file cap times a
 # generous fan-out (32 points x 7 artifacts). One upload's pool siblings spend
@@ -155,6 +160,12 @@ class Node:
             node holds it when the submission was built with one. (Default: None)
         regions (Regions | None): The `regions` namespace `scopes()` exposes. Each pareto
             node latches its own. (Default: None)
+        refusals (tuple[str, ...]): Why this node's own level cannot be judged:
+            entries its directory listing refused, or a loader refusal of the
+            subtree. A refused subtree is reported per submission instead of
+            aborting the whole input. (Default: ())
+        layout (LoadedLayout | None): The root's captured directory and shared-path
+            evidence. (Default: None)
     """
 
     registry: ClassVar[
@@ -170,6 +181,8 @@ class Node:
     )
     ruleset: Catalog | None = field(default=None, repr=False)
     regions: Regions | None = field(default=None, repr=False)
+    refusals: tuple[str, ...] = field(default=(), repr=False)
+    layout: LoadedLayout | None = field(default=None, repr=False)
 
     def __init_subclass__(cls, kind: RuleScopes, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -182,11 +195,26 @@ class Node:
         return super().__new__(cls)
 
     def __post_init__(self) -> None:
+        if (
+            self.kind is RuleScopes.SUBMISSION
+            and self.parent is None
+            and not _has_pool_shape(self.dir)
+        ):
+            # A single-system upload's root is only a wrapper. Its synthesized
+            # system child owns and reads their shared directory's artifacts.
+            return
         budget = self._artifact_budget()
-        for name in FILE_TO_KEY_MAP:
-            value, error = _read_artifact(self.dir, name, budget)
-            if value is not MISSING:
-                self.artifacts[name] = (value, error)
+        try:
+            for name in FILE_TO_KEY_MAP:
+                value, error = _read_artifact(self.dir, name, budget)
+                if value is not MISSING:
+                    self.artifacts[name] = (value, error)
+        except _ArtifactBudgetExceeded as exc:
+            if self.kind is not RuleScopes.PARETO or not getattr(
+                self.root(), "_local_budget_refusals", False
+            ):
+                raise
+            self.refusals = (str(exc),)
 
     def root(self) -> Node:
         """The tree's root node. It carries the `ruleset` namespace (see `regions`)."""
@@ -290,11 +318,11 @@ class SubmissionNode(Node, kind=RuleScopes.SUBMISSION):
         ruleset: Catalog | None = None,
         regions: Regions | None = None,
     ) -> Node:
-        """The `submission` node for `root`, with `results/<system>/<model>/r<N>` below.
+        """The `submission` node for `root`: a pool or one `<system>` directory.
 
         Args:
-            root (Path): The upload root. `submission/acme` -> that submission's
-                tree.
+            root (Path): The input directory: a pool root (every `<system>`
+                below its `results/`) or one §8.3 `<system>` directory.
             ruleset (Catalog | None): The `ruleset` root of `Ref.resolve`: a
                 `Catalog`, or `None` for no `ruleset` root. (Default: None)
             regions (Regions | None): The `regions` root of `Ref.resolve`: a
@@ -307,9 +335,23 @@ class SubmissionNode(Node, kind=RuleScopes.SUBMISSION):
                 message names which and the path (a load problem, not a report).
             ValueError: When `root` is a symlink (artifact reads are
                 fd-anchored and refuse symlinked directories: one clear refusal
-                here instead of per-artifact `ELOOP` parse errors), or when the
-                artifact tree exceeds its scope owner's byte budget.
+                here instead of per-artifact `ELOOP` parse errors), or when one
+                submission tuple exceeds its artifact byte budget.
         """
+        return cls._from_directory(
+            root, ruleset=ruleset, regions=regions, local_budget_refusals=False
+        )
+
+    @classmethod
+    def _from_directory(
+        cls,
+        root: Path,
+        ruleset: Catalog | None = None,
+        regions: Regions | None = None,
+        *,
+        local_budget_refusals: bool,
+    ) -> Node:
+        """Walk `root`, optionally recording a tuple's budget exhaustion locally."""
         if not root.exists():
             raise NotADirectoryError(f"the submission directory {root} does not exist")
         if not root.is_dir():
@@ -322,7 +364,13 @@ class SubmissionNode(Node, kind=RuleScopes.SUBMISSION):
         submission = cls(
             RuleScopes.SUBMISSION, root, None, ruleset=ruleset, regions=regions
         )
-        submission.children = _walk(submission, RuleScopes.SYSTEM, root / "results")
+        object.__setattr__(submission, "_local_budget_refusals", local_budget_refusals)
+        submission.children, submission_shaped = _submission_children(
+            submission, root, local_budget_refusals=local_budget_refusals
+        )
+        object.__setattr__(
+            submission, "layout", capture_layout(submission, root, submission_shaped)
+        )
         return submission
 
 
@@ -341,7 +389,31 @@ class PointNode(Node, kind=RuleScopes.POINT):
 _BRANCH = {RuleScopes.SYSTEM: RuleScopes.PARETO, RuleScopes.PARETO: RuleScopes.POINT}
 
 
-def _walk(parent: Node, kind: RuleScopes, where: Path) -> tuple[Node, ...]:
+def _has_pool_shape(root: Path) -> bool:
+    """Whether a direct-system input has a `results/` pool directory.
+
+    An `r<N>` directory directly below `results` identifies a model named
+    `results`, not a pool directory. Symlinks never select the pool walk.
+    """
+    results = root / "results"
+    if results.is_symlink() or not results.is_dir():
+        return False
+    return not any(
+        not entry.is_symlink()
+        and entry.is_dir()
+        and _POINT_DIR_PATTERN.fullmatch(entry.name)
+        for entry in results.iterdir()
+    )
+
+
+def _walk(
+    parent: Node,
+    kind: RuleScopes,
+    where: Path,
+    *,
+    local_budget_refusals: bool,
+    ignored_names: frozenset[str] | None = None,
+) -> tuple[Node, ...]:
     """`parent`'s children of `kind` below `where`, each with their own subtree.
 
     Points are `r<N>` directories; other kinds take every directory that
@@ -353,45 +425,129 @@ def _walk(parent: Node, kind: RuleScopes, where: Path) -> tuple[Node, ...]:
     outside the upload. Plain files with other names stay ignored: uploads
     carry them.
 
+    Refusals that cannot name one model belong to `parent`. At a system/model
+    boundary, a bad model directory instead becomes a refused Pareto node beside
+    its healthy siblings.
+
     Args:
         parent (Node): The node whose children are walked.
         kind (RuleScopes): Which child kind to take.
         where (Path): The directory the children are listed under.
+        local_budget_refusals (bool): Whether a pareto's budget exhaustion becomes
+            a refusal on that pareto instead of escaping the walk.
+        ignored_names (frozenset[str] | None): Child names excluded from discovery
+            before filesystem probes. Direct-system shared folders use this.
+            (Default: None)
     Returns:
         tuple[Node, ...]: The children of `kind`, sorted by name, each with their
             own subtree below it.
-    Raises:
-        ValueError: When `where` holds an entry no kind can take.
     """
     children = []
     unreachable: list[str] = []
     for entry in sorted(
         where.iterdir() if where.is_dir() else [], key=lambda p: p.name
     ):
+        if ignored_names is not None and entry.name in ignored_names:
+            continue
         point_named = _POINT_DIR_PATTERN.fullmatch(entry.name) is not None
-        if not entry.is_dir():
-            if kind == RuleScopes.POINT and point_named:
-                unreachable.append(f"{entry.name} (a point is a directory)")
-            continue
+        reason: str | None = None
         if entry.is_symlink():
-            unreachable.append(f"{entry.name} (a symlinked directory)")
+            reason = f"{entry.name} (a symlinked directory)"
+        elif not entry.is_dir():
+            if kind == RuleScopes.POINT and point_named:
+                reason = f"{entry.name} (a point is a directory)"
+        elif kind == RuleScopes.POINT and not point_named:
+            reason = f"{entry.name} (not an `r<N>` point directory)"
+        elif not _inside(parent.dir, entry):
+            reason = f"{entry.name} (resolves outside the upload)"
+        if reason is not None:
+            if parent.kind == RuleScopes.SYSTEM and kind == RuleScopes.PARETO:
+                node = Node(kind, entry, parent)
+                node.refusals = (f"{where} holds entries no check can reach: {reason}",)
+                children.append(node)
+            else:
+                unreachable.append(reason)
             continue
-        if kind == RuleScopes.POINT and not point_named:
-            unreachable.append(f"{entry.name} (not an `r<N>` point directory)")
-            continue
-        if not _inside(parent.dir, entry):
-            unreachable.append(f"{entry.name} (resolves outside the upload)")
+        if reason is None and not entry.is_dir():
             continue
         node = Node(kind, entry, parent)
         below = _BRANCH.get(kind)
-        if below:
-            node.children = _walk(node, below, entry)
+        if below and not node.refusals:
+            try:
+                node.children = _walk(
+                    node,
+                    below,
+                    entry,
+                    local_budget_refusals=local_budget_refusals,
+                )
+            except _ArtifactBudgetExceeded as exc:
+                if kind is not RuleScopes.PARETO or not local_budget_refusals:
+                    raise
+                node.children = ()
+                node.refusals = (str(exc),)
+            except OSError as error:
+                if kind not in (RuleScopes.SYSTEM, RuleScopes.PARETO):
+                    raise
+                node.children = ()
+                node.refusals = (
+                    *node.refusals,
+                    f"{entry} cannot be inspected: {error.strerror or str(error)}",
+                )
         children.append(node)
     if unreachable:
-        raise ValueError(
-            f"{where} holds entries no check can reach: {', '.join(unreachable)}"
+        # The listing belongs to `parent`: its own scope cannot be judged, and
+        # `Submission.from_directory` reports the refusal per submission below
+        # it. A pool-level listing (whose `parent` is the root) stays a
+        # whole-input refusal.
+        parent.refusals = (
+            f"{where} holds entries no check can reach: {', '.join(unreachable)}",
         )
     return tuple(children)
+
+
+def _submission_children(
+    submission: Node, root: Path, *, local_budget_refusals: bool
+) -> tuple[tuple[Node, ...], bool]:
+    """The `submission` node's children: a pool's systems, or one system node.
+
+    Two inputs are accepted: a pool root, every `<system>` directory below its
+    `results/`; and one `<system>` directory, whose models and
+    `system_power.json` sit directly below it. A synthesized `system` node
+    reads the same files the pool walk would for the second form.
+
+    Args:
+        submission (Node): The root node the children hang from.
+        root (Path): The input directory.
+        local_budget_refusals (bool): Whether a pareto's budget exhaustion becomes
+            a local refusal.
+    Returns:
+        tuple[tuple[Node, ...], bool]: The sorted `system` children and whether the
+            input had the `results/` pool-root shape.
+    """
+    results = root / "results"
+    if _has_pool_shape(root):
+        return (
+            _walk(
+                submission,
+                RuleScopes.SYSTEM,
+                results,
+                local_budget_refusals=local_budget_refusals,
+            ),
+            True,
+        )
+    system = Node(RuleScopes.SYSTEM, root, submission)
+    system.children = _walk(
+        system,
+        RuleScopes.PARETO,
+        root,
+        local_budget_refusals=local_budget_refusals,
+        ignored_names=_DIRECT_SYSTEM_SHARED_DIRECTORIES,
+    )
+    # The wrapper root and the system node share one directory here: the
+    # mapped artifacts in it (`system_power.json` and the like) are the
+    # system's. Keep the wrapper's submission scope empty.
+    submission.artifacts.clear()
+    return (system,), False
 
 
 class _ArtifactBudgetExceeded(ValueError):

@@ -416,3 +416,145 @@ class TestReportLines:
         assert "OK hold_check [fail] " in out
         assert "1 eq 1" in out
         assert "[Upload Rules > Holds]" not in out
+
+
+class TestSubmissionVerdicts:
+    """The per-submission verdict block and the pool roll-up."""
+
+    @pytest.mark.unit
+    def test_a_held_upload_reports_one_accepted_submission(self, tmp_path, capsys):
+        cohort = write_cohort(tmp_path / "cohort", point=HOLD_CHECK)
+        assert main([str(cohort), str(_upload(tmp_path))]) == 0
+        out = capsys.readouterr().out
+        assert "submission sys/model: accepted" in out
+        assert "1 submission(s): 1 accepted, 0 rejected, 0 refused" in out
+
+    @pytest.mark.unit
+    def test_a_blocking_finding_rejects_its_submission(self, tmp_path, capsys):
+        cohort = write_cohort(tmp_path / "cohort", point=FAIL_CHECK)
+        assert main([str(cohort), str(_upload(tmp_path))]) == 1
+        out = capsys.readouterr().out
+        assert "submission sys/model: rejected (1 failing, 1 blocking)" in out
+        assert "1 submission(s): 0 accepted, 1 rejected, 0 refused" in out
+
+    @pytest.mark.unit
+    def test_a_refused_pair_keeps_its_siblings_findings_and_verdict(
+        self, tmp_path, capsys
+    ):
+        root = tmp_path / "upload"
+        write_upload(
+            root,
+            {
+                ("sys", "model"): [Run(concurrency=16)],
+                ("sys", "bad-model"): [
+                    Run(concurrency=16, c_min_override=16),
+                    Run(concurrency=32, c_min_override=None),
+                ],
+            },
+        )
+        cohort = write_cohort(tmp_path / "cohort", point=HOLD_CHECK)
+        assert main([str(cohort), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert "submission sys/model: accepted" in out
+        assert "submission sys/bad-model: refused (" in out
+        assert "2 submission(s): 1 accepted, 0 rejected, 1 refused" in out
+
+    @pytest.mark.unit
+    def test_an_all_refused_pool_reports_the_refusal_and_the_roll_up(
+        self, tmp_path, capsys
+    ):
+        root = tmp_path / "upload"
+        write_upload(
+            root,
+            {
+                ("sys", "bad-model"): [
+                    Run(concurrency=16, c_min_override=16),
+                    Run(concurrency=32, c_min_override=None),
+                ],
+            },
+        )
+        cohort = write_cohort(tmp_path / "cohort", point=HOLD_CHECK)
+        assert main([str(cohort), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert "submission sys/bad-model: refused (" in out
+        assert "1 submission(s): 0 accepted, 0 rejected, 1 refused" in out
+
+    @pytest.mark.unit
+    def test_a_broken_artifact_refuses_only_its_own_submission(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        write_upload(
+            root,
+            {
+                ("sys", "model"): [Run(concurrency=16)],
+                ("sys", "bad-model"): [Run(concurrency=16)],
+            },
+        )
+        (
+            root / "results" / "sys" / "bad-model" / "r16" / "result_summary.json"
+        ).write_text("{", encoding="utf-8")
+        cohort = write_cohort(tmp_path / "cohort", point=HOLD_CHECK)
+        assert main([str(cohort), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert "submission sys/model: accepted" in out
+        assert "submission sys/bad-model: refused (" in out
+        assert "2 submission(s): 1 accepted, 0 rejected, 1 refused" in out
+
+    @pytest.mark.unit
+    def test_a_declared_value_fault_refuses_only_its_own_submission(
+        self, tmp_path, capsys
+    ):
+        refs = "point:\n  config:\n    dataset: { type: str }\n"
+        root = tmp_path / "upload"
+        write_upload(
+            root,
+            {
+                ("sys", "model"): [Run(concurrency=16)],
+                ("sys", "bad-model"): [
+                    Run(concurrency=16, config_extra={"dataset": 123})
+                ],
+            },
+        )
+        cohort = write_cohort(tmp_path / "cohort", refs=refs, point=HOLD_CHECK)
+        assert main([str(cohort), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert "submission sys/model: accepted" in out
+        assert "submission sys/bad-model: refused (" in out
+
+    @pytest.mark.unit
+    def test_a_system_level_artifact_fault_refuses_every_tuple_below(
+        self, tmp_path, capsys
+    ):
+        root = tmp_path / "upload"
+        write_upload(
+            root,
+            {
+                ("sys", "model"): [Run(concurrency=16)],
+                ("sys", "other-model"): [Run(concurrency=16)],
+                ("other", "model"): [Run(concurrency=16)],
+            },
+        )
+        (root / "results" / "sys" / "system_power.json").write_text(
+            "{", encoding="utf-8"
+        )
+        cohort = write_cohort(tmp_path / "cohort", point=HOLD_CHECK)
+        assert main([str(cohort), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert "submission other/model: accepted" in out
+        assert "submission sys/model: refused (" in out
+        assert "submission sys/other-model: refused (" in out
+        assert "3 submission(s): 1 accepted, 0 rejected, 2 refused" in out
+
+
+class TestRefusalWithoutASubmission:
+    """A system directory with no models still has its own refusal record."""
+
+    @pytest.mark.unit
+    def test_an_empty_system_directory_is_refused_at_exit_one(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        (root / "results" / "sys").mkdir(parents=True)
+        cohort = write_cohort(tmp_path / "cohort", point=HOLD_CHECK)
+        assert main([str(cohort), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert "submission sys: refused (" in out
+        assert "submission .: refused" not in out
+        assert "1 submission(s): 0 accepted, 0 rejected, 1 refused" in out

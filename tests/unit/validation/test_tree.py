@@ -25,12 +25,14 @@ import json
 import os
 
 import pytest
+
 from inference_endpoint.validation.operations import Absent, Predicate
 from inference_endpoint.validation.point import Point
 from inference_endpoint.validation.ranges import Interval
 from inference_endpoint.validation.refs import Ref
 from inference_endpoint.validation.regions import Regions
 from inference_endpoint.validation.sentinels import MISSING
+from inference_endpoint.validation.submission import Submission
 from inference_endpoint.validation.tree import (
     Node,
     ParetoNode,
@@ -92,32 +94,94 @@ class TestWalk:
     def test_a_directory_that_is_not_a_point_is_refused(self, tmp_path):
         _, root = _tree(tmp_path)
         (root / "results" / "sys" / "model" / "notes").mkdir()
-        with pytest.raises(
-            ValueError, match=r"no check can reach: notes \(not an `r<N>` point"
-        ):
-            SubmissionNode.from_directory(root)
+
+        walked = SubmissionNode.from_directory(root)
+        pareto = walked.children[0].children[0]
+
+        assert "notes (not an `r<N>` point directory)" in pareto.refusals[0]
+        assert [point.dir.name for point in pareto.children] == ["r16", "r8"]
 
     @pytest.mark.unit
     def test_a_point_named_file_is_refused(self, tmp_path):
         _, root = _tree(tmp_path)
-        (root / "results" / "sys" / "model" / "r32").write_text("{}", encoding="utf-8")
-        with pytest.raises(
-            ValueError, match=r"no check can reach: r32 \(a point is a directory\)"
-        ):
-            SubmissionNode.from_directory(root)
+        model = root / "results" / "sys" / "model"
+        (model / "r32").write_text("{}", encoding="utf-8")
+
+        walked = SubmissionNode.from_directory(root)
+        pareto = walked.children[0].children[0]
+
+        assert "r32 (a point is a directory)" in pareto.refusals[0]
+        assert [point.dir.name for point in pareto.children] == ["r16", "r8"]
 
     @pytest.mark.unit
     def test_a_symlinked_directory_is_refused_not_skipped(self, tmp_path):
         _, root = _tree(tmp_path)
         outside = tmp_path / "outside"
         outside.mkdir()
-        (root / "results" / "sys" / "model" / "r99").symlink_to(
-            outside, target_is_directory=True
-        )
-        with pytest.raises(
-            ValueError, match=r"no check can reach: r99 \(a symlinked directory\)"
-        ):
-            SubmissionNode.from_directory(root)
+        model = root / "results" / "sys" / "model"
+        (model / "r99").symlink_to(outside, target_is_directory=True)
+
+        walked = SubmissionNode.from_directory(root)
+        pareto = walked.children[0].children[0]
+
+        assert "r99 (a symlinked directory)" in pareto.refusals[0]
+        assert [point.dir.name for point in pareto.children] == ["r16", "r8"]
+
+    @pytest.mark.unit
+    def test_direct_system_ignores_shared_layout_directories(self, tmp_path):
+        system = tmp_path / "system"
+        point = system / "model" / "r16"
+        point.mkdir(parents=True)
+        _write(point / "point.yaml", {"concurrency": 16})
+        _write(point / "system_desc.json", {"max_supported_concurrency": 64})
+        _write(point / "result_summary.json", {"system_tps": 1.0})
+        (system / "docs").mkdir()
+        (system / "src" / "impl").mkdir(parents=True)
+
+        loaded = Submission.from_directory(system)
+
+        assert [pareto.node.dir.name for pareto in loaded.paretos] == ["model"]
+        assert loaded.refused == ()
+        assert loaded.tree.layout is not None
+        assert loaded.tree.layout.is_submission_root is False
+
+    @pytest.mark.unit
+    def test_direct_system_allows_a_model_named_results(self, tmp_path):
+        system = tmp_path / "system"
+        for model, concurrency in (("results", 16), ("other", 32)):
+            point = system / model / f"r{concurrency}"
+            point.mkdir(parents=True)
+            _write(point / "point.yaml", {"concurrency": concurrency})
+            _write(point / "system_desc.json", {"max_supported_concurrency": 64})
+            _write(point / "result_summary.json", {"system_tps": 1.0})
+
+        loaded = Submission.from_directory(system)
+
+        assert [pareto.node.dir.name for pareto in loaded.paretos] == [
+            "other",
+            "results",
+        ]
+        assert loaded.refused == ()
+        assert all(pareto.input_shape() == "system" for pareto in loaded.paretos)
+
+    @pytest.mark.unit
+    def test_a_plain_r_numbered_file_does_not_select_a_system(self, tmp_path):
+        pool = tmp_path / "upload"
+        point = pool / "results" / "sys" / "model" / "r32"
+        point.mkdir(parents=True)
+        _write(point / "point.yaml", {"concurrency": 32})
+        _write(point / "system_desc.json", {"max_supported_concurrency": 64})
+        _write(point / "result_summary.json", {"system_tps": 1.0})
+        (pool / "results" / "r16").write_text("not a run", encoding="utf-8")
+
+        loaded = Submission.from_directory(pool)
+
+        assert len(loaded.paretos) == 1
+        pareto = loaded.paretos[0]
+        assert pareto.node is not None
+        assert pareto.node.dir == point.parent
+        assert loaded.refused == ()
+        assert pareto.input_shape() == "submission"
 
     @pytest.mark.unit
     def test_a_stray_file_beside_the_points_is_ignored(self, tmp_path):
@@ -144,6 +208,22 @@ class TestWalk:
         path.write_text("{}\n", encoding="utf-8")
         with pytest.raises(NotADirectoryError, match="is not a directory"):
             SubmissionNode.from_directory(path)
+
+    @pytest.mark.unit
+    def test_a_system_directory_is_a_valid_root(self, tmp_path):
+        root = tmp_path / "sys"
+        point = root / "model_a" / "r16"
+        point.mkdir(parents=True)
+        (root / "system_power.json").write_text(
+            '{"system_tps": 5400.0}', encoding="utf-8"
+        )
+
+        walked = SubmissionNode.from_directory(root)
+        system = walked.children[0]
+
+        assert system.kind is RuleScopes.SYSTEM
+        assert system.scopes()["system"]["system_power"] == {"system_tps": 5400.0}
+        assert walked.scopes()["submission"] == {}
 
 
 class TestRead:
@@ -454,6 +534,25 @@ class TestLoadBoundaries:
         link.symlink_to(real)
         with pytest.raises(ValueError, match="is a symlink"):
             SubmissionNode.from_directory(link)
+
+    @pytest.mark.unit
+    def test_a_local_budget_failure_preserves_siblings(self, tmp_path, monkeypatch):
+        root = tmp_path / "upload"
+        bad = root / "results" / "sys" / "bad" / "r16"
+        bad.mkdir(parents=True)
+        _write(bad.parent / "system_desc.json", {"max_supported_concurrency": 16})
+        good = root / "results" / "sys" / "good" / "r16"
+        good.mkdir(parents=True)
+        _write(good / "point.yaml", {"concurrency": 16})
+        monkeypatch.setattr("inference_endpoint.validation.tree._MAX_TREE_BYTES", 32)
+
+        walked = SubmissionNode._from_directory(root, local_budget_refusals=True)
+        bad, good = walked.children[0].children
+
+        assert len(bad.refusals) == 1
+        assert "tree budget" in bad.refusals[0]
+        assert good.refusals == ()
+        assert [point.dir.name for point in good.children] == ["r16"]
 
     @pytest.mark.unit
     def test_the_tree_artifact_budget_refuses_a_bloated_upload(

@@ -21,17 +21,19 @@ renderer that joins `fix` tips where the catalog declares one). `needs`
 gating suppresses only that check's rows.
 """
 
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 from inference_endpoint.validation.check import Check, Cohort
+from inference_endpoint.validation.compare import Verdict
 from inference_endpoint.validation.pareto import Pareto
 from inference_endpoint.validation.point import Point
-from inference_endpoint.validation.runner import CheckRun, Finding
+from inference_endpoint.validation.runner import CheckRun, Finding, submission_verdicts
 from inference_endpoint.validation.sentinels import MISSING
-from inference_endpoint.validation.submission import Submission
+from inference_endpoint.validation.submission import RefusedSubmission, Submission
 from inference_endpoint.validation.tree import SubmissionNode
 from submission_helpers import (
     OMITTED,
@@ -217,14 +219,21 @@ class TestWhenGateAbsentStates:
         assert findings[0].verdict == findings[1].verdict
 
     @pytest.mark.unit
-    def test_a_when_row_over_an_absent_required_fact_refuses_loud(self, tmp_path):
+    def test_a_when_row_over_an_absent_required_fact_refuses_locally(self, tmp_path):
         cohort = _declared_cohort(tmp_path, pareto=REQUIRED_WHEN)
-        with pytest.raises(
-            ValueError,
-            match=r"`when` row cannot be evaluated.*required fact "
-            r"pareto\.system_desc\.max_supported_concurrency is absent from the upload",
-        ):
-            Finding.collect(cohort, _submission(tmp_path, [16]))
+        submission = _submission(tmp_path, [16])
+
+        collected = Finding.collect(cohort, submission)
+
+        assert collected.findings == ()
+        assert len(collected.refusals) == 1
+        message = collected.refusals[0].message
+        assert "`when` row cannot be evaluated" in message
+        assert "required fact" in message
+        assert "pareto.system_desc.max_supported_concurrency" in message
+        assert all(
+            verdict.refusal for verdict in submission_verdicts(submission, collected)
+        )
 
     @pytest.mark.unit
     def test_an_assert_row_over_an_absent_required_fact_is_recorded_as_a_broken_finding(
@@ -278,17 +287,12 @@ class TestDeclaredValueChecking:
             refs={"point": {"config": {"warmup": {"duration_s": {"type": "int"}}}}},
             point=PLAIN_CHECK,
         )
-        with pytest.raises(
-            ValueError,
-            match=r"point\.config\.warmup\.duration_s: 'x' "
-            r"does not match its declared type",
-        ):
-            Finding.collect(
-                cohort,
-                _submission(
-                    tmp_path, [16], extras={16: {"warmup": {"duration_s": "x"}}}
-                ),
-            )
+        submission = _submission(
+            tmp_path, [16], extras={16: {"warmup": {"duration_s": "x"}}}
+        )
+        collected = Finding.collect(cohort, submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert "does not match its declared type" in (verdicts[0].refusal or "")
 
     @pytest.mark.unit
     def test_a_bool_value_fails_an_int_leaf(self, tmp_path):
@@ -298,13 +302,12 @@ class TestDeclaredValueChecking:
             refs={"point": {"config": {"warmup": {"duration_s": {"type": "int"}}}}},
             point=PLAIN_CHECK,
         )
-        with pytest.raises(ValueError, match="does not match its declared type"):
-            Finding.collect(
-                cohort,
-                _submission(
-                    tmp_path, [16], extras={16: {"warmup": {"duration_s": True}}}
-                ),
-            )
+        submission = _submission(
+            tmp_path, [16], extras={16: {"warmup": {"duration_s": True}}}
+        )
+        collected = Finding.collect(cohort, submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert "does not match its declared type" in (verdicts[0].refusal or "")
 
     @pytest.mark.unit
     def test_a_float_leaf_accepts_an_int_value(self, tmp_path):
@@ -349,17 +352,12 @@ class TestDeclaredValueChecking:
             refs={"point": {"config": {"warmup": {"duration_s": {"type": "int"}}}}},
             point=PLAIN_CHECK,
         )
-        with pytest.raises(
-            ValueError,
-            match=r"point\.config\.warmup\.duration_s: '5 s' "
-            r"does not match its declared type",
-        ):
-            Finding.collect(
-                cohort,
-                _submission(
-                    tmp_path, [16], extras={16: {"warmup": {"duration_s": "5 s"}}}
-                ),
-            )
+        submission = _submission(
+            tmp_path, [16], extras={16: {"warmup": {"duration_s": "5 s"}}}
+        )
+        collected = Finding.collect(cohort, submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert "does not match its declared type" in (verdicts[0].refusal or "")
 
     @pytest.mark.unit
     def test_a_declaration_judges_a_numeric_equivalent_key(self, tmp_path):
@@ -375,19 +373,14 @@ class TestDeclaredValueChecking:
             },
             point=PLAIN_CHECK,
         )
-        with pytest.raises(
-            ValueError,
-            match=r"point\.config\.warmup\.percentiles\.90: 'x' "
-            r"does not match its declared type",
-        ):
-            Finding.collect(
-                cohort,
-                _submission(
-                    tmp_path,
-                    [16],
-                    extras={16: {"warmup": {"percentiles": {"90.0": "x"}}}},
-                ),
-            )
+        submission = _submission(
+            tmp_path,
+            [16],
+            extras={16: {"warmup": {"percentiles": {"90.0": "x"}}}},
+        )
+        collected = Finding.collect(cohort, submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert "does not match its declared type" in (verdicts[0].refusal or "")
 
     @pytest.mark.unit
     def test_a_present_leaf_value_must_be_in_its_allowlist(self, tmp_path):
@@ -411,13 +404,10 @@ class TestDeclaredValueChecking:
             },
             point=PLAIN_CHECK,
         )
-        with pytest.raises(
-            ValueError,
-            match=r"point\.config\.region: 'bogus' is not one of",
-        ):
-            Finding.collect(
-                cohort, _submission(tmp_path, [16], extras={16: {"region": "bogus"}})
-            )
+        submission = _submission(tmp_path, [16], extras={16: {"region": "bogus"}})
+        collected = Finding.collect(cohort, submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert "is not one of" in (verdicts[0].refusal or "")
 
     @pytest.mark.unit
     def test_a_value_must_be_a_block_where_the_table_declares_one(self, tmp_path):
@@ -426,13 +416,10 @@ class TestDeclaredValueChecking:
             refs={"point": {"config": {"warmup": {"duration_s": "int"}}}},
             point=PLAIN_CHECK,
         )
-        with pytest.raises(
-            ValueError,
-            match=r"point\.config\.warmup: 'foo' is no block",
-        ):
-            Finding.collect(
-                cohort, _submission(tmp_path, [16], extras={16: {"warmup": "foo"}})
-            )
+        submission = _submission(tmp_path, [16], extras={16: {"warmup": "foo"}})
+        collected = Finding.collect(cohort, submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert "is no block" in (verdicts[0].refusal or "")
 
     @pytest.mark.unit
     def test_a_dict_subtree_keeps_its_junk_unchecked(self, tmp_path):
@@ -468,10 +455,9 @@ class TestDeclaredValueChecking:
                 ]
             },
         )
-        with pytest.raises(
-            ValueError, match=r"point\.result_summary\.percentiles: 17 is no block"
-        ):
-            Finding.collect(cohort, submission)
+        collected = Finding.collect(cohort, submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert "is no block" in (verdicts[0].refusal or "")
 
     @pytest.mark.unit
     def test_a_client_shaped_summary_satisfies_a_system_tps_row(self, tmp_path):
@@ -527,12 +513,9 @@ tps_row:
                 ]
             },
         )
-        with pytest.raises(
-            ValueError,
-            match=r"point\.config\.warmup\.duration_s: 'x' "
-            r"does not match its declared type",
-        ):
-            Finding.collect(cohort, submission)
+        collected = Finding.collect(cohort, submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert "does not match its declared type" in (verdicts[0].refusal or "")
 
 
 class TestNeedsGate:
@@ -609,10 +592,9 @@ class TestNeedsGatePerNode:
         bottom = _check("bottom", when=[GATE_VALUE_ONE], assert_=[LITERAL_ROW])
         middle = _check("middle", needs=["bottom"], assert_=[LITERAL_ROW])
         top = _check("top", needs=["middle"], assert_=[LITERAL_ROW])
-        findings = Finding.collect(
-            Cohort((bottom, middle, top)),
-            _submission(tmp_path, [16], extras={16: {"gate_value": 2}}),
-        ).findings
+        submission = _submission(tmp_path, [16], extras={16: {"gate_value": 2}})
+        assert not submission.refused
+        findings = Finding.collect(Cohort((bottom, middle, top)), submission).findings
         assert findings == ()
 
     @pytest.mark.unit
@@ -716,14 +698,13 @@ class TestNeedsGatePerNode:
         # stays an empty-vouch silence with no finding (nothing to judge).
         upstream = _check("upstream", when=[GATE_VALUE_ONE], assert_=[LITERAL_ROW])
         dependent = _check("dependent", needs=["upstream"], assert_=[LITERAL_ROW])
-        findings = Finding.collect(
-            Cohort((upstream, dependent)),
-            _submission(
-                tmp_path,
-                [16, 512],
-                extras={16: {"gate_value": 2}, 512: {"gate_value": 2}},
-            ),
-        ).findings
+        submission = _submission(
+            tmp_path,
+            [16, 512],
+            extras={16: {"gate_value": 2}, 512: {"gate_value": 2}},
+        )
+        assert not submission.refused
+        findings = Finding.collect(Cohort((upstream, dependent)), submission).findings
         assert findings == ()
 
     @pytest.mark.unit
@@ -843,8 +824,9 @@ class TestCollectFailsLoud:
         (run_dir / "config.yaml").write_text("{bad", encoding="utf-8")
         submission = Submission.from_directory(tmp_path / "acme")
         check = _check("cap", assert_=[LITERAL_ROW])
-        with pytest.raises(ValueError, match="unreadable artifacts"):
-            Finding.collect(Cohort((check,)), submission)
+        collected = Finding.collect(Cohort((check,)), submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert "parse error" in (verdicts[0].refusal or "")
 
     @pytest.mark.unit
     def test_a_cohort_naming_the_ruleset_root_needs_one(self, tmp_path):
@@ -861,8 +843,14 @@ class TestCollectFailsLoud:
             when=[{"over": [1, "a"], "aggregate": "mean", "op": "eq", "value": 0}],
             assert_=[LITERAL_ROW],
         )
-        with pytest.raises(ValueError, match="cannot be evaluated"):
-            Finding.collect(Cohort((gated,)), _submission(tmp_path, [16]))
+        submission = _submission(tmp_path, [16])
+
+        collected = Finding.collect(Cohort((gated,)), submission)
+
+        assert "cannot be evaluated" in collected.refusals[0].message
+        assert all(
+            verdict.refusal for verdict in submission_verdicts(submission, collected)
+        )
 
     @pytest.mark.unit
     def test_an_unlisted_run_directory_is_refused(self, tmp_path):
@@ -991,3 +979,658 @@ class TestCheckRunRecords:
         check = _check("cap", assert_=[LITERAL_ROW])
         collected = Finding.collect(Cohort((check,)), _submission(tmp_path, [16]))
         assert set(collected.runs) == {"cap"}
+
+
+class TestSubmissionVerdicts:
+    """`submission_verdicts`: which submission a finding counts against."""
+
+    @pytest.mark.unit
+    def test_a_finding_rejects_only_the_submission_it_belongs_to(self, tmp_path):
+        submission = write_upload(
+            tmp_path / "acme",
+            {
+                ("sys-a", "model"): [Run(concurrency=16)],
+                ("sys-b", "model"): [Run(concurrency=32)],
+            },
+        )
+        check = _check(
+            "point_failure",
+            when=[{"left": "point.config.concurrency", "op": "eq", "right": 16}],
+            assert_=[{"left": 0, "op": "eq", "right": 1}],
+        )
+        collected = Finding.collect(Cohort((check,)), submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert len(verdicts) == 2
+        assert [verdict.accepted for verdict in verdicts] == [False, True]
+
+    @pytest.mark.unit
+    def test_a_system_scoped_failure_rejects_every_submission_below_it(self, tmp_path):
+        submission = write_upload(
+            tmp_path / "acme",
+            {
+                ("sys-a", "model"): [Run(concurrency=16)],
+                ("sys-b", "model"): [Run(concurrency=32)],
+            },
+        )
+        check = _check(
+            "system_failure",
+            scope="system",
+            assert_=[{"left": 0, "op": "eq", "right": 1}],
+        )
+        collected = Finding.collect(Cohort((check,)), submission)
+        verdicts = submission_verdicts(submission, collected)
+        assert [verdict.accepted for verdict in verdicts] == [False, False]
+
+
+class TestRefusedClaims:
+    """A refused instance below a claim is an unsatisfied claim."""
+
+    @pytest.mark.unit
+    def test_a_refused_sibling_blocks_a_needs_claim(self, tmp_path):
+        root = tmp_path / "upload"
+        submission = write_upload(
+            root,
+            {
+                ("sysgood", "model"): [
+                    Run(
+                        concurrency=16,
+                        summary_extra={"n_samples_completed": 1},
+                    )
+                ],
+                ("sysbad", "model"): [
+                    Run(concurrency=16, c_min_override=16),
+                    Run(concurrency=32, c_min_override=None),
+                ],
+            },
+        )
+        point_check = _check(
+            "point_floor",
+            assert_=[
+                {
+                    "left": "point.result_summary.n_samples_completed",
+                    "op": "gt",
+                    "right": 0,
+                }
+            ],
+        )
+        submission_check = _check(
+            "pool_total",
+            scope="submission",
+            needs=["point_floor"],
+            assert_=[LITERAL_ROW],
+        )
+        collected = Finding.collect(Cohort((point_check, submission_check)), submission)
+        upstream = [f for f in collected.findings if f.check_id == "point_floor"]
+        assert len(upstream) == 1
+        assert upstream[0].verdict.ok
+        dependent = [f for f in collected.findings if f.check_id == "pool_total"]
+        assert dependent
+        assert all(not finding.verdict.ok for finding in dependent)
+        verdicts = submission_verdicts(submission, collected)
+        assert [verdict.accepted for verdict in verdicts] == [True, False]
+        assert verdicts[0].refusal is None
+        assert verdicts[1].refusal
+
+    @pytest.mark.unit
+    def test_a_refused_model_does_not_reject_its_healthy_system_sibling(self, tmp_path):
+        root = tmp_path / "upload"
+        submission = write_upload(
+            root,
+            {
+                ("sys", "good"): [
+                    Run(
+                        concurrency=16,
+                        summary_extra={"n_samples_completed": 1},
+                    )
+                ],
+                ("sys", "bad"): [
+                    Run(concurrency=16, c_min_override=16),
+                    Run(concurrency=32, c_min_override=None),
+                ],
+            },
+        )
+        point_check = _check(
+            "point_floor",
+            assert_=[
+                {
+                    "left": "point.result_summary.n_samples_completed",
+                    "op": "gt",
+                    "right": 0,
+                }
+            ],
+        )
+        system_check = _check(
+            "system_total",
+            scope="system",
+            needs=["point_floor"],
+            assert_=[LITERAL_ROW],
+        )
+
+        collected = Finding.collect(Cohort((point_check, system_check)), submission)
+
+        upstream = [f for f in collected.findings if f.check_id == "point_floor"]
+        assert len(upstream) == 1
+        assert upstream[0].verdict.ok
+        dependent = [f for f in collected.findings if f.check_id == "system_total"]
+        assert [finding.node_directory for finding in dependent] == [
+            root / "results" / "sys" / "bad"
+        ]
+        verdicts = {
+            verdict.path.name: verdict
+            for verdict in submission_verdicts(submission, collected)
+        }
+        assert verdicts["good"].accepted
+        assert verdicts["good"].blocking == 0
+        assert verdicts["good"].refusal is None
+        assert verdicts["bad"].refusal
+
+    @pytest.mark.unit
+    def test_a_system_refusal_does_not_block_a_healthy_system(self, tmp_path):
+        root = tmp_path / "upload"
+        write_run(root / "results" / "bad" / "model" / "r16", Run(concurrency=16))
+        write_run(root / "results" / "good" / "model" / "r16", Run(concurrency=16))
+        (root / "results" / "bad" / "system_power.json").write_text(
+            "{", encoding="utf-8"
+        )
+        (root / "results" / "good" / "system_power.json").write_text(
+            '{"total": 1.0}', encoding="utf-8"
+        )
+        submission = Submission.from_directory(root)
+        prerequisite = _check(
+            "power_present",
+            scope="system",
+            assert_=[{"left": "system.system_power.total", "op": "eq", "right": 1.0}],
+        )
+        dependent = _check(
+            "pool_total",
+            scope="submission",
+            needs=["power_present"],
+            assert_=[LITERAL_ROW],
+        )
+
+        collected = Finding.collect(Cohort((prerequisite, dependent)), submission)
+        verdicts = {
+            verdict.path.parent.name: verdict
+            for verdict in submission_verdicts(submission, collected)
+        }
+
+        assert verdicts["good"].accepted
+        assert verdicts["good"].blocking == 0
+        assert verdicts["bad"].refusal
+        assert all(
+            finding.node_directory != root
+            for finding in collected.findings
+            if finding.check_id == "pool_total"
+        )
+
+
+class TestEvaluationLocalRefusals:
+    """A cohort's declaration must not contaminate the caller's shared tree."""
+
+    @pytest.mark.unit
+    def test_the_same_tree_can_be_collected_under_different_cohorts(self, tmp_path):
+        submission = _submission(
+            tmp_path, [16], extras={16: {"warmup": {"duration_s": "x"}}}
+        )
+        first = _declared_cohort(
+            tmp_path,
+            refs={"point": {"config": {"warmup": {"duration_s": {"type": "int"}}}}},
+            point=PLAIN_CHECK,
+        )
+        refused = Finding.collect(first, submission)
+        assert refused.refusals
+        assert all(
+            verdict.refusal for verdict in submission_verdicts(submission, refused)
+        )
+
+        second = _declared_cohort(
+            tmp_path,
+            refs={"point": {"config": {"warmup": {"duration_s": {"type": "str"}}}}},
+            point=PLAIN_CHECK,
+        )
+        accepted = Finding.collect(second, submission)
+        assert accepted.refusals == ()
+        assert all(
+            not verdict.refusal and verdict.accepted
+            for verdict in submission_verdicts(submission, accepted)
+        )
+
+
+class TestCanonicalRefusalScope:
+    """Manual and loaded submissions share collection and verdict exclusions."""
+
+    @pytest.mark.unit
+    def test_manual_submission_derives_tree_refusals(self, tmp_path):
+        root = tmp_path / "upload"
+        loaded = write_upload(
+            root,
+            {
+                ("sys", "good"): [Run(concurrency=16)],
+                ("sys", "bad"): [
+                    Run(concurrency=16, c_min_override=16),
+                    Run(concurrency=32, c_min_override=None),
+                ],
+            },
+        )
+
+        manual = Submission(loaded.tree, loaded.paretos)
+
+        assert manual.refused == loaded.refused
+        check = _check("healthy", assert_=[LITERAL_ROW])
+        collected = Finding.collect(Cohort((check,)), manual)
+        verdicts = {
+            verdict.path.name: verdict
+            for verdict in submission_verdicts(manual, collected)
+        }
+        assert verdicts["good"].accepted
+        assert verdicts["bad"].refusal
+
+    @pytest.mark.unit
+    def test_public_refusal_records_exclude_collection(self, tmp_path):
+        loaded = write_upload(
+            tmp_path / "upload",
+            {
+                ("sys", "bad"): [Run(concurrency=16)],
+                ("sys", "good"): [Run(concurrency=32)],
+            },
+        )
+        bad_node = loaded.paretos[0].node
+        good_node = loaded.paretos[1].node
+        assert bad_node is not None
+        assert good_node is not None
+        submission = Submission(
+            loaded.tree,
+            loaded.paretos,
+            (RefusedSubmission(bad_node.dir, "public refusal"),),
+        )
+        check = _check("healthy", assert_=[LITERAL_ROW])
+
+        collected = Finding.collect(Cohort((check,)), submission)
+
+        assert collected.findings
+        assert all(
+            good_node.dir in finding.node_directory.parents
+            for finding in collected.findings
+        )
+        verdicts = {
+            verdict.path.name: verdict
+            for verdict in submission_verdicts(submission, collected)
+        }
+        assert verdicts["good"].accepted
+        assert verdicts["bad"].refusal == "public refusal"
+        assert all(not node.refusals for node in loaded.tree.children)
+
+    @pytest.mark.unit
+    def test_a_node_less_pareto_verdict_refuses_attribution_clearly(self, tmp_path):
+        loaded = _submission(tmp_path, [16])
+        point = loaded.points[0]
+        direct = Submission(
+            loaded.tree,
+            (Pareto(point.system_desc, [point]),),
+        )
+        collected = Finding.collect(
+            Cohort((_check("healthy", assert_=[LITERAL_ROW]),)), direct
+        )
+        with pytest.raises(ValueError, match="pareto bound to its tree node"):
+            submission_verdicts(direct, collected)
+
+    @pytest.mark.unit
+    def test_explicit_refusal_reports_without_carried_points(self, tmp_path):
+        root = tmp_path / "empty"
+        root.mkdir()
+        tree = SubmissionNode.from_directory(root)
+        submission = Submission(tree, (), (RefusedSubmission(root, "local refusal"),))
+        check = _check("healthy", assert_=[LITERAL_ROW])
+
+        collected = Finding.collect(Cohort((check,)), submission)
+
+        assert collected.findings == ()
+        assert collected.refusals == ()
+        verdict = submission_verdicts(submission, collected)[0]
+        assert verdict.path == root
+        assert verdict.refusal == "local refusal"
+        assert not verdict.accepted
+
+    @pytest.mark.unit
+    def test_an_explicit_refusal_does_not_hide_an_uncarried_healthy_point(
+        self, tmp_path
+    ):
+        root = tmp_path / "upload"
+        loaded = write_upload(
+            root,
+            {
+                ("sys", "bad"): [Run(concurrency=16)],
+                ("sys", "good"): [Run(concurrency=32)],
+            },
+        )
+        submission = Submission(
+            loaded.tree,
+            (),
+            (RefusedSubmission(root / "results" / "sys" / "bad", "bad model"),),
+        )
+        check = _check("healthy", assert_=[LITERAL_ROW])
+
+        with pytest.raises(ValueError, match="no carried measurement point") as error:
+            Finding.collect(Cohort((check,)), submission)
+
+        assert str(root / "results" / "sys" / "good" / "r32") in str(error.value)
+
+
+class TestWhenRowRefusalIsolation:
+    """An unjudgeable gate refuses its tuple without aborting healthy siblings."""
+
+    @pytest.mark.unit
+    def test_nonfinite_gate_evidence_refuses_only_its_submission(self, tmp_path):
+        submission = write_upload(
+            tmp_path / "upload",
+            {
+                ("sys-a", "model"): [
+                    Run(
+                        concurrency=16,
+                        config_extra={"warmup": {"duration_s": 1.0}},
+                    )
+                ],
+                ("sys-b", "model"): [
+                    Run(
+                        concurrency=16,
+                        config_extra={"warmup": {"duration_s": float("nan")}},
+                    )
+                ],
+            },
+        )
+        gated = _check(
+            "gated",
+            when=[
+                {
+                    "left": "point.config.warmup.duration_s",
+                    "op": "gt",
+                    "right": 0,
+                }
+            ],
+            assert_=[LITERAL_ROW],
+        )
+
+        collected = Finding.collect(Cohort((gated,)), submission)
+
+        assert collected.runs["gated"] == CheckRun(ran_at=1, gated_off=0, silenced=0)
+        assert len(collected.findings) == 1
+        assert collected.findings[0].node_directory.parent.parent.name == "sys-a"
+        verdicts = {
+            verdict.path.parent.name: verdict
+            for verdict in submission_verdicts(submission, collected)
+        }
+        assert verdicts["sys-a"].accepted
+        assert "cannot be evaluated" in (verdicts["sys-b"].refusal or "")
+        assert "non-finite" in (verdicts["sys-b"].refusal or "")
+
+    @pytest.mark.unit
+    def test_late_refusal_invalidates_cached_system_claims(self, tmp_path):
+        """A later gate refusal must not reject a healthy system sibling."""
+        root = tmp_path / "upload"
+        bad_model = root / "results" / "sys" / "bad"
+        submission = write_upload(
+            root,
+            {
+                ("sys", "good"): [
+                    Run(concurrency=16, config_extra={"ok": True, "gate_value": 1})
+                ],
+                ("sys", "bad"): [
+                    Run(concurrency=16, config_extra={"ok": False, "gate_value": "bad"})
+                ],
+            },
+        )
+        point_floor = _check(
+            "point_floor",
+            assert_=[{"left": "point.config.ok", "op": "eq", "right": True}],
+        )
+        system_claim = _check(
+            "system_total",
+            scope="system",
+            needs=["point_floor"],
+            when=[LITERAL_ROW],
+            assert_=[LITERAL_ROW],
+        )
+        late_gate = _check(
+            "late_gate",
+            when=[{"left": "point.config.gate_value", "op": "gt", "right": 0}],
+            assert_=[LITERAL_ROW],
+        )
+
+        collected = Finding.collect(
+            Cohort((point_floor, system_claim, late_gate)), submission
+        )
+
+        assert [record.path for record in collected.refusals] == [bad_model]
+        blocked = [
+            finding
+            for finding in collected.findings
+            if finding.check_id == "system_total"
+        ]
+        assert [finding.node_directory for finding in blocked] == [bad_model]
+        verdicts = {
+            verdict.path.name: verdict
+            for verdict in submission_verdicts(submission, collected)
+        }
+        assert verdicts["good"].accepted
+        assert verdicts["good"].blocking == 0
+        assert verdicts["good"].refusal is None
+        assert not verdicts["bad"].accepted
+        assert verdicts["bad"].refusal
+
+    @pytest.mark.unit
+    def test_independent_gate_faults_share_one_judging_pass(
+        self, tmp_path, monkeypatch
+    ):
+        root = tmp_path / "upload"
+        submission = write_upload(
+            root,
+            {
+                ("sys", "a-good"): [
+                    Run(
+                        concurrency=16,
+                        config_extra={"warmup": {"duration_s": 1.0}},
+                    )
+                ],
+                ("sys", "b-nan"): [
+                    Run(
+                        concurrency=32,
+                        config_extra={"warmup": {"duration_s": float("nan")}},
+                    )
+                ],
+                ("sys", "c-inf"): [
+                    # C_min 16 keeps this curve within Section 5.4's lower bound.
+                    Run(
+                        concurrency=16,
+                        config_extra={"warmup": {"duration_s": 0.0}},
+                    ),
+                    Run(
+                        concurrency=64,
+                        config_extra={
+                            "warmup": {"duration_s": 1.0, "alternate_s": float("inf")}
+                        },
+                    ),
+                ],
+            },
+        )
+        upstream = _check("upstream", assert_=[LITERAL_ROW])
+        dependent = _check(
+            "dependent", scope="system", needs=["upstream"], assert_=[LITERAL_ROW]
+        )
+        gated = _check(
+            "gated",
+            when=[
+                {
+                    "left": "point.config.warmup.duration_s",
+                    "op": "gt",
+                    "right": 0,
+                }
+            ],
+            assert_=[LITERAL_ROW],
+        )
+        alternate = _check(
+            "alternate",
+            when=[
+                {
+                    "left": "point.config.warmup.alternate_s",
+                    "op": "gt",
+                    "right": 0,
+                }
+            ],
+            assert_=[LITERAL_ROW],
+        )
+        healthy = _check("healthy", assert_=[LITERAL_ROW])
+        labels = {
+            id(upstream.assert_[0]): "upstream.assert",
+            id(dependent.assert_[0]): "dependent.assert",
+            id(gated.when[0]): "gated.when",
+            id(gated.assert_[0]): "gated.assert",
+            id(alternate.when[0]): "alternate.when",
+            id(alternate.assert_[0]): "alternate.assert",
+            id(healthy.assert_[0]): "healthy.assert",
+        }
+        evaluations = []
+        evaluate = Verdict.evaluate
+
+        def counted(row, scopes):
+            label = labels.get(id(row))
+            if label is not None:
+                config = scopes.get("point", {}).get("config", {})
+                evaluations.append((label, config.get("concurrency", "system")))
+            return evaluate(row, scopes)
+
+        monkeypatch.setattr(Verdict, "evaluate", staticmethod(counted))
+
+        collected = Finding.collect(
+            Cohort((upstream, dependent, gated, alternate, healthy)), submission
+        )
+
+        good_point = root / "results" / "sys" / "a-good" / "r16"
+        nan_tuple = root / "results" / "sys" / "b-nan"
+        inf_tuple = root / "results" / "sys" / "c-inf"
+        assert Counter(
+            (finding.check_id, finding.node_directory) for finding in collected.findings
+        ) == Counter(
+            {
+                ("upstream", good_point): 1,
+                ("dependent", nan_tuple): 1,
+                ("dependent", inf_tuple): 1,
+                ("gated", good_point): 1,
+                ("healthy", good_point): 1,
+            }
+        )
+        assert collected.runs == {
+            "upstream": CheckRun(ran_at=1, gated_off=0, silenced=0),
+            "dependent": CheckRun(ran_at=0, gated_off=0, silenced=1, blocked=1),
+            "gated": CheckRun(ran_at=1, gated_off=0, silenced=0),
+            "alternate": CheckRun(ran_at=0, gated_off=1, silenced=0),
+            "healthy": CheckRun(ran_at=1, gated_off=0, silenced=0),
+        }
+        assert Counter(evaluations) == Counter(
+            {
+                ("gated.when", 16): 2,
+                ("gated.when", 32): 1,
+                ("gated.when", 64): 1,
+                ("alternate.when", 16): 2,
+                ("alternate.when", 32): 1,
+                ("alternate.when", 64): 1,
+                ("upstream.assert", 16): 1,
+                ("gated.assert", 16): 1,
+                ("healthy.assert", 16): 1,
+            }
+        )
+        assert len(collected.refusals) == 2
+        assert {record.path for record in collected.refusals} == {
+            nan_tuple,
+            inf_tuple,
+        }
+        for record in collected.refusals:
+            assert "`when` row cannot be evaluated" in record.message
+            assert "non-finite" in record.message
+        verdicts = {
+            verdict.path.name: verdict
+            for verdict in submission_verdicts(submission, collected)
+        }
+        assert verdicts["a-good"].accepted
+        assert verdicts["b-nan"].refusal
+        assert verdicts["c-inf"].refusal
+
+    @pytest.mark.unit
+    def test_failed_advisory_silences_an_unjudgeable_dependent_gate(
+        self, tmp_path, monkeypatch
+    ):
+        advisory = _check(
+            "advisory", severity="warn", assert_=[{"left": 0, "op": "eq", "right": 1}]
+        )
+        dependent = _check(
+            "dependent",
+            needs=["advisory"],
+            when=[{"left": "point.config.gate_value", "op": "gt", "right": 0}],
+            assert_=[LITERAL_ROW],
+        )
+        healthy = _check("healthy", assert_=[LITERAL_ROW])
+        submission = _submission(
+            tmp_path, [16], extras={16: {"gate_value": "not-a-number"}}
+        )
+        labels = {
+            id(advisory.assert_[0]): "advisory.assert",
+            id(dependent.when[0]): "dependent.when",
+            id(dependent.assert_[0]): "dependent.assert",
+            id(healthy.assert_[0]): "healthy.assert",
+        }
+        evaluations = []
+        evaluate = Verdict.evaluate
+
+        def counted(row, scopes):
+            label = labels.get(id(row))
+            if label is not None:
+                evaluations.append(label)
+            return evaluate(row, scopes)
+
+        monkeypatch.setattr(Verdict, "evaluate", staticmethod(counted))
+
+        collected = Finding.collect(Cohort((advisory, dependent, healthy)), submission)
+
+        assert collected.refusals == ()
+        assert Counter(evaluations) == Counter(
+            {"advisory.assert": 1, "healthy.assert": 1}
+        )
+        assert [
+            (finding.check_id, finding.severity.value, finding.verdict.ok)
+            for finding in collected.findings
+        ] == [
+            ("advisory", "warn", False),
+            ("dependent", "fail", False),
+            ("healthy", "fail", True),
+        ]
+        blocked = collected.findings[1]
+        assert blocked.row == "a satisfied `needs` chain"
+        assert "`needs` `advisory` did not pass" in blocked.verdict.why
+        assert collected.runs == {
+            "advisory": CheckRun(ran_at=1, gated_off=0, silenced=0, blocked=0),
+            "dependent": CheckRun(ran_at=0, gated_off=0, silenced=1, blocked=1),
+            "healthy": CheckRun(ran_at=1, gated_off=0, silenced=0, blocked=0),
+        }
+
+    @pytest.mark.unit
+    def test_a_forward_prerequisite_gate_refusal_is_recorded_once(self, tmp_path):
+        upstream = _check(
+            "upstream",
+            when=[{"left": "point.config.gate_value", "op": "gt", "right": 0}],
+            assert_=[LITERAL_ROW],
+        )
+        dependent = _check(
+            "dependent",
+            scope="system",
+            needs=["upstream"],
+            when=[LITERAL_ROW],
+            assert_=[LITERAL_ROW],
+        )
+        submission = _submission(
+            tmp_path, [16], extras={16: {"gate_value": "not-a-number"}}
+        )
+
+        collected = Finding.collect(Cohort((dependent, upstream)), submission)
+
+        assert [record.path for record in collected.refusals] == [
+            tmp_path / "acme" / "results" / "sys" / "model"
+        ]

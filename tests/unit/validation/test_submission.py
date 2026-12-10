@@ -35,7 +35,7 @@ from inference_endpoint.validation.pareto import (
 from inference_endpoint.validation.point import Point
 from inference_endpoint.validation.regions import Regions
 from inference_endpoint.validation.submission import Submission
-from submission_helpers import OMITTED, Run, write_run, write_upload
+from submission_helpers import OMITTED, Run, refused_messages, write_run, write_upload
 
 SYSTEM = ("sys", "model")
 
@@ -108,22 +108,26 @@ class TestPointFromNode:
         # Loader-minimum precedence: `Point`'s own domain check speaks at
         # `Submission.from_directory`, before any collect-time table value
         # checking could judge `offline`.
-        with pytest.raises(ValueError, match="offline must be"):
+        refused = refused_messages(
             write_upload(
                 tmp_path / "acme",
                 {SYSTEM: [Run(concurrency=16, offline="maybe")]},
             )
+        )
+        assert any("offline must be" in message for message in refused)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("system_tps", [None, OMITTED, "nan", True])
     def test_a_result_summary_without_numeric_system_tps_is_refused(
         self, tmp_path, system_tps
     ):
-        with pytest.raises(ValueError, match="needs a numeric system_tps"):
+        refused = refused_messages(
             write_upload(
                 tmp_path / "acme",
                 {SYSTEM: [Run(concurrency=16, system_tps=system_tps)]},
             )
+        )
+        assert any("needs a numeric system_tps" in message for message in refused)
 
     @pytest.mark.unit
     def test_a_stringified_system_tps_reads_as_its_number(self, tmp_path):
@@ -163,29 +167,34 @@ class TestPointFromNode:
 
     @pytest.mark.unit
     def test_a_concurrency_that_spells_no_number_is_refused(self, tmp_path):
-        with pytest.raises(ValueError, match="needs an integer concurrency"):
+        refused = refused_messages(
             write_upload(
                 tmp_path / "acme",
                 {SYSTEM: [Run(concurrency="sixteen", dir_name="r16")]},
             )
+        )
+        assert any("needs an integer concurrency" in message for message in refused)
 
     @pytest.mark.unit
     def test_a_system_desc_without_max_supported_concurrency_is_refused(self, tmp_path):
-        with pytest.raises(
-            ValueError, match="needs an integer max_supported_concurrency"
-        ):
+        refused = refused_messages(
             write_upload(
                 tmp_path / "acme",
                 {SYSTEM: [Run(concurrency=16, max_supported_concurrency=OMITTED)]},
             )
+        )
+        assert any(
+            "needs an integer max_supported_concurrency" in message
+            for message in refused
+        )
 
     @pytest.mark.unit
     def test_a_run_without_a_result_summary_file_is_refused(self, tmp_path):
         run_dir = tmp_path / "acme" / "results" / "sys" / "model" / "r16"
         write_run(run_dir, Run(concurrency=16))
         (run_dir / "result_summary.json").unlink()
-        with pytest.raises(ValueError, match="cannot carry its facts"):
-            write_upload(tmp_path / "acme", {SYSTEM: []})
+        refused = refused_messages(write_upload(tmp_path / "acme", {SYSTEM: []}))
+        assert any("cannot carry its facts" in message for message in refused)
 
 
 class TestParetoShape:
@@ -197,8 +206,8 @@ class TestParetoShape:
             Run(concurrency=16, offline="dedicated", system_tps=5292.0),
             Run(concurrency=8192, offline="elected"),
         ]
-        with pytest.raises(ValueError, match="exactly one point may carry"):
-            write_upload(tmp_path / "acme", {SYSTEM: runs})
+        refused = refused_messages(write_upload(tmp_path / "acme", {SYSTEM: runs}))
+        assert any("exactly one point may carry" in message for message in refused)
 
     @pytest.mark.unit
     def test_a_dedicated_run_needs_exactly_one_c_max_point(self, tmp_path):
@@ -206,8 +215,8 @@ class TestParetoShape:
             Run(concurrency=16, offline="dedicated", system_tps=5292.0),
             Run(concurrency=512),
         ]
-        with pytest.raises(ValueError, match="needs exactly one C_max point"):
-            write_upload(tmp_path / "acme", {SYSTEM: runs})
+        refused = refused_messages(write_upload(tmp_path / "acme", {SYSTEM: runs}))
+        assert any("needs exactly one C_max point" in message for message in refused)
 
     @pytest.mark.unit
     def test_two_c_max_points_beside_a_dedicated_run_are_refused(self, tmp_path):
@@ -216,8 +225,8 @@ class TestParetoShape:
             Run(concurrency=8192, system_tps=5400.0),
             Run(concurrency=8192, dir_name="r8193", system_tps=5200.0),
         ]
-        with pytest.raises(ValueError, match="needs exactly one C_max point"):
-            write_upload(tmp_path / "acme", {SYSTEM: runs})
+        refused = refused_messages(write_upload(tmp_path / "acme", {SYSTEM: runs}))
+        assert any("needs exactly one C_max point" in message for message in refused)
 
     @pytest.mark.unit
     def test_an_elected_offline_point_not_at_c_max_is_refused(self, tmp_path):
@@ -226,8 +235,8 @@ class TestParetoShape:
             Run(concurrency=512, offline="elected"),
             Run(concurrency=8192, system_tps=5400.0),
         ]
-        with pytest.raises(ValueError, match="Offline point present"):
-            write_upload(tmp_path / "acme", {SYSTEM: runs})
+        refused = refused_messages(write_upload(tmp_path / "acme", {SYSTEM: runs}))
+        assert any("Offline point present" in message for message in refused)
 
     @pytest.mark.unit
     def test_the_points_must_agree_on_max_supported_concurrency(self, tmp_path):
@@ -235,8 +244,8 @@ class TestParetoShape:
             Run(concurrency=16, max_supported_concurrency=8192),
             Run(concurrency=8192, max_supported_concurrency=4096),
         ]
-        with pytest.raises(ValueError, match="must declare the same"):
-            write_upload(tmp_path / "acme", {SYSTEM: runs})
+        refused = refused_messages(write_upload(tmp_path / "acme", {SYSTEM: runs}))
+        assert any("must declare the same" in message for message in refused)
 
     @pytest.mark.unit
     def test_the_points_must_agree_on_a_declared_c_min_override(self, tmp_path):
@@ -244,8 +253,8 @@ class TestParetoShape:
             Run(concurrency=16, c_min_override=16),
             Run(concurrency=8192),
         ]
-        with pytest.raises(ValueError, match="C_min override"):
-            write_upload(tmp_path / "acme", {SYSTEM: runs})
+        refused = refused_messages(write_upload(tmp_path / "acme", {SYSTEM: runs}))
+        assert any("C_min override" in message for message in refused)
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -306,18 +315,20 @@ class TestFromDirectory:
     def test_a_null_client_tps_is_still_refused(self, tmp_path):
         # A run that recorded no OSL writes `tps: null`; the policy metric is
         # not there to read, so the load still refuses.
-        with pytest.raises(ValueError, match="needs a numeric system_tps"):
+        refused = refused_messages(
             write_upload(
                 tmp_path / "acme",
                 {SYSTEM: [Run(system_tps=OMITTED, summary_extra={"tps": None})]},
             )
+        )
+        assert any("needs a numeric system_tps" in message for message in refused)
 
     @pytest.mark.unit
     def test_a_pareto_without_run_directories_is_refused(self, tmp_path):
         root = tmp_path / "acme"
         (root / "results" / "sys" / "model").mkdir(parents=True)
-        with pytest.raises(ValueError, match="has no run directories"):
-            write_upload(root, {})
+        refused = refused_messages(write_upload(root, {}))
+        assert any("has no run directories" in message for message in refused)
 
 
 class TestMultiPareto:
@@ -486,10 +497,10 @@ class TestOutOfRangePoints:
 
 
 class TestThresholdsPerShape:
-    """`point_count_min` / `accuracy_run_count_requirement`: §5.3/§4.3 counts."""
+    """`point_count_min`: the §5.3 minimum for each declared shape."""
 
     @pytest.mark.unit
-    def test_dedicated_offline_wants_8_and_5(self, tmp_path):
+    def test_dedicated_offline_wants_8(self, tmp_path):
         pareto = _pareto(
             tmp_path,
             [
@@ -499,22 +510,19 @@ class TestThresholdsPerShape:
             ],
         )
         assert pareto.point_count_min() == 8
-        assert pareto.accuracy_run_count_requirement() == 5
 
     @pytest.mark.unit
-    def test_elected_offline_wants_7_and_5(self, tmp_path):
+    def test_elected_offline_wants_7(self, tmp_path):
         pareto = _pareto(
             tmp_path,
             [Run(concurrency=16), Run(concurrency=8192, offline="elected")],
         )
         assert pareto.point_count_min() == 7
-        assert pareto.accuracy_run_count_requirement() == 5
 
     @pytest.mark.unit
-    def test_agentic_wants_7_and_4(self, tmp_path):
+    def test_agentic_wants_7(self, tmp_path):
         pareto = _pareto(tmp_path, [Run(concurrency=16), Run(concurrency=8192)])
         assert pareto.point_count_min() == 7
-        assert pareto.accuracy_run_count_requirement() == 4
 
     @pytest.mark.unit
     def test_a_cataloged_non_agentic_model_without_offline_reads_8(self, tmp_path):
@@ -535,10 +543,9 @@ class TestThresholdsPerShape:
         pareto = upload.paretos[0]
         assert pareto.agentic() is False
         assert pareto.point_count_min() == 8
-        assert pareto.accuracy_run_count_requirement() == 5
 
     @pytest.mark.unit
-    def test_a_cataloged_agentic_model_reads_7_and_4(self, tmp_path):
+    def test_a_cataloged_agentic_model_reads_7(self, tmp_path):
         upload = write_upload(
             tmp_path / "acme",
             {SYSTEM: [Run(concurrency=16, config_extra={"model_name": "kimi-k3"})]},
@@ -547,7 +554,6 @@ class TestThresholdsPerShape:
         pareto = upload.paretos[0]
         assert pareto.agentic() is True
         assert pareto.point_count_min() == 7
-        assert pareto.accuracy_run_count_requirement() == 4
 
     @pytest.mark.unit
     def test_an_unknown_model_falls_back_to_the_declared_shape(self, tmp_path):
@@ -555,13 +561,19 @@ class TestThresholdsPerShape:
             tmp_path / "acme",
             {
                 SYSTEM: [
-                    Run(concurrency=16),
+                    Run(
+                        concurrency=16,
+                        config_extra={"model_name": "unlisted-model"},
+                    ),
                     Run(
                         concurrency=512,
                         offline="dedicated",
                         config_extra={"model_name": "unlisted-model"},
                     ),
-                    Run(concurrency=8192),
+                    Run(
+                        concurrency=8192,
+                        config_extra={"model_name": "unlisted-model"},
+                    ),
                 ]
             },
             ruleset=Catalog(models={"other": {"agentic": True}}, datasets={}),
@@ -570,9 +582,81 @@ class TestThresholdsPerShape:
         assert pareto.agentic() is False
         assert pareto.point_count_min() == 8
 
+    @pytest.mark.unit
+    def test_mixed_model_names_are_refused_before_target_lookup(self, tmp_path):
+        upload = write_upload(
+            tmp_path / "acme",
+            {
+                SYSTEM: [
+                    Run(concurrency=16, config_extra={"model_name": "model-a"}),
+                    Run(concurrency=8192, config_extra={"model_name": "model-b"}),
+                ]
+            },
+        )
+
+        assert upload.paretos == ()
+        assert upload.refused[0].path == (
+            tmp_path / "acme" / "results" / "sys" / "model"
+        )
+        assert "same model_name" in upload.refused[0].message
+
+
+class TestLocalDiscoveryRefusals:
+    """One bad model directory never suppresses healthy model directories."""
+
+    @pytest.mark.unit
+    def test_symlinked_models_refuse_only_their_own_paths(self, tmp_path):
+        root = tmp_path / "upload"
+        write_run(root / "results" / "sys" / "good" / "r16", Run())
+        write_run(root / "results" / "other" / "model" / "r16", Run())
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        for name in ("bad-a", "bad-b"):
+            (root / "results" / "sys" / name).symlink_to(
+                outside, target_is_directory=True
+            )
+
+        loaded = Submission.from_directory(root)
+
+        assert {pareto.node.dir.relative_to(root) for pareto in loaded.paretos} == {
+            Path("results/sys/good"),
+            Path("results/other/model"),
+        }
+        assert [record.path.relative_to(root) for record in loaded.refused] == [
+            Path("results/sys/bad-a"),
+            Path("results/sys/bad-b"),
+        ]
+        assert all("symlinked directory" in record.message for record in loaded.refused)
+        system = next(node for node in loaded.tree.children if node.dir.name == "sys")
+        assert system.refusals == ()
+
+    @pytest.mark.unit
+    def test_an_unreadable_model_preserves_a_healthy_sibling(
+        self, tmp_path, monkeypatch
+    ):
+        root = tmp_path / "upload"
+        good = root / "results" / "sys" / "good"
+        bad = root / "results" / "sys" / "bad"
+        write_run(good / "r16", Run())
+        write_run(bad / "r16", Run())
+        live_iterdir = Path.iterdir
+
+        def constrained_iterdir(path: Path):
+            if path == bad:
+                raise PermissionError("model enumeration denied")
+            return live_iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", constrained_iterdir)
+
+        loaded = Submission.from_directory(root)
+
+        assert [pareto.node.dir.name for pareto in loaded.paretos] == ["good"]
+        assert [record.path for record in loaded.refused] == [bad]
+        assert "model enumeration denied" in loaded.refused[0].message
+
 
 class TestCoverageAndCounts:
-    """`uncovered_regions` / `offline_points` / `accuracy_run_count`."""
+    """`uncovered_regions` and `offline_points`: shape facts derived per pareto."""
 
     @pytest.mark.unit
     def test_every_mandatory_region_can_be_covered(self, tmp_path):
@@ -618,21 +702,6 @@ class TestCoverageAndCounts:
         )
         assert tuple(p.offline for p in pareto.offline_points()) == ("elected",)
 
-    @pytest.mark.unit
-    def test_accuracy_run_count_counts_carrying_points(self, tmp_path):
-        root = tmp_path / "acme"
-        for name, carries in (("r16", True), ("r8192", False)):
-            run_dir = write_run(
-                root / "results" / "sys" / "model" / name,
-                Run(concurrency=int(name[1:])),
-            )
-            if carries:
-                (run_dir / "accuracy_results.json").write_text(
-                    '{"accuracy_scores": [{"score": 1.0}]}', encoding="utf-8"
-                )
-        pareto = Submission.from_directory(root).paretos[0]
-        assert pareto.accuracy_run_count() == 1
-
 
 class TestDerivedExposure:
     """`Pareto.derived`: the `derived.<name>` fields, resolved from the pareto itself."""
@@ -641,14 +710,30 @@ class TestDerivedExposure:
     def test_the_derivation_names_are_the_policy_derivations(self):
         assert set(DERIVATION_NAMES) == {
             "agentic",
-            "accuracy_run_count",
-            "accuracy_run_count_requirement",
+            "accuracy_uncovered_regions",
+            "accuracy_gate_misses",
+            "offline_points_missing_accuracy",
+            "excess_accuracy_results",
+            "entryless_accuracy_points",
+            "nodes_used_problems",
+            "maximal_engagement_problems",
+            "tps_per_kw_mismatches",
+            "accounting_mismatch_points",
+            "system_tps_mismatch_points",
+            "tps_utilization_mismatch_points",
+            "tps_per_user_mismatches",
             "offline_ordering",
             "offline_points",
             "out_of_range_points",
             "point_cap",
             "point_count",
             "point_count_min",
+            "agentic_inline_accuracy_misses",
+            "agentic_swebench_accuracy_misses",
+            "agentic_osl_band_misses",
+            "structure_misses",
+            "input_shape",
+            "unresolved_shared_paths",
             "uncovered_regions",
             "unknown_seed_sets",
             "seed_adoption_misses",
@@ -705,41 +790,56 @@ class TestPointPowerKw:
     def test_golden_row_full_engagement_reduces_to_provisioned(self):
         assert self._point().point_power_kw(152.10, 18, 18) == 152.1
 
+    @pytest.mark.unit
+    def test_large_finite_power_does_not_overflow_before_division(self):
+        maximum = float.fromhex("0x1.fffffffffffffp+1023")
+        actual = self._point().point_power_kw(maximum, 2, 3)
+
+        assert actual == round(maximum * (2 / 3), 2)
+
 
 class TestNumericGuards:
     """Upload-controlled numbers no arithmetic can carry are refused at load."""
 
     @pytest.mark.unit
     def test_a_non_finite_system_tps_is_refused(self, tmp_path):
-        with pytest.raises(ValueError, match="needs a finite value"):
+        refused = refused_messages(
             write_upload(
                 tmp_path / "acme",
                 {SYSTEM: [Run(concurrency=16, system_tps=float("inf"))]},
             )
+        )
+        assert any("needs a finite value" in message for message in refused)
 
     @pytest.mark.unit
     def test_a_system_tps_outside_float_range_is_refused(self, tmp_path):
-        with pytest.raises(ValueError, match="outside float range"):
+        refused = refused_messages(
             write_upload(
                 tmp_path / "acme",
                 {SYSTEM: [Run(concurrency=16, system_tps=10**400)]},
             )
+        )
+        assert any("outside float range" in message for message in refused)
 
     @pytest.mark.unit
     def test_a_c_max_outside_float_range_is_refused(self, tmp_path):
-        with pytest.raises(ValueError, match="outside float range"):
+        refused = refused_messages(
             write_upload(
                 tmp_path / "acme",
                 {SYSTEM: [Run(concurrency=16, max_supported_concurrency=10**400)]},
             )
+        )
+        assert any("outside float range" in message for message in refused)
 
     @pytest.mark.unit
     def test_a_concurrency_outside_float_range_is_refused(self, tmp_path):
-        with pytest.raises(ValueError, match="outside float range"):
+        refused = refused_messages(
             write_upload(
                 tmp_path / "acme",
                 {SYSTEM: [Run(concurrency=10**400, dir_name="r16")]},
             )
+        )
+        assert any("outside float range" in message for message in refused)
 
 
 class TestSharedFactsAgreement:
@@ -752,8 +852,10 @@ class TestSharedFactsAgreement:
         # Run 2's `c_min_override: null` is §5.4's invalid declaration; a
         # `get`-based comparison once let it read equal to run 1's omission.
         runs = [Run(concurrency=16), Run(concurrency=8192, c_min_override=None)]
-        with pytest.raises(ValueError, match="must declare the same c_min_override"):
-            write_upload(tmp_path / "acme", {SYSTEM: runs})
+        refused = refused_messages(write_upload(tmp_path / "acme", {SYSTEM: runs}))
+        assert any(
+            "must declare the same c_min_override" in message for message in refused
+        )
 
     @pytest.mark.unit
     def test_an_int_and_a_float_c_min_override_do_not_agree(self, tmp_path):
@@ -762,8 +864,10 @@ class TestSharedFactsAgreement:
             Run(concurrency=32, c_min_override=16.0),
             Run(concurrency=8192),
         ]
-        with pytest.raises(ValueError, match="must declare the same c_min_override"):
-            write_upload(tmp_path / "acme", {SYSTEM: runs})
+        refused = refused_messages(write_upload(tmp_path / "acme", {SYSTEM: runs}))
+        assert any(
+            "must declare the same c_min_override" in message for message in refused
+        )
 
 
 class TestEmptySystems:
@@ -774,5 +878,12 @@ class TestEmptySystems:
         root = tmp_path / "acme"
         write_run(root / "results" / "sys" / "model" / "r16", Run(concurrency=16))
         (root / "results" / "empty_sys").mkdir(parents=True)
-        with pytest.raises(ValueError, match="has no model directories"):
+        refused = refused_messages(Submission.from_directory(root))
+        assert any("has no model directories" in message for message in refused)
+
+    @pytest.mark.unit
+    def test_a_pool_root_holding_no_paretos_is_refused(self, tmp_path):
+        root = tmp_path / "acme"
+        (root / "results").mkdir(parents=True)
+        with pytest.raises(ValueError, match="holds no paretos"):
             Submission.from_directory(root)
