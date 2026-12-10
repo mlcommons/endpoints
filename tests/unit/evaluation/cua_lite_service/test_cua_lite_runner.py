@@ -61,7 +61,8 @@ args = sys.argv[1:]
 def opt(name):
     return args[args.index(name) + 1]
 keep = ("LITE_OPENAI_API_KEY", "OPENAI_API_KEY", "HF_HOME", "HF_HUB_OFFLINE",
-        "ARMGP_SHIM_STATE", "ARMGP_BASE", "PATH", "LITE_OSWORLD_CONFIG")
+        "ARMGP_SHIM_STATE", "ARMGP_BASE", "PATH", "LITE_OSWORLD_CONFIG",
+        "CAPSHIM_RUN_TIMEOUT", "LITE_DOCKER_RUN_TIMEOUT_S")
 tasks = [m["env_key"].split("@", 1)[1] for m in pd.read_parquet(opt("--prompt-data"))["metadata"]]
 Path(os.environ["FAKE_ARGS_OUT"]).write_text(json.dumps({
     "args": args,
@@ -219,7 +220,7 @@ def _run_dir(tmp_path):
 
 class TestRunnerChecks:
     def test_pins(self):
-        assert pins.CUA_LITE_COMMIT == "648f7809954553a2713a88151927a93223fa793a"
+        assert pins.CUA_LITE_COMMIT == "8aa3f03fbd2b5d72964f8d63fc0995f8d3a782ee"
         assert cua_lite.ENV_ID == "lite.osworld"
         assert MODEL in pins.MODELS
         assert pins.MODELS[MODEL].config_path.endswith("/lite.osworld.yaml")
@@ -640,6 +641,9 @@ class TestRun:
         env = json.loads((tmp_path / "run_args.json").read_text())["env"]
         assert env["ARMGP_BASE"] == str(base)
         assert env["ARMGP_SHIM_STATE"] == str(base / "shimstate" / "run-shard-0")
+        # CUA-Lite waits longer for `docker run` than the shim waits for a desktop
+        assert env["CAPSHIM_RUN_TIMEOUT"] == "180"
+        assert env["LITE_DOCKER_RUN_TIMEOUT_S"] == "210"
 
         # A refused run is reaped too.
         refused = tmp_path / "refused"

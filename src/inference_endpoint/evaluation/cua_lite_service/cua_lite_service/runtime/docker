@@ -11,6 +11,8 @@ containers on THIS node, one capagent.py per container (no ssh, no slots):
 Config: $CAPSHIM_CONF (JSON: images {tag: {image, id, config, tags, size, architecture}}, agent_dir, netns).
 Agent:  $CAPSHIM_AGENT (default capagent.py; capagent2.py adds the copy-on-write root filesystem, CAP_ROOTFS=overlay).
 Node:   $ARMGP_BASE (ctl dirs, pool, images), $ENROOT_DATA_PATH.  State: $ARMGP_SHIM_STATE (one JSON per container).
+run:    waits up to $CAPSHIM_RUN_TIMEOUT s (default 180) for the desktop to start; on that limit, or on SIGTERM/SIGINT,
+        it stops the agent, so a desktop nobody waits for any more does not come up later.
 """
 import fcntl, hashlib, json, os, re, signal, subprocess, sys, time, uuid
 
@@ -116,6 +118,18 @@ def cmd_run(a):
     t0 = time.time()
     p = subprocess.Popen([HOSTPY, '-I', os.path.join(AGENT_DIR, os.environ.get('CAPSHIM_AGENT', 'capagent.py')), 'run', sp], stdin=subprocess.DEVNULL,
                          stdout=open(outp, 'ab'), stderr=subprocess.STDOUT, start_new_session=True)
+
+    def stopped(signum, _frame):
+        # the caller gave up on this `docker run` (CUA-Lite sends SIGTERM when its own limit passes): a desktop left
+        # starting would come up after the caller's `docker rm -f` found nothing to remove, and nobody would remove it
+        try:
+            os.kill(p.pid, signal.SIGTERM)       # the agent stops whatever it started
+        except ProcessLookupError:
+            pass
+        err('docker run %s stopped by signal %d (capshim, %.1fs)' % (name, signum, time.time() - t0), 125)
+
+    signal.signal(signal.SIGTERM, stopped)
+    signal.signal(signal.SIGINT, stopped)
     timeout = float(os.environ.get('CAPSHIM_RUN_TIMEOUT', '180'))
     out = ''
     while time.time() - t0 < timeout:
