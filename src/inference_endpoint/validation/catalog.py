@@ -26,6 +26,7 @@ pseudo-enum classes; a check addresses them through the `ruleset` namespace of
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ import yaml
 from inference_endpoint.config.ruleset_registry import get_ruleset
 from inference_endpoint.config.rulesets.mlcommons.rules import RoundRuleset
 from inference_endpoint.config.strict_yaml import StrictLoader
+from inference_endpoint.validation.ranges import Interval
 
 
 class Catalog:
@@ -49,6 +51,16 @@ class Catalog:
         *,
         initial_cohort: str | None = None,
     ) -> None:
+        """Hold the two mappings, refusing a per-set accuracy target no gate reads.
+
+        Raises:
+            ValueError: When an accuracy set's `targets` is not one
+                `{ lower, factor }` target over a run shape (`unit_samples`,
+                `num_repeats`): such a set would otherwise drop out of the gate
+                instead of failing it.
+        """
+        for name, entry in models.items():
+            _check_set_targets(name, entry)
         self.models = models
         self.datasets = datasets
         self.initial_cohort = initial_cohort
@@ -119,9 +131,131 @@ class Catalog:
             initial_cohort=initial_cohort,
         )
 
+    def model_entry(self, name: Any) -> Mapping[str, Any] | None:
+        """The catalog entry for model `name`, or None when there is none.
+
+        Args:
+            name (Any): A declared `model_name` (anything not a string has none).
+        Returns:
+            Mapping[str, Any] | None: The entry, e.g. `models.yaml`'s
+                `wan-2.2-t2v-a14b` block; None for an unknown or non-string name.
+        """
+        entry = self.models.get(name) if isinstance(name, str) else None
+        return entry if isinstance(entry, Mapping) else None
+
+    def frames_per_sample(self, name: Any) -> float | None:
+        """Frames in one sample of model `name` when the catalog says it is video.
+
+        The one place the checker decides "video or tokens": a model whose
+        entry carries a numeric `frames_per_sample` answers in frames, anything
+        else (no entry, no key, a non-numeric value) in tokens.
+
+        Args:
+            name (Any): A declared `model_name`.
+        Returns:
+            float | None: 81 for `wan-2.2-t2v-a14b`, None for a token model.
+        """
+        entry = self.model_entry(name)
+        frames = entry.get("frames_per_sample") if entry is not None else None
+        if isinstance(frames, int | float) and not isinstance(frames, bool):
+            return frames
+        return None
+
+    def accuracy_gates(self, name: Any) -> dict[str, float]:
+        """Each accuracy set's gate for model `name`: `factor x lower` of its `targets`.
+
+        A set's own `targets` hold one `{ lower, factor }` target (checked when
+        the catalog loads), so the set's score is one number to compare. Means
+        over several sets and agentic targets are left to their own rows.
+
+        Args:
+            name (Any): A declared `model_name`.
+        Returns:
+            dict[str, float]: Set name to its gate, e.g.
+                `{"wan22_vbench": 69.7752}`; empty when no set declares one.
+        """
+        entry = self.model_entry(name)
+        sets = entry.get("accuracy_datasets") if entry is not None else None
+        if not isinstance(sets, Mapping):
+            return {}
+        gates: dict[str, float] = {}
+        for set_name, spec in sets.items():
+            targets = spec.get("targets") if isinstance(spec, Mapping) else None
+            if not isinstance(targets, Mapping):
+                continue
+            (target,) = targets.values()
+            gate = _lower_gate(target)
+            if gate is not None:
+                gates[set_name] = gate
+        return gates
+
+    def accuracy_samples(self, name: Any) -> dict[str, int]:
+        """Each gated set's required scored-sample count for model `name`.
+
+        The count is the set's run shape, `unit_samples x num_repeats`: a gate
+        is met only on a complete pass, since a score averages only the samples
+        that were scored.
+
+        Args:
+            name (Any): A declared `model_name`.
+        Returns:
+            dict[str, int]: Set name to its count, e.g. `{"wan22_vbench": 248}`.
+        """
+        entry = self.model_entry(name)
+        sets = entry.get("accuracy_datasets") if entry is not None else None
+        if not isinstance(sets, Mapping):
+            return {}
+        return {
+            set_name: spec["unit_samples"] * spec["num_repeats"]
+            for set_name, spec in sets.items()
+            if isinstance(spec, Mapping) and isinstance(spec.get("targets"), Mapping)
+        }
+
     def scopes(self) -> dict[str, dict[str, Any]]:
         """What the `ruleset` namespace of `Ref.resolve` answers, for `Node.scopes`."""
         return {"models": self.models, "datasets": self.datasets}
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _check_set_targets(model: str, entry: Any) -> None:
+    """Refuse a per-set `targets` block no gate reads (see `Catalog.__init__`)."""
+    sets = entry.get("accuracy_datasets") if isinstance(entry, Mapping) else None
+    if not isinstance(sets, Mapping):
+        return
+    for set_name, spec in sets.items():
+        if not isinstance(spec, Mapping) or "targets" not in spec:
+            continue
+        where = f"models.{model}.accuracy_datasets.{set_name}"
+        targets = spec["targets"]
+        if not isinstance(targets, Mapping) or len(targets) != 1:
+            raise ValueError(f"{where}.targets must hold exactly one target")
+        ((metric, target),) = targets.items()
+        if _lower_gate(target) is None:
+            raise ValueError(
+                f"{where}.targets.{metric} must be {{ lower, factor }} with "
+                f"numeric values, got {target!r}"
+            )
+        if not (
+            _is_count(spec.get("unit_samples")) and _is_count(spec.get("num_repeats"))
+        ):
+            raise ValueError(
+                f"{where} needs positive integer unit_samples and num_repeats "
+                "beside its targets"
+            )
+
+
+def _lower_gate(target: Any) -> float | None:
+    """`factor x lower` of a `{ lower, factor }` target, or None for any other form."""
+    if not isinstance(target, Mapping) or set(target) != {"lower", "factor"}:
+        return None
+    lower, factor = target["lower"], target["factor"]
+    numbers = (lower, factor)
+    if not all(isinstance(v, int | float) and not isinstance(v, bool) for v in numbers):
+        return None
+    return Interval.for_accuracy_gate(lower, factor).lo
 
 
 def _load_mapping(path: Path) -> dict[str, Any]:

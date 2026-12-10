@@ -190,16 +190,17 @@ Sixteen modules. Each entry is the role first, then the names you will grep for.
     `concurrency`/`offline`, its own `system_desc.json`, and
     `result_summary.json`'s `system_tps` (the read's Section 4.4 alias: the
     steady window's TPS where one holds, the whole-run `tps` otherwise;
-    `full_run_system_tps` names the whole-run value) — refusing each missing,
-    mistyped, or unrepresentable fact at load (a `NaN`/`Infinity` `system_tps`,
-    or an integer no `float` can widen, would otherwise judge quietly or crash a
-    derivation). A numeric string reads as the number it spells
-    (`refs.decode_number`, the rule the ref table applies to its declared
-    leaves). `Point.point_power_kw` derives `provisioned_power_kw x Y/N`
-    (Section 4.5.2/4.5.3, 2dp-rounded-once). `Point` excludes mutable
-    declaration containers from generated hashes. `nodes_used` accepts only a
-    list or null; `dp_shortfall` accepts only a mapping or null. Other non-null
-    containers raise `ValueError` at load.
+    `full_run_system_tps` names the whole-run value; a video model's
+    `system_fps`, frames per second) — refusing each missing, mistyped, or
+    unrepresentable fact at load (a `NaN`/`Infinity` `system_tps`, or an integer
+    no `float` can widen, would otherwise judge quietly or crash a derivation).
+    A numeric string reads as the number it spells (`refs.decode_number`, the
+    rule the ref table applies to its declared leaves). `Point.point_power_kw`
+    derives `provisioned_power_kw x Y/N` (Section 4.5.2/4.5.3,
+    2dp-rounded-once). `Point` excludes mutable declaration containers from
+    generated hashes. `nodes_used` accepts only a list or null; `dp_shortfall`
+    accepts only a mapping or null. Other non-null containers raise `ValueError`
+    at load.
 
 - **`pareto.py`** — the per-pareto derivation unit and its lazy derived fields.
 

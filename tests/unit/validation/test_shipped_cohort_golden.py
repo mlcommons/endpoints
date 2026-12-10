@@ -268,3 +268,223 @@ class TestShippedCohortGolden:
         _build_upload(root, api_key="sk-live-abc123")
         assert main([str(COHORT), str(root)]) == 1
         assert "point_api_key_redacted" in capsys.readouterr().out
+
+
+T2V_MODEL = "wan-2.2-t2v-a14b"
+# The BF16 VBench reference and its 0.99 gate (MLPerf text_to_video).
+T2V_REFERENCE = 70.48
+T2V_GATE = 0.99 * T2V_REFERENCE
+# sha256 of the reference fixed_latent.pt the server loads.
+T2V_LATENT = "55b16771aff295da3978aef8075bfbe2d5d8b2d5eeaa36bd65cb73dc54e33e6f"
+# The wan22_vbench run shape (unit_samples x num_repeats) in the cohort catalog.
+T2V_PROMPTS = 248
+
+
+def _to_t2v(root: Path, *, score: float) -> None:
+    """Turn the golden upload into WAN 2.2 video runs.
+
+    A video run has no tokens: `tps` is null, there is no TPOT or OSL, and the
+    VBench score sits under the `wan22_vbench` dataset.
+    """
+    results = root / "results" / SYSTEM
+    (results / MODEL).rename(results / T2V_MODEL)
+    for run_dir in (results / T2V_MODEL).iterdir():
+        summary = json.loads((run_dir / "result_summary.json").read_text())
+        for key in ("tpot", "output_sequence_lengths", "osl", "ttft"):
+            summary.pop(key, None)
+        summary["tps"] = None
+        summary["qps"] = 1.0
+        summary["n_samples_failed"] = 0
+        (run_dir / "result_summary.json").write_text(json.dumps(summary))
+        point = yaml.safe_load((run_dir / "point.yaml").read_text())
+        point["model_name"] = T2V_MODEL
+        point["dataset_name"] = "wan22_perf"
+        point["fixed_latent_sha256"] = T2V_LATENT
+        (run_dir / "point.yaml").write_text(yaml.safe_dump(point))
+        accuracy = run_dir / "accuracy_results.json"
+        if accuracy.exists():
+            doc = json.loads(accuracy.read_text())
+            doc["accuracy_scores"][0].update(
+                {
+                    "dataset_name": "wan22_vbench",
+                    "score": score,
+                    "unit_samples": T2V_PROMPTS,
+                    "total_samples": T2V_PROMPTS,
+                    "response_counts": {"scored": T2V_PROMPTS},
+                }
+            )
+            accuracy.write_text(json.dumps(doc))
+
+
+_FILES = {
+    "summary": "result_summary.json",
+    "point": "point.yaml",
+    "accuracy": "accuracy_results.json",
+}
+OFFLINE_RUN = f"r{OFFLINE_CONCURRENCY}"
+# Stands for the first run that carries an accuracy result.
+ACCURACY_RUN = "accuracy"
+
+
+def _case(id_: str, row: str, *, run: str = "r8", ok: bool = False, **edits) -> Any:
+    return pytest.param(run, edits, row, ok, id=id_)
+
+
+# Each edit breaks one thing in an otherwise conforming upload and `row` is the
+# check that must catch it; an `ok` edit sits exactly on the limit and passes.
+VIDEO_EDITS = [
+    _case(
+        "score-under-the-gate",
+        "point_accuracy_gate",
+        run=ACCURACY_RUN,
+        accuracy=lambda d: d["accuracy_scores"][0].update(score=T2V_GATE - 0.01),
+    ),
+    _case(
+        "no-latency",
+        "point_latency_p90_positive",
+        summary=lambda d: d.update(latency={"percentiles": {"90.0": 0}}),
+    ),
+    _case(
+        "under-the-clip-floor",
+        "point_sample_count_floor_wan22",
+        summary=lambda d: d.update(n_samples_completed=49),
+    ),
+    _case(
+        "clip-floor-under-any-dataset-name",
+        "point_sample_count_floor_wan22",
+        point=lambda d: d.update(dataset_name="prompts"),
+        summary=lambda d: d.update(n_samples_completed=5),
+    ),
+    _case(
+        "dedicated-offline-short-of-a-full-pass",
+        "point_offline_sample_count_wan22",
+        run=OFFLINE_RUN,
+        summary=lambda d: d.update(n_samples_completed=T2V_PROMPTS - 1),
+    ),
+    _case(
+        "failed-clip",
+        "point_video_no_failed_samples",
+        summary=lambda d: d.update(n_samples_failed=1),
+    ),
+    _case(
+        "floor-counts-generated-clips-not-failures",
+        "point_sample_count_floor_wan22",
+        summary=lambda d: d.update(n_samples_failed=d["n_samples_completed"]),
+    ),
+    _case(
+        "token-tps-on-a-video-run",
+        "point_video_no_token_tps",
+        summary=lambda d: d.update(tps=3.0),
+    ),
+    _case(
+        "missing-fixed-latent",
+        "point_fixed_latent_declared",
+        point=lambda d: d.pop("fixed_latent_sha256"),
+    ),
+    _case(
+        "wrong-fixed-latent",
+        "point_fixed_latent_declared",
+        point=lambda d: d.update(fixed_latent_sha256="0" * 64),
+    ),
+    # One point of the WAN 2.2 curve declares a token model (with its tps).
+    _case(
+        "pareto-mixing-models",
+        "pareto_single_model",
+        point=lambda d: d.update(model_name=MODEL),
+        summary=lambda d: d.update(tps=1.0),
+    ),
+    # A blank name would skip that point's gate, latent and frame-rate checks.
+    _case(
+        "blank-model-name",
+        "pareto_single_model",
+        point=lambda d: d.update(model_name=""),
+        summary=lambda d: d.update(tps=1.0),
+    ),
+    _case(
+        "at-the-clip-floor",
+        "point_sample_count_floor_wan22",
+        ok=True,
+        summary=lambda d: d.update(n_samples_completed=50),
+    ),
+    _case(
+        "dedicated-offline-at-a-full-pass",
+        "point_offline_sample_count_wan22",
+        run=OFFLINE_RUN,
+        ok=True,
+        summary=lambda d: d.update(n_samples_completed=T2V_PROMPTS),
+    ),
+]
+
+
+@pytest.mark.unit
+class TestShippedCohortVideo:
+    """A video upload is judged on frames, latency and VBench, not tokens."""
+
+    @staticmethod
+    def _video_upload(tmp_path: Path) -> Path:
+        root = tmp_path / "upload"
+        _build_upload(root)
+        _to_t2v(root, score=T2V_REFERENCE)
+        return root
+
+    @staticmethod
+    def _edit(root: Path, name: str, edit, run: str = "r8") -> None:
+        models = root / "results" / SYSTEM / T2V_MODEL
+        if run == ACCURACY_RUN:
+            runs = sorted(models.iterdir())
+            run = next(r.name for r in runs if (r / _FILES["accuracy"]).exists())
+        path = models / run / name
+        as_json = name.endswith(".json")
+        text = path.read_text()
+        doc = json.loads(text) if as_json else yaml.safe_load(text)
+        edit(doc)
+        path.write_text(json.dumps(doc) if as_json else yaml.safe_dump(doc))
+
+    def _apply(self, root: Path, run: str, edits: dict) -> None:
+        for document, edit in edits.items():
+            self._edit(root, _FILES[document], edit, run=run)
+
+    def test_a_conforming_video_upload_is_checked_on_latency_not_tokens(
+        self, tmp_path, capsys
+    ):
+        root = self._video_upload(tmp_path)
+        assert main([str(COHORT), str(root)]) == 0
+        captured = capsys.readouterr()
+        out = captured.out + captured.err
+        assert "NEVER-RAN point_tpot_p90_positive" in out
+        assert "NEVER-RAN point_output_tokens_present" in out
+        assert "point_latency_p90_positive ran at 8 instance(s)" in out
+        assert "point_accuracy_gate ran at 5 instance(s)" in out
+        assert "point_fixed_latent_declared ran at 8 instance(s)" in out
+
+    @pytest.mark.parametrize(("run", "edits", "row", "ok"), VIDEO_EDITS)
+    def test_an_edited_video_upload(self, tmp_path, capsys, run, edits, row, ok):
+        root = self._video_upload(tmp_path)
+        self._apply(root, run, edits)
+        assert main([str(COHORT), str(root)]) == (0 if ok else 1)
+        assert (f"FAIL {row}" in capsys.readouterr().out) is not ok
+
+    def test_an_elected_offline_point_needs_a_full_pass(self, tmp_path, capsys):
+        root = self._video_upload(tmp_path)
+        shutil.rmtree(root / "results" / SYSTEM / T2V_MODEL / OFFLINE_RUN)
+        run = f"r{MAX_SUPPORTED}"
+        self._edit(root, "point.yaml", lambda d: d.update(offline="elected"), run=run)
+        self._edit(
+            root,
+            "result_summary.json",
+            lambda d: d.update(n_samples_completed=T2V_PROMPTS - 1),
+            run=run,
+        )
+        main([str(COHORT), str(root)])
+        assert "FAIL point_offline_sample_count_wan22" in capsys.readouterr().out
+
+    def test_an_uppercase_latent_checksum_is_the_same_checksum(self, tmp_path):
+        root = self._video_upload(tmp_path)
+        for run in sorted((root / "results" / SYSTEM / T2V_MODEL).iterdir()):
+            self._edit(
+                root,
+                "point.yaml",
+                lambda d: d.update(fixed_latent_sha256=f" {T2V_LATENT.upper()}\n"),
+                run=run.name,
+            )
+        assert main([str(COHORT), str(root)]) == 0
