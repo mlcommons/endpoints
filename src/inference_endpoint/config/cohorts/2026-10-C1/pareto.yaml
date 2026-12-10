@@ -64,6 +64,41 @@ pareto_offline_absent_for_agentic:
   assert:
     - { over: derived.offline_points, aggregate: count, op: eq, value: 0 }
 
+pareto_seed_set_membership:
+  description: Every point's declared seed-set id appears in the pinned official seedset.yaml.
+  rule: "Endpoints Policy §4.6, Seeds."
+  fix: Set `seed_set` to the id of an entry in the official seedset.yaml.
+  severity: fail
+  assert:
+    - over: derived.unknown_seed_sets
+      aggregate: count
+      op: eq
+      value: 0
+
+pareto_seed_set_adoption:
+  description: The initial target matches the validated cohort directory's name and the set's adoption window, and amendments retain the original set.
+  rule: "Endpoints Policy §4.6, Seeds."
+  fix: Set the initial target_cohort to the validated cohort directory's name within that set's adoption window, and retain the original set on amendments.
+  severity: fail
+  assert:
+    - over: derived.seed_adoption_misses
+      aggregate: count
+      op: eq
+      value: 0
+
+# The policy also publishes an optional `model_seed`; the client never records
+# one, so no client artifact can carry it for this check.
+pareto_seed_runtime_match:
+  description: Every point's two runtime seeds match its declared published set.
+  rule: "Endpoints Policy §2.1.1, Run Configuration; §4.6, Seeds."
+  fix: Re-run the flagged points with both runtime seeds from each point's declared entry in the official seedset.yaml.
+  severity: fail
+  assert:
+    - over: derived.seed_runtime_mismatch_points
+      aggregate: count
+      op: eq
+      value: 0
+
 pareto_accuracy_run_count:
   description: A non-agentic pareto carries exactly N accuracy validation results.
   rule: "Endpoints Policy §4.3, Accuracy Metric; §9.1, Accuracy run count."

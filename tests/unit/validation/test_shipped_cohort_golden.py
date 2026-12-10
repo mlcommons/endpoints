@@ -35,6 +35,7 @@ import yaml
 from inference_endpoint.commands.benchmark.accuracy import write_accuracy_results
 from inference_endpoint.config.schema import BenchmarkConfig
 from inference_endpoint.config.schema import TestType as BenchmarkTestType
+from inference_endpoint.config.seed_policy import load_seedset
 from inference_endpoint.metrics.report import Report
 from inference_endpoint.validation.__main__ import main
 
@@ -57,9 +58,10 @@ OFFLINE_CONCURRENCY = FLOOR
 # submitter's-choice points get non-blocking `point_accuracy_present` warns.
 ACCURACY_POINTS = (8, 16, 64, 2048, OFFLINE_CONCURRENCY)
 FAILED_SAMPLE_POINT = 64
-SET_A = {
-    "scheduler_random_seed": 10487924139932647040,
-    "dataloader_random_seed": 586478644936801402,
+_PUBLISHED_SEED = load_seedset().seed_sets[0]
+_RUNTIME_SEEDS = {
+    "scheduler_random_seed": _PUBLISHED_SEED.scheduler_rng_seed,
+    "dataloader_random_seed": _PUBLISHED_SEED.sample_index_rng_seed,
 }
 
 
@@ -146,15 +148,15 @@ def _point_yaml(
         "model_name": MODEL,
         "model_precision": "FP16",
         "runtime_settings": {
-            "runtime": dict(SET_A),
+            "runtime": dict(_RUNTIME_SEEDS),
             "load_pattern": {"type": load_pattern},
             "client": {"stream_all_chunks": True, "api_key": api_key},
             "warmup": {"enabled": True, "n_requests": 160, "salt": True},
         },
-        "seed_set": "A",
+        "seed_set": _PUBLISHED_SEED.id,
         "shared_docs": "docs",
         "shared_src": "src",
-        "target_cohort": "2026-10-C1",
+        "target_cohort": _PUBLISHED_SEED.cohorts[0],
         "warmup": {
             "concurrency": 16,
             "data_source": "mlperf-perf-dataset-v1 validation split",
@@ -268,3 +270,29 @@ class TestShippedCohortGolden:
         _build_upload(root, api_key="sk-live-abc123")
         assert main([str(COHORT), str(root)]) == 1
         assert "point_api_key_redacted" in capsys.readouterr().out
+
+    @pytest.mark.unit
+    def test_curve_wide_seed_failure_is_one_pareto_finding(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        _build_upload(root)
+        path = root / "results" / SYSTEM / MODEL / "r8" / "point.yaml"
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        config["runtime_settings"]["runtime"]["scheduler_random_seed"] += 1
+        path.write_text(yaml.safe_dump(config, sort_keys=True), encoding="utf-8")
+
+        assert main([str(COHORT), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert out.count("FAIL pareto_seed_runtime_match") == 1
+        assert "point_seed_runtime_match" not in out
+
+    @pytest.mark.unit
+    def test_a_non_calendar_target_cohort_fails_the_shape_check(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        _build_upload(root)
+        path = root / "results" / SYSTEM / MODEL / "r8" / "point.yaml"
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        config["target_cohort"] = "2026-99-C1"
+        path.write_text(yaml.safe_dump(config, sort_keys=True), encoding="utf-8")
+
+        assert main([str(COHORT), str(root)]) == 1
+        assert "FAIL point_target_cohort_shape" in capsys.readouterr().out

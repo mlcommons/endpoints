@@ -7,7 +7,8 @@ maintainers and reviewers, not for check authors.
 
 ## 1. Module map
 
-Sixteen modules. Each entry is the role first, then the names you will grep for.
+Seventeen modules. Each entry is the role first, then the names you will grep
+for.
 
 - **`__main__.py`** — the user-facing CLI. `main(argv) -> exit code` (argparse)
   wires `Cohort.from_directory` + `Cohort.catalog()` +
@@ -163,11 +164,15 @@ Sixteen modules. Each entry is the role first, then the names you will grep for.
 - **`sentinels.py`** — the shared `MISSING` sentinel. `value is MISSING` is the
   fact's absence, distinct from a stored null.
 
-- **`catalog.py`** — `Catalog.from_ruleset` derives it from the registered round
-  the cohort's manifest names (`models.py`/`datasets.py`);
+- **`catalog.py`** — `Catalog.from_ruleset` derives the model and dataset
+  mappings from the registered round the cohort's manifest names;
   `Catalog.from_directory` reads a development `models.yaml`/`datasets.yaml`
   pair into the same plain dicts. `Catalog.scopes()` is the `ruleset` root's
-  payload. `initial_cohort` carries explicit input identity without policy I/O.
+  payload. The keyword-only `seed_policy` constructor argument accepts an
+  explicitly supplied immutable policy. Otherwise, the memoizing
+  `Catalog.seed_policy` property calls `load_seedset()` on its first access
+  only. `initial_cohort` carries explicit input identity without policy I/O.
+  Hand-built catalogs have no implicit identity or policy.
 
 - **`accuracy.py`** — canonical and producer-shaped accuracy document readers.
 
@@ -201,6 +206,13 @@ Sixteen modules. Each entry is the role first, then the names you will grep for.
     list or null; `dp_shortfall` accepts only a mapping or null. Other non-null
     containers raise `ValueError` at load.
 
+- **`seed_checks.py`** — the three policy-backed Pareto seed derivations.
+  `unknown_seed_sets` owns published-set membership. `seed_adoption_misses`
+  binds the original submission to its cohort and retains its set across
+  amendments. `seed_runtime_mismatch_points` checks both runtime seed pairs.
+  `pareto.py` imports these functions as private aliases and exposes them as
+  methods, keeping their policy evidence handling in this module.
+
 - **`pareto.py`** — the per-pareto derivation unit and its lazy derived fields.
 
   - `Pareto` (frozen `system_desc` + ordered `points`) is one
@@ -210,13 +222,15 @@ Sixteen modules. Each entry is the role first, then the names you will grep for.
     (Section 5.6's `<= 32`), `point_count`/`point_count_min` (Section 5.3),
     `uncovered_regions` (Section 5.4's coverage gaps), `offline_points` (Section
     5.7's presence), `accuracy_run_count`/ `accuracy_run_count_requirement`
-    (Section 4.3), `agentic` (the catalog's benchmark flag),
-    `out_of_range_points` (Section 5.4's Concurrency-in-range row), `derived()`
-    (the lazy `derived.<name>` facts-projection), and `_validate_shape`, which
-    refuses shapes the derivations would trip on. Points must agree on their
-    `max_supported_concurrency`/`c_min_override` by presence and typed value
-    (`_shared_facts`), so a later run's `null` override cannot compare equal to
-    a first run's omission.
+    (Section 4.3), `agentic` (the catalog's benchmark flag), the public
+    `catalog` property, `seed_policy` (the catalog's lazily loaded policy), and
+    the three seed methods delegated to `seed_checks.py`. The remaining methods
+    are `out_of_range_points` (Section 5.4's Concurrency-in-range row),
+    `derived()` (the lazy `derived.<name>` facts-projection), and
+    `_validate_shape`, which refuses shapes the derivations would trip on.
+    Points must agree on their `max_supported_concurrency`/`c_min_override` by
+    presence and typed value (`_shared_facts`), so a later run's `null` override
+    cannot compare equal to a first run's omission.
 
 - **`submission.py`** — the uploaded tree and its node-to-pareto lookup.
 
@@ -494,6 +508,38 @@ Each formula below is anchored to the Endpoints Policy section it implements.
   `model_name` (`node.root().ruleset`, the cohort's catalog), falling back to
   the declared shape for an unknown model or no catalog at all.
 
+- **`Pareto.unknown_seed_sets()`** — Section 4.6's published-set membership. It
+  returns one entry per point whose declaration names no published set, without
+  deduplication. An absent or falsey declaration reads as `<missing>`. This
+  derivation does not use `initial_cohort`. Adoption and runtime checking skip
+  unknown IDs because no published adoption window or seed pair exists.
+
+- **`Pareto.seed_adoption_misses()`** — Section 4.6's original-submission
+  binding. It requires `pareto.catalog.initial_cohort` and raises `ValueError`
+  when that identity is absent. This requirement applies only to adoption, not
+  to membership or runtime checking. Among points with published set IDs, the
+  earliest canonical `target_cohort` selects the original set. That target must
+  equal `initial_cohort` and lie in the original set's four-cohort adoption
+  window. Every later amendment must retain the original set ID, but may move
+  beyond that window rather than restart adoption with a new set or cohort. If
+  no canonical target exists, every published-set record is an adoption miss. If
+  an original target exists, malformed targets on other points remain misses. An
+  absent target reads as `<missing>`. A malformed submission target produces an
+  adoption miss such as `A at not-an-adoptable-cohort`, not a seed policy
+  parsing failure.
+
+- **`Pareto.seed_runtime_mismatch_points()`** — Section 4.6's runtime check. For
+  each point with a published set ID, it reads `runtime_settings.runtime` in
+  `point.yaml`. The policy pair is `scheduler_rng_seed` with
+  `sample_index_rng_seed`. The client pair is `scheduler_random_seed` with
+  `dataloader_random_seed`. At least one complete pair must be present, and
+  every present pair must independently match the selected set. A partial pair,
+  a missing runtime mapping, or disagreement under either spelling fails the
+  point. Agreement under one spelling cannot hide disagreement under the other.
+  Values use exact integer decoding, reject booleans, and preserve uint64
+  strings without float conversion. The result contains failing point
+  concurrencies. Unknown set IDs produce no runtime mismatch.
+
 - **`Pareto.out_of_range_points(regions)`** —
   `tuple(p for p in points if p.offline != "dedicated" and p.concurrency not in regions.coverage())`,
   Section 5.4's Concurrency-in-range row. A dedicated Offline point is exempt:
@@ -537,17 +583,44 @@ Each formula below is anchored to the Endpoints Policy section it implements.
 
 - **Derivations are exposed as fields `Ref` reads, and that exposure is
   priced.** The `derived.<name>` names are exactly `_DERIVATION_METHODS`' keys,
-  published as `DERIVATION_NAMES`: `offline_ordering`, `point_cap`,
-  `point_count`, `point_count_min`, `accuracy_run_count`,
+  published as `DERIVATION_NAMES`. The thirteen names are `offline_ordering`,
+  `point_cap`, `point_count`, `point_count_min`, `accuracy_run_count`,
   `accuracy_run_count_requirement`, `uncovered_regions`, `offline_points`,
-  `agentic`, `out_of_range_points`. `Point.point_power_kw` and
-  `Interval.for_accuracy_gate` stay **method-only**: their inputs
-  (provisioned/engaged node counts; the per-model reference score and gate
-  factor) are carried on no fact the rows can reach today, so they price into
-  the rows that need them (the per-point denominator and accuracy-gate rows)
-  together with the carries those rows bring. `Regions.covers`' row use is
-  `regions.by_kind.<kind>` membership (`op: in`) — the shape the stub cohort in
-  `tests/assets/cohorts/stub/` writes.
+  `agentic`, `unknown_seed_sets`, `seed_adoption_misses`,
+  `seed_runtime_mismatch_points`, and `out_of_range_points`.
+  `Point.point_power_kw` and `Interval.for_accuracy_gate` stay **method-only**:
+  their inputs (provisioned/engaged node counts; the per-model reference score
+  and gate factor) are carried on no fact the rows can reach today, so they
+  price into the rows that need them (the per-point denominator and
+  accuracy-gate rows) together with the carries those rows bring.
+  `Regions.covers`' row use is `regions.by_kind.<kind>` membership (`op: in`) —
+  the shape the stub cohort in `tests/assets/cohorts/stub/` writes.
+
+- **One immutable parser supplies configuration and validation.** The shared
+  `config/seed_policy.py` module parses the pinned manifest through
+  `StrictLoader` into frozen `SeedPolicy` and `SeedSet` objects. It preserves
+  both uint64 runtime seeds, exact numeric version spelling, canonical adoption
+  cohorts, and optional `model_seed` metadata. Endpoint ruleset constructors and
+  validation use this same `load_seedset()` parser. `model_seed` does not become
+  a `RoundRuleset` field, and no client-artifact check requires it.
+
+- **Published registry identities do not follow the global policy version.**
+  `SeedPolicy.registry_version()` keys `_PUBLISHED_REGISTRY_VERSIONS` by set ID
+  and first adoptable cohort. Set A therefore remains
+  `mlperf-endpoints-v1.0-2026-10-C1-A`, and set B remains
+  `mlperf-endpoints-v1.0-2026-11-C0-B`. A newly published identity needs a pin
+  before the global version advances. Cached `endpoint_rulesets()` takes its
+  versions and both runtime seeds from the selected entries.
+  `current_endpoint_ruleset()` selects set A by `seed_set`, not manifest order,
+  so `mlperf-endpoints-current` retains its identity after reordering.
+
+- **Registry discovery is independent of policy loading.** Reserved endpoint
+  names come from the published-identity table. Registry import,
+  `list_rulesets()`, reserved-name registration checks, unknown-name
+  suggestions, and inference or edge lookup do not read the policy. Looking up a
+  reserved endpoint name materializes all endpoint sets and current through the
+  cached constructors. Custom registration cannot claim a reserved name, and
+  existing inference rulesets remain available without the policy payload.
 
 - **The strict loader refuses duplicate keys, `<<` merge keys and all YAML
   aliases.** Alias fan-out can re-walk shared subtrees exponentially, and silent

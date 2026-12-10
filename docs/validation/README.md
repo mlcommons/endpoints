@@ -16,6 +16,52 @@ Policy and rule references live in
 [`mlcommons/endpoints_policies`](https://github.com/mlcommons/endpoints_policies/blob/4ba8224dc746/endpoints_rules.md)
 (commit-pinned). Check descriptions cite the exact section they enforce.
 
+The repository pins `mlcommons/endpoints_policies` at
+`src/inference_endpoint/config/policies` with a gitlink. Run
+`git submodule update --init --recursive` after cloning and whenever the pinned
+revision changes. Validation uses this pinned policy and never downloads
+replacement policy data at runtime.
+
+Each wheel includes only `inference_endpoint/config/policies/seedset.yaml` from
+the policy checkout. The wheel excludes all other policy payload and checkout
+metadata. Installed validation therefore reads the packaged manifest without
+requiring the source checkout.
+
+### Seed evidence and Pareto checks
+
+Each run's `point.yaml` declares `seed_set` and `target_cohort`. Its
+`runtime_settings.runtime` block supplies at least one complete seed pair:
+
+- policy spelling: `scheduler_rng_seed` and `sample_index_rng_seed`
+- client spelling: `scheduler_random_seed` and `dataloader_random_seed`
+
+Every present pair must independently match the selected published set. A
+partial pair or disagreement under either spelling fails runtime checking, even
+when the other pair agrees. Unknown seed IDs belong to the membership check.
+
+`Catalog.seed_policy` memoizes `load_seedset()` on first access. Pareto seed
+methods obtain the policy through `Pareto.seed_policy()` only when a seed
+derivation needs it. Three Pareto derivations expose the evidence to cohort
+rows:
+
+- `derived.unknown_seed_sets` lists declarations absent from the pinned policy.
+- `derived.seed_adoption_misses` binds the earliest canonical target to the
+  original cohort directory and its set's adoption window. Later amendments must
+  retain that set, although they may target later cohorts.
+- `derived.seed_runtime_mismatch_points` lists concurrencies with missing,
+  partial, or disagreeing runtime seed evidence.
+
+A malformed `target_cohort` becomes an adoption miss, not a policy parsing
+error. Missing targets and falsey or missing seed declarations read as
+`<missing>` in their corresponding derivation results. An absent
+`Catalog.initial_cohort` raises `ValueError` only for the adoption derivation;
+membership and runtime derivations do not read that identity. Unknown IDs are
+excluded from adoption and runtime comparisons because no published values exist
+for them.
+
+The optional `model_seed` remains parsed policy metadata. Client artifacts do
+not supply corresponding evidence, so these checks do not compare it.
+
 ## 2. How cohort submission checks work
 
 The user-facing artifact is a directory of YAML files, which store submission
@@ -677,9 +723,8 @@ unchecked).
     (`point.result_summary.system_tps`, ...)
   - `<scope>.accuracy_results.<key>` - `accuracy_results.json`
   - `<scope>.results.<key>` - `results.json` (the results summary rollup)
-- `derived.<name>` - one pareto's named derivations (see `DESIGN.md` for each
-  source formula). They are per-pareto, so only `pareto.yaml`/`point.yaml` rows
-  may name it:
+- `derived.<name>` - the thirteen per-pareto derivations (see `DESIGN.md` for
+  each source formula). Only `pareto.yaml`/`point.yaml` rows may name them:
   - `derived.offline_ordering` - Section 5.7.2's pair-of-clauses verdict
   - `derived.point_cap` - Section 5.6's `<=32`
   - `derived.point_count` - the pareto's measurement-point count
@@ -690,6 +735,12 @@ unchecked).
   - `derived.offline_points` - the points carrying an `offline` declaration
   - `derived.agentic` - the catalog's agentic flag for the declared model (the
     declared shape's reading where no catalog entry exists)
+  - `derived.unknown_seed_sets` - declarations outside the pinned seed policy;
+    missing or falsey declarations read as `<missing>`
+  - `derived.seed_adoption_misses` - original-cohort, adoption-window, malformed
+    target, and amendment-retention misses
+  - `derived.seed_runtime_mismatch_points` - concurrencies with missing,
+    partial, or disagreeing runtime seed pairs
   - `derived.out_of_range_points` - Section 5.4's flagged points tuple
 - `ruleset` - the packaged ruleset the cohort's `cohort.yaml` names (a
   registered round, e.g. `mlperf-inference-v6.1`):

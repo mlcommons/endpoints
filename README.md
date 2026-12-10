@@ -17,6 +17,7 @@ QPS. Part of [MLCommons](https://mlcommons.org/).
 ```bash
 git clone https://github.com/mlcommons/endpoints.git
 cd endpoints
+git submodule update --init --recursive
 uv sync
 ```
 

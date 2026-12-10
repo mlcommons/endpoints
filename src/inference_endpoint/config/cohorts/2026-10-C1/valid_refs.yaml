@@ -85,8 +85,11 @@ point:
         min_issue_duration_ms: { type: int }
         max_issue_duration_ms: { type: int }
         n_samples_to_issue: { type: int }
-        scheduler_random_seed: { type: int }
-        dataloader_random_seed: { type: int }
+        scheduler_rng_seed: { type: int, nullable: true }
+        sample_index_rng_seed: { type: int, nullable: true }
+        model_seed: { type: int, nullable: true }
+        scheduler_random_seed: { type: int, nullable: true }
+        dataloader_random_seed: { type: int, nullable: true }
       load_pattern:
         type:
           {

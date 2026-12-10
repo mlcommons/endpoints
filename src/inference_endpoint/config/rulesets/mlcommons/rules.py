@@ -26,10 +26,12 @@ import copy
 import random
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import cache
 
 from .... import metrics
 from ...ruleset_base import BenchmarkSuiteRuleset
 from ...runtime_settings import RuntimeSettings
+from ...seed_policy import load_seedset
 from ...user_config import UserConfig
 from . import models
 
@@ -141,6 +143,8 @@ class _RuntimeSettings(RuntimeSettings):
 @dataclass(frozen=True)
 class RoundRuleset(BenchmarkSuiteRuleset):
     benchmark_rulesets: dict[models._Model, dict[OptimizationPriority, PerModelRuleset]]
+    # Identifier of the official Endpoints seed-policy entry this round pins.
+    seed_set: str | None = None
 
     def apply_user_config(
         self,
@@ -335,64 +339,40 @@ _edge_v0_1 = RoundRuleset(
 EDGE_CURRENT = _edge_v0_1
 
 
-# --- MLPerf Endpoints v1.0 seed set ---
-#
-# Endpoints publishes its own seeds on its own rotation, independent of the
-# MLPerf Inference rounds above: a seed set per publication cohort, refreshed
-# every two cohorts, each set adoptable for four. A submission binds to one set
-# and keeps it for its full Pareto-update window. Values are transcribed
-# verbatim from cohort 2026-10-C1, set A, pinned to a specific upstream commit
-# so the transcription stays re-verifiable (the branch itself is mutable):
-# https://github.com/mlcommons/endpoints_policies/blob/5279b845b8492b02742a66d31cee09d9512f7e1d/seedset.yaml
-#
-# The cohort ID and set ID are both carried in the version string: `seed_sets`
-# is a list keyed by `id`, so a cohort may publish more than one set, and the
-# version is the registry key. A later cohort — or a second set within this
-# cohort — adds a sibling round rather than editing this one. Endpoints
-# characterizes a Pareto curve rather than gating per-model TTFT/TPOT, so there
-# are no per-model rulesets to declare: this round exists to pin seeds, and the
-# legacy per-model `apply_user_config` path correctly refuses it.
-#
-# The set also publishes a third seed, `model_seed: 9315206023656308754`, which
-# is not pinned here. Its purpose is undocumented: `model_seed` appears nowhere
-# in endpoints_rules.md or endpoints_submission_rules.md at the commit above —
-# only in seedset.yaml, which gives no definition. Submission rules §4.6 says
-# the set drives "request-issue / sample order, and the per-query salt"; this
-# round maps the first two, leaving the salt RNG unaccounted for. Pinning the
-# third seed awaits a definition from MLCommons of what it seeds.
-_endpoints_v1_0_2026_10_C1_A = RoundRuleset(
-    version="endpoints-v1.0-2026-10-C1-A",
-    scheduler_rng_seed=10487924139932647040,
-    sample_index_rng_seed=586478644936801402,
-    benchmark_rulesets={},
-)
+# Endpoints seed sets rotate independently of MLPerf Inference rounds. The
+# pinned submodule is the sole source of their values and adoption metadata.
+_CURRENT_SEED_SET_ID = "A"
 
-# Set B, cohort 2026-11-C0; `model_seed` unpinned as for set A:
-# https://github.com/mlcommons/endpoints_policies/blob/aa7537c656a514db74b1dc607d1996c323954658/seedset.yaml
-_endpoints_v1_0_2026_11_C0_B = RoundRuleset(
-    version="endpoints-v1.0-2026-11-C0-B",
-    scheduler_rng_seed=17312635550606430962,
-    sample_index_rng_seed=6679150691998295617,
-    benchmark_rulesets={},
-)
 
-# Set C, cohort 2026-12-C0; `model_seed` unpinned as for set A:
-# https://github.com/mlcommons/endpoints_policies/blob/aab7b22af6b969d279506dddf334288fbf8d94c9/seedset.yaml
-_endpoints_v1_0_2026_12_C0_C = RoundRuleset(
-    version="endpoints-v1.0-2026-12-C0-C",
-    scheduler_rng_seed=15102648704164468186,
-    sample_index_rng_seed=5702721951642215692,
-    benchmark_rulesets={},
-)
+@cache
+def endpoint_rulesets() -> tuple[RoundRuleset, ...]:
+    """All published sets, with stable names from their first adoptable cohorts."""
+    policy = load_seedset()
+    return tuple(
+        RoundRuleset(
+            version=policy.registry_version(seed_set),
+            scheduler_rng_seed=seed_set.scheduler_rng_seed,
+            sample_index_rng_seed=seed_set.sample_index_rng_seed,
+            seed_set=seed_set.id,
+            benchmark_rulesets={},
+        )
+        for seed_set in policy.seed_sets
+    )
 
-# Every published cohort stays registered: a submission binds to one set for
-# its full update window, so an older set must keep resolving after a newer
-# one is published. Add new sets here, do not replace.
-ENDPOINTS_ALL = [
-    _endpoints_v1_0_2026_10_C1_A,
-    _endpoints_v1_0_2026_11_C0_B,
-    _endpoints_v1_0_2026_12_C0_C,
-]
 
-# Stays on set A: advancing it would re-seed runs bound via mlperf-endpoints-current.
-ENDPOINTS_CURRENT = _endpoints_v1_0_2026_10_C1_A
+@cache
+def current_endpoint_ruleset() -> RoundRuleset:
+    """Set A remains current because advancing current would reseed existing runs."""
+    current = next(
+        (
+            ruleset
+            for ruleset in endpoint_rulesets()
+            if ruleset.seed_set == _CURRENT_SEED_SET_ID
+        ),
+        None,
+    )
+    if current is None:
+        raise ValueError(
+            f"pinned endpoint seed policy has no set {_CURRENT_SEED_SET_ID!r}"
+        )
+    return current
