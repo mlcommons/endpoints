@@ -353,6 +353,73 @@ Official runs must also set:
 - `agentic_inference.stop_issuing_on_first_user_complete: false`, so every
   started trajectory runs to its end.
 
+### Inline accuracy
+
+The performance phase replays recorded requests and the model writes its own
+replies, so the replies show whether the served model behaves like the
+reference: which tool each reply calls, and how long the replies are. An
+official run must pass both checks below. Each reference is five runs of one
+full pass with `serve_minimax_vllm.sh` as this README runs it.
+
+#### Tool-call match (temporary)
+
+Each replayed turn's reply is compared with the recorded reply to the same turn
+(the assistant message that the trace's next turn appends), on the first tool
+call of each:
+
+1. **The tool must match**, among the 10 tools the trace declares:
+   `update_plan`, `shell`, `poll_execution`, `send_execution_input`,
+   `terminate_execution`, `read_file`, `write_file`, `search_replace`,
+   `document_ocr` and `answer`.
+2. **For `shell`, the command's category must match too.** The command is split
+   into its pieces (on `&&`, `||`, `;`, `|` and line breaks, after any leading
+   `cd`), and each piece is named by its first word (skipping `timeout`,
+   `nohup`, `env`, `exec` and `VAR=...`). The command takes the first of these
+   categories that any of its pieces falls in:
+   1. GUI input (click, key, text, scroll, drag);
+   2. application launch (code, soffice, vlc, google-chrome, ...);
+   3. window management (focus, wmctrl, xdotool);
+   4. Python;
+   5. system (pip, gsettings, kill, git, curl, ...);
+   6. file write (cp, mv, rm, sed, tar, a `>` redirection, ...);
+   7. file read (ls, cat, grep, find, echo, ...);
+   8. GUI observation (screenshot, zoom, show);
+   9. wait (sleep), when that is all the command does;
+   10. other.
+
+The score is the share of matching turns. A turn is not scored when its recorded
+reply cannot be read off the trace (the last turn of each session, and a turn
+whose next turn starts over after a context reset) or calls a tool outside the
+10: 17,662 of the 18,224 turns of a pass are scored. An official run must score
+at least 99% of the reference mean:
+
+| Metric                         | Requirement (reference) |
+| ------------------------------ | ----------------------- |
+| Tool-call match (tool + shell) | `>= 60.62%` (`61.23%`)  |
+
+The reference runs scored 60.45%, 61.56%, 61.63%, 61.13% and 61.37%. This bar is
+a temporary decision and may change.
+
+#### Output length
+
+The per-turn mean output length (OSL) of an official run must lie within 10% of
+the reference mean:
+
+| Metric             | Requirement (reference)        |
+| ------------------ | ------------------------------ |
+| OSL per-turn mean¹ | `715.8-874.9` tokens (`795.3`) |
+
+The reference runs measured 805.0, 791.6, 773.5, 803.6 and 802.9 tokens.
+
+¹ The line `OSL per-turn mean (accuracy, all turns)` in `report.txt`, the same
+value as `output_sequence_lengths_full_run.output_sequence_lengths.avg` in the
+performance results. It counts every turn of the run, not only the performance
+window, with the checkpoint's tokenizer (`TOKENIZER`) on the default client
+basis: do not switch the run to `--token-count-source server`, whose count
+differs. The windowed `output_sequence_lengths.avg` depends on the concurrency
+and must not be used. A run is not valid for this check when `report.txt` marks
+the line `PARTIAL` or the run incomplete, or prints no value.
+
 ## Settings and results
 
 The performance phase sends temperature 1.0 and top_p 0.95 (`model_params`; the
