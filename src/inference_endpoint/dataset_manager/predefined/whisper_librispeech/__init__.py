@@ -89,8 +89,9 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
     reimplementation would change the clip boundaries and therefore the
     reported WER, making the number incomparable to the MLPerf reference.
 
-    One loader serves both phases: the performance phase issues ``audio_file``
-    and the accuracy phase scores ``transcript``. ``duration`` is kept in the
+    One loader serves both phases: the performance phase issues the clip named
+    by ``audio_file`` (the adapter's ``AudioFileLoader`` reads it into the row
+    at load) and the accuracy phase scores ``transcript``. ``duration`` is kept in the
     parquet for inspection only — the adapter's ``ColumnFilter`` drops it
     before issuance.
     """

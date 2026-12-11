@@ -24,6 +24,9 @@ from inference_endpoint.config.schema import ModelParams
 from inference_endpoint.core.types import Query
 from inference_endpoint.dataset_manager.transforms import apply_transforms
 from inference_endpoint.openai.transcriptions_adapter import (
+    AudioFileLoader,
+)
+from inference_endpoint.openai.transcriptions_adapter import (
     OpenAITranscriptionsAdapter as Adapter,
 )
 
@@ -37,16 +40,21 @@ def audio_file(tmp_path: Path) -> Path:
     return path
 
 
+def _row(audio_file: Path, **extra) -> dict:
+    """A row as the worker sees it: through the loader, with the clip resident."""
+    data = {"audio_file": str(audio_file), **extra}
+    return AudioFileLoader().process_row(data)
+
+
 def _query(audio_file: Path, **extra) -> Query:
     data = {
-        "audio_file": str(audio_file),
         "model": "openai/whisper-large-v3",
         "language": "en",
         "response_format": "json",
         "temperature": 0.0,
     }
     data.update(extra)
-    return Query(id="q1", data=data)
+    return Query(id="q1", data=_row(audio_file, **data))
 
 
 @pytest.mark.unit
@@ -91,7 +99,7 @@ class TestEncodeQuery:
         assert body.endswith(f"--{boundary}--\r\n".encode())
 
     def test_absent_optional_fields_are_omitted(self, audio_file: Path):
-        query = Query(id="q", data={"audio_file": str(audio_file), "model": "m"})
+        query = Query(id="q", data=_row(audio_file, model="m"))
         body = Adapter.encode_query(query, include_usage=False)
         assert b'name="language"' not in body
         assert b'name="temperature"' not in body
@@ -104,18 +112,32 @@ class TestEncodeQuery:
             query, include_usage=False
         )
 
-    def test_missing_audio_file_raises_keyerror(self):
-        with pytest.raises(KeyError, match="audio_file"):
+    def test_missing_audio_bytes_raises_keyerror(self):
+        with pytest.raises(KeyError, match="audio_bytes"):
             Adapter.encode_query(
                 Query(id="q", data={"model": "m"}), include_usage=False
             )
 
-    def test_missing_audio_on_disk_raises(self, tmp_path: Path):
-        query = Query(
-            id="q", data={"audio_file": str(tmp_path / "gone.wav"), "model": "m"}
-        )
-        with pytest.raises(FileNotFoundError):
-            Adapter.encode_query(query, include_usage=False)
+    def test_missing_audio_filename_raises_keyerror(self, audio_file: Path):
+        data = _row(audio_file, model="m")
+        del data["audio_filename"]
+        with pytest.raises(KeyError, match="audio_filename"):
+            Adapter.encode_query(Query(id="q", data=data), include_usage=False)
+
+    def test_non_bytes_audio_raises_typeerror(self, audio_file: Path):
+        # A str here means the row crossed a codec that cannot carry `bin`.
+        data = _row(audio_file, model="m") | {"audio_bytes": "not bytes"}
+        with pytest.raises(TypeError, match="must be bytes"):
+            Adapter.encode_query(Query(id="q", data=data), include_usage=False)
+
+    def test_encoding_touches_no_filesystem(self, audio_file: Path):
+        # The guard for the measurement property: the read happens at dataset
+        # load, so a request encodes fine with the clip gone from disk. A read
+        # inside encode_query would land in the measured latency and stall the
+        # worker's loop (see AudioFileLoader).
+        query = _query(audio_file)
+        audio_file.unlink()
+        assert WAV_BYTES in Adapter.encode_query(query, include_usage=False)
 
 
 @pytest.mark.unit
@@ -161,14 +183,15 @@ class TestBodyInjection:
         assert b'filename="clip%5C.wav"' in body
         assert b"clip\\.wav" not in body
 
-    def test_audio_carrying_the_delimiter_is_rejected(self, tmp_path: Path):
+    def test_audio_carrying_the_delimiter_is_rejected_at_load(self, tmp_path: Path):
         # The boundary is a constant, so a payload that happens to contain it
-        # would forge a part; nothing else stops that.
+        # would forge a part; nothing else stops that. Caught by the loader,
+        # which sees each clip once, rather than on every issue of it.
         boundary = Adapter.CONTENT_TYPE.split("boundary=", 1)[1]
         path = tmp_path / "forged.wav"
         path.write_bytes(b"RIFF" + f"\r\n--{boundary}\r\n".encode() + b"forged")
-        with pytest.raises(ValueError, match="Audio payload contains"):
-            Adapter.encode_query(_query(path), include_usage=False)
+        with pytest.raises(ValueError, match="forged.wav.*multipart delimiter"):
+            AudioFileLoader().process_row({"audio_file": str(path)})
 
 
 @pytest.mark.unit
@@ -189,7 +212,7 @@ class TestResponseFormat:
 
     def test_an_absent_response_format_is_allowed(self, audio_file: Path):
         # Omitted means the server default, which is JSON.
-        query = Query(id="q", data={"audio_file": str(audio_file), "model": "m"})
+        query = Query(id="q", data=_row(audio_file, model="m"))
         assert b'name="response_format"' not in Adapter.encode_query(
             query, include_usage=False
         )
@@ -229,26 +252,47 @@ class TestDatasetTransforms:
         params = ModelParams(name="openai/whisper-large-v3", **model_kwargs)
         return apply_transforms(df, Adapter.dataset_transforms(params))
 
-    def test_drops_ground_truth_columns_from_the_request_row(self):
+    def test_drops_ground_truth_columns_from_the_request_row(self, audio_file: Path):
         df = pd.DataFrame(
-            [{"audio_file": "/a.wav", "transcript": "hello", "duration": 29.5}]
+            [
+                {
+                    "audio_file": str(audio_file),
+                    "transcript": "hello",
+                    "duration": 29.5,
+                }
+            ]
         )
         out = self._apply(df)
         assert "transcript" not in out.columns
         assert "duration" not in out.columns
-        assert out.iloc[0]["audio_file"] == "/a.wav"
 
-    def test_adds_model_and_response_format(self):
-        df = pd.DataFrame([{"audio_file": "/a.wav", "transcript": "hello"}])
+    def test_materialises_the_clip_into_the_row(self, audio_file: Path):
+        # The path is replaced, not kept beside the bytes: nothing downstream
+        # of the loader should be able to read from disk per request.
+        df = pd.DataFrame([{"audio_file": str(audio_file), "transcript": "hello"}])
+        out = self._apply(df)
+        assert "audio_file" not in out.columns
+        assert out.iloc[0]["audio_bytes"] == WAV_BYTES
+        assert out.iloc[0]["audio_filename"] == "clip-0001.wav"
+
+    def test_a_clip_missing_from_disk_fails_at_load(self, tmp_path: Path):
+        # Setup-time failure naming the path, rather than one failed request
+        # per sample once the run is already issuing load.
+        df = pd.DataFrame([{"audio_file": str(tmp_path / "gone.wav")}])
+        with pytest.raises(FileNotFoundError, match="gone.wav"):
+            self._apply(df)
+
+    def test_adds_model_and_response_format(self, audio_file: Path):
+        df = pd.DataFrame([{"audio_file": str(audio_file), "transcript": "hello"}])
         row = self._apply(df, temperature=0.0).iloc[0]
         assert row["model"] == "openai/whisper-large-v3"
         assert row["response_format"] == "json"
         assert row["temperature"] == 0.0
 
-    def test_language_is_sent_by_default(self):
+    def test_language_is_sent_by_default(self, audio_file: Path):
         # Without it the server auto-detects per clip, which is a different
         # workload from the MLPerf reference's pinned-language decode.
-        df = pd.DataFrame([{"audio_file": "/a.wav", "transcript": "hello"}])
+        df = pd.DataFrame([{"audio_file": str(audio_file), "transcript": "hello"}])
         assert self._apply(df).iloc[0]["language"] == "en"
 
     def test_default_language_reaches_the_request_body(self, audio_file: Path):
@@ -260,18 +304,30 @@ class TestDatasetTransforms:
         assert b'name="language"' in body
         assert b"\r\n\r\nen\r\n" in body
 
-    def test_dataset_model_column_cannot_override_model_params(self):
+    def test_dataset_model_column_cannot_override_model_params(self, audio_file: Path):
         # A row-level model would send the run to a model other than the one
         # the config and the submission reference name, with nothing in the
         # artifacts to show it happened.
         df = pd.DataFrame(
-            [{"audio_file": "/a.wav", "transcript": "hello", "model": "tiny"}]
+            [
+                {
+                    "audio_file": str(audio_file),
+                    "transcript": "hello",
+                    "model": "tiny",
+                }
+            ]
         )
         assert self._apply(df).iloc[0]["model"] == "openai/whisper-large-v3"
 
-    def test_dataset_language_overrides_defaults(self):
+    def test_dataset_language_overrides_defaults(self, audio_file: Path):
         df = pd.DataFrame(
-            [{"audio_file": "/a.wav", "transcript": "hola", "language": "es"}]
+            [
+                {
+                    "audio_file": str(audio_file),
+                    "transcript": "hola",
+                    "language": "es",
+                }
+            ]
         )
         assert self._apply(df).iloc[0]["language"] == "es"
 

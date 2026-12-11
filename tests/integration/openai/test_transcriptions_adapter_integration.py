@@ -353,17 +353,25 @@ async def test_server_rejects_a_non_multipart_body(
 
 @pytest.mark.integration
 def test_dataset_rows_are_request_ready(dataset) -> None:
-    """The loaded row is used verbatim as Query.data, so it must encode."""
+    """The loaded row is used verbatim as Query.data, so it must encode.
+
+    The clip rides in the row rather than being named by it: `load_sample()`
+    runs before the session stamps ISSUED, so this is what keeps the read out
+    of the measured request.
+    """
     row = dataset.load_sample(0)
     assert set(row) == {
-        "audio_file",
+        "audio_bytes",
+        "audio_filename",
         "model",
         "language",
         "response_format",
         "temperature",
     }
     assert row["language"] == "en"
+    assert isinstance(row["audio_bytes"], bytes)
     body = OpenAITranscriptionsAdapter.encode_query(
         Query(id="q", data=row), include_usage=False
     )
-    assert Path(row["audio_file"]).read_bytes() in body
+    assert row["audio_bytes"] in body
+    assert row["audio_filename"].encode() in body

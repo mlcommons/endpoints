@@ -16,7 +16,7 @@
 """OpenAI /v1/audio/transcriptions adapter for Whisper-class ASR endpoints."""
 
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import msgspec
 from inference_endpoint.config.schema import ModelParams
@@ -24,6 +24,7 @@ from inference_endpoint.core.types import Query, QueryResult, TextModelOutput
 from inference_endpoint.dataset_manager.transforms import (
     AddStaticColumns,
     ColumnFilter,
+    RowProcessor,
     Transform,
 )
 from inference_endpoint.endpoint_client.adapter_protocol import HttpRequestAdapter
@@ -32,6 +33,11 @@ from .types import TranscriptionResponse
 
 #: Dataset column holding the path to each sample's audio file.
 AUDIO_FILE_COLUMN = "audio_file"
+
+#: Columns `AudioFileLoader` materialises from `AUDIO_FILE_COLUMN`: the clip's
+#: bytes, and the basename the upload is filed under.
+AUDIO_BYTES_COLUMN = "audio_bytes"
+AUDIO_NAME_COLUMN = "audio_filename"
 
 #: The worker folds Content-Type into its pre-encoded request prefix once at
 #: setup, so the boundary cannot vary per request and must be a constant. It is
@@ -69,26 +75,22 @@ def encode_multipart(
     body where CRLF is legal, so they are checked only for the one string that
     would forge a part boundary.
 
-    The audio bytes get the same delimiter check. The boundary is a constant
+    The audio needs the same delimiter check — the boundary is a constant
     (`CONTENT_TYPE` is folded into the worker's request prefix once at setup, so
-    it cannot be regenerated per request), which means the one thing keeping a
-    payload from forging a part is that it does not contain the delimiter —
-    checked rather than assumed.
+    it cannot be regenerated per request), so the one thing keeping a payload
+    from forging a part is that it does not contain the delimiter. That check is
+    `AudioFileLoader`'s: scanning a clip is per-byte work, and the loader sees
+    each clip once at dataset load, where this function sees it once per issue.
 
     Args:
         fields: Text form fields, in the order they should be written.
         filename: Value of the file part's `filename` parameter.
-        audio: Raw audio bytes.
+        audio: Raw audio bytes, already delimiter-checked by `AudioFileLoader`.
         mime_type: Media type of the file part.
 
     Raises:
-        ValueError: A field value or the audio contains the multipart delimiter.
+        ValueError: A field value contains the multipart delimiter.
     """
-    if _DELIMITER_BYTES in audio:
-        raise ValueError(
-            f"Audio payload contains the multipart delimiter {_DELIMITER!r}, "
-            "which would forge a part boundary."
-        )
     parts: list[bytes] = []
     for name, value in fields.items():
         if _DELIMITER in value:
@@ -113,18 +115,52 @@ def encode_multipart(
     return b"".join(parts)
 
 
+class AudioFileLoader(RowProcessor):
+    """Replace each row's audio path with the clip's bytes and filename.
+
+    This runs as a dataset transform, so the corpus is resident in the frame
+    before the first sample is issued. That placement is the point: the session
+    stamps ISSUED after `load_sample()` returns, and latency is
+    `complete_ns - issued_ns`, so a read performed in `encode_query` would land
+    in the worker's receive loop *inside* the measured per-sample latency — and,
+    being synchronous there, would stall every other in-flight response in that
+    worker process. `load_generator/session.py` states the contract this keeps:
+    datasets must be pre-loaded into memory for timing to mean anything.
+
+    A clip that cannot be read, or that would forge a part boundary, therefore
+    fails once at setup, naming the path, instead of failing per request
+    mid-run.
+    """
+
+    def process_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        path = Path(row[AUDIO_FILE_COLUMN])
+        audio = path.read_bytes()
+        # Checked here rather than in encode_multipart: this is a scan of the
+        # whole clip, and the corpus is fixed once loaded, so a per-issue scan
+        # would repeat it for every sample and every repeat of that sample.
+        if _DELIMITER_BYTES in audio:
+            raise ValueError(
+                f"Audio payload {str(path)!r} contains the multipart delimiter "
+                f"{_DELIMITER!r}, which would forge a part boundary."
+            )
+        out = {k: v for k, v in row.items() if k != AUDIO_FILE_COLUMN}
+        out[AUDIO_BYTES_COLUMN] = audio
+        out[AUDIO_NAME_COLUMN] = path.name
+        return out
+
+
 class OpenAITranscriptionsAdapter(HttpRequestAdapter):
     """Adapter for OpenAI /v1/audio/transcriptions (e.g. vLLM serving Whisper).
 
     The request is a `multipart/form-data` audio upload, so the body is not JSON
-    and `CONTENT_TYPE` carries the boundary. The dataset row holds a *path*; the
-    bytes are read here, inside the worker, so a full audio corpus never
-    traverses the issue thread or the ZMQ frame.
+    and `CONTENT_TYPE` carries the boundary.
 
-    The read is synchronous on the worker's event loop, so it stalls every
-    in-flight response in that worker process, not just this request. Keep the
-    audio on fast local storage: a cold-cache or network-mounted read shows up
-    as added latency across the whole worker.
+    `AudioFileLoader` puts each clip's bytes in the row at dataset load, so
+    `encode_query` assembles a body from memory and touches no filesystem. The
+    audio therefore rides the ZMQ frame to the worker; msgpack carries `bytes`
+    as `bin`, so this costs the clip's own size (~752 KiB mean on the MLPerf
+    corpus) with no base64 inflation, against holding the corpus (~1.2 GiB)
+    resident per loaded dataset.
 
     `language` is what makes the server build Whisper's
     `<|startoftranscript|><|LANG|><|transcribe|><|notimestamps|>` prompt instead
@@ -140,9 +176,11 @@ class OpenAITranscriptionsAdapter(HttpRequestAdapter):
 
     CONTENT_TYPE: ClassVar[str] = f"multipart/form-data; boundary={_BOUNDARY}"
 
-    #: Form fields forwarded from the dataset row, in request order. `model`
-    #: and `file` are required by the API; the rest are optional and omitted
-    #: when absent or None so server-side defaults apply.
+    #: Form fields read off the row, in request order. `model` and `file` are
+    #: required by the API; the rest are optional and omitted when absent or
+    #: None so server-side defaults apply. `model` is read from the row but is
+    #: not a per-row choice — `dataset_transforms` has already written
+    #: `model_params.name` over any dataset column of that name.
     FORM_FIELDS: ClassVar[tuple[str, ...]] = (
         "model",
         "language",
@@ -175,6 +213,7 @@ class OpenAITranscriptionsAdapter(HttpRequestAdapter):
 
     @classmethod
     def dataset_transforms(cls, model_params: ModelParams) -> list[Transform]:
+        # Row-overridable defaults; `model` is forced below, not defaulted.
         row_defaults = {
             "language": cls.DEFAULT_LANGUAGE,
             "response_format": "json",
@@ -185,6 +224,9 @@ class OpenAITranscriptionsAdapter(HttpRequestAdapter):
                 required_columns=[AUDIO_FILE_COLUMN],
                 optional_columns=list(cls.FORM_FIELDS),
             ),
+            # After the filter, so it sees `audio_file`, and before the run, so
+            # the read is not inside a measured request.
+            AudioFileLoader(),
             # overwrite=False so a dataset row that carries its own `language`
             # or `prompt` wins over the model_params defaults.
             AddStaticColumns(row_defaults, overwrite=False),
@@ -196,18 +238,27 @@ class OpenAITranscriptionsAdapter(HttpRequestAdapter):
 
     @classmethod
     def encode_query(cls, query: Query, *, include_usage: bool) -> bytes:
-        """Encode the row as a multipart upload of the clip at `audio_file`.
+        """Encode the row as a multipart upload of the clip in `audio_bytes`.
+
+        Performs no I/O: `AudioFileLoader` materialised the clip at dataset
+        load. See that class for why the read cannot happen here.
 
         `include_usage` is ignored: the route has no `stream_options`, so there
         is no usage frame to ask for.
         """
         data = query.data
-        if AUDIO_FILE_COLUMN not in data:
-            raise KeyError(
-                f"{AUDIO_FILE_COLUMN!r} not found in query.data keys: "
-                f"{list(data.keys())}"
+        for column in (AUDIO_BYTES_COLUMN, AUDIO_NAME_COLUMN):
+            if column not in data:
+                raise KeyError(
+                    f"{column!r} not found in query.data keys: {list(data.keys())}"
+                )
+        audio = data[AUDIO_BYTES_COLUMN]
+        if not isinstance(audio, bytes):
+            # msgpack carries the frame's `bin` back as bytes; a str here means
+            # the row reached the worker through a codec that cannot.
+            raise TypeError(
+                f"{AUDIO_BYTES_COLUMN!r} must be bytes, got {type(audio).__name__}"
             )
-        audio_path = Path(data[AUDIO_FILE_COLUMN])
         fields = {
             name: str(data[name])
             for name in cls.FORM_FIELDS
@@ -224,9 +275,7 @@ class OpenAITranscriptionsAdapter(HttpRequestAdapter):
                 f"{sorted(cls.SUPPORTED_RESPONSE_FORMATS)} can be decoded. "
                 "Drop the dataset's response_format column to use it."
             )
-        return encode_multipart(
-            fields, audio_path.name, audio_path.read_bytes(), cls.MIME_TYPE
-        )
+        return encode_multipart(fields, data[AUDIO_NAME_COLUMN], audio, cls.MIME_TYPE)
 
     @classmethod
     def decode_response(cls, response_bytes: bytes, query_id: str) -> QueryResult:
