@@ -651,6 +651,14 @@ class WERScorer(Scorer, scorer_id="wer"):
         # Iterate the issued samples, not the returned ones: a sample with no
         # COMPLETE event is scored as an empty hypothesis (all of its reference
         # words count as deletions) rather than dropped from the denominator.
+        #
+        # `missing` counts only samples with no COMPLETE event at all, so it
+        # drives `complete`. A failed request does emit one (the session sends
+        # ERROR then COMPLETE), carrying no output, so it lands in `empty`
+        # alongside a genuinely blank transcription — both are scored as all
+        # deletions either way. The run-level failure count is
+        # `tracked_samples_failed` in the performance report, not a WER
+        # breakdown key.
         distance = 0
         words = 0
         empty = 0

@@ -20,7 +20,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from logging import getLogger
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import pandas as pd
 
@@ -118,7 +118,8 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
 
     #: Written once every file in the filtered list is present and verified. An
     #: interrupted download can already carry the manifest, so the marker — not
-    #: the manifest — is what says the corpus is complete.
+    #: the manifest — is what says the corpus is complete. Its first line is the
+    #: artifact URI the corpus came from, so a changed source is not a cache hit.
     DOWNLOAD_MARKER = ".download-complete"
 
     R2_DOWNLOAD_WORKERS = 16
@@ -129,6 +130,10 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
     R2_HTTP_TIMEOUT_S = (10, 60)
 
     R2_FILE_ATTEMPTS = 3
+
+    #: Redirect hops followed per request. The artifact is served directly, so
+    #: a chain even this long already means something unexpected.
+    R2_MAX_REDIRECTS = 5
 
     @classmethod
     def _require_trusted_url(cls, url: str, what: str) -> None:
@@ -175,7 +180,7 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
             "Fetching %d files from %s into %s", len(wanted), base_url, download_dir
         )
         cls._fetch_all(base_url, download_dir, wanted)
-        marker.write_text(f"{base_url}\n{len(wanted)}\n")
+        marker.write_text(f"{uri}\n{base_url}\n{len(wanted)}\n")
 
     @classmethod
     def _wanted_files(cls, checksums: str) -> list[tuple[str, str]]:
@@ -277,41 +282,80 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
         raise RuntimeError(f"Failed to download {url}: {failure}") from failure
 
     @classmethod
+    def _get_checked(
+        cls, session: requests.Session, url: str, *, stream: bool = False
+    ) -> requests.Response:
+        """GET ``url``, holding every redirect hop to the host allowlist.
+
+        ``requests`` follows redirects on its own, which would let an
+        allowlisted URL hand the transfer to another host. The per-file MD5
+        check is no defence against that, because the digest list is fetched
+        the same way: a redirected list plus redirected clips agree with each
+        other. Each hop is resolved and re-checked here *before* it is
+        followed, so a request is never issued off-host.
+        """
+        for _ in range(cls.R2_MAX_REDIRECTS + 1):
+            cls._require_trusted_url(url, "download URL")
+            resp = session.get(
+                url,
+                stream=stream,
+                timeout=cls.R2_HTTP_TIMEOUT_S,
+                allow_redirects=False,
+            )
+            location = resp.headers.get("Location") if resp.is_redirect else None
+            if location is None:
+                return resp
+            resp.close()
+            # Relative Location is legal (RFC 9110), so resolve against the
+            # hop it came from rather than allowlisting a bare path.
+            url = urljoin(url, location)
+        raise RuntimeError(
+            f"Giving up after {cls.R2_MAX_REDIRECTS} redirects fetching {url}"
+        )
+
+    @classmethod
     def _stream_to(cls, session: requests.Session, url: str, target: Path) -> str:
         """Stream ``url`` into ``target``, returning the body's MD5 hexdigest.
 
         Written to a sibling ``.part`` and renamed, so an interrupted transfer
         never leaves a short file that the resume path would have to tell apart
-        from a complete one.
+        from a complete one. A failed transfer takes its ``.part`` with it, so
+        retried clips cannot accumulate scratch files beside the corpus.
         """
         md5 = hashlib.md5()
         part = target.with_name(target.name + ".part")
-        with session.get(url, stream=True, timeout=cls.R2_HTTP_TIMEOUT_S) as resp:
-            resp.raise_for_status()
-            with part.open("wb") as fh:
-                for block in resp.iter_content(chunk_size=_BLOCK_SIZE):
-                    md5.update(block)
-                    fh.write(block)
+        try:
+            with cls._get_checked(session, url, stream=True) as resp:
+                resp.raise_for_status()
+                with part.open("wb") as fh:
+                    for block in resp.iter_content(chunk_size=_BLOCK_SIZE):
+                        md5.update(block)
+                        fh.write(block)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
         part.replace(target)
         return md5.hexdigest()
 
     @classmethod
     def _fetch_text(cls, session: requests.Session, url: str) -> str:
-        resp = session.get(url, timeout=cls.R2_HTTP_TIMEOUT_S)
+        resp = cls._get_checked(session, url)
         resp.raise_for_status()
         return resp.text
 
     @staticmethod
     def _safe_target(download_dir: Path, path: str) -> Path:
-        """Resolve a listed path under the download dir, refusing escapes.
+        """Resolve a remote-supplied corpus path under ``download_dir``.
 
-        The paths come from a remote file list, and the prefix filter alone
-        would still admit ``dev-all-repack/../..``.
+        Both the published file list and the manifest's ``fname`` entries are
+        fetched, so an absolute or ``..`` path would otherwise be written to —
+        or, for a clip, read and uploaded from — anywhere on the host. The
+        prefix filter alone would still admit ``dev-all-repack/../..``.
         """
         root = download_dir.resolve()
         target = (root / path).resolve()
         if not target.is_relative_to(root):
-            raise ValueError(f"Refusing to write corpus entry '{path}' outside {root}")
+            raise ValueError(f"Refusing corpus entry '{path}' outside {root}")
         return target
 
     @classmethod
@@ -378,10 +422,11 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
         """Locate the manifest, downloading the corpus if nothing local is given.
 
         Precedence: explicit ``manifest`` / ``$WHISPER_LIBRISPEECH_MANIFEST``,
-        then a *completed* earlier download under ``download_dir``, then an R2
-        fetch. A download that was interrupted after writing the manifest is
-        not reused as a corpus — the fetch resumes it instead, so a truncated
-        set of clips can never be scored as a full run.
+        then a *completed* earlier download of the *requested* artifact under
+        ``download_dir``, then an R2 fetch. A download that was interrupted
+        after writing the manifest is not reused as a corpus — the fetch
+        resumes it instead, so a truncated set of clips can never be scored as
+        a full run.
         """
         resolved = manifest or os.environ.get(SOURCE_ENV)
         if resolved:
@@ -398,7 +443,8 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
                 )
             return manifest_path
 
-        if (download_dir / cls.DOWNLOAD_MARKER).exists():
+        uri = os.environ.get(cls.R2_DATASET_URI_ENV) or cls.R2_DATASET_URI
+        if cls._completed_download_uri(download_dir) == uri:
             cached = cls._find_manifest(download_dir)
             if cached is not None:
                 logger.info("Using the downloaded LibriSpeech corpus at %s", cached)
@@ -409,9 +455,7 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
             "%s; pass generate_params.manifest to use a local copy instead.",
             download_dir,
         )
-        cls._download_from_r2(
-            os.environ.get(cls.R2_DATASET_URI_ENV) or cls.R2_DATASET_URI, download_dir
-        )
+        cls._download_from_r2(uri, download_dir)
         found = cls._find_manifest(download_dir)
         if found is None:
             raise FileNotFoundError(
@@ -421,11 +465,27 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
             )
         return found
 
+    @classmethod
+    def _completed_download_uri(cls, download_dir: Path) -> str | None:
+        """The artifact URI a completed download under ``download_dir`` came from.
+
+        None when no download finished there. A marker naming another artifact
+        is not a cache hit either: pointing the override at a staging or
+        replaced corpus must re-fetch rather than silently score the one
+        already on disk.
+        """
+        marker = download_dir / cls.DOWNLOAD_MARKER
+        if not marker.exists():
+            return None
+        return marker.read_text().partition("\n")[0]
+
     @staticmethod
     def _find_manifest(download_dir: Path) -> Path | None:
-        """Find the manifest anywhere under a downloaded corpus, or None."""
-        if not download_dir.exists():
-            return None
+        """Find the manifest anywhere under a downloaded corpus, or None.
+
+        `rglob` yields nothing for a directory that does not exist, so an
+        absent download dir needs no separate guard.
+        """
         return next(download_dir.rglob(MANIFEST_FILENAME), None)
 
     @classmethod
@@ -502,12 +562,12 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
             )
         return clip
 
-    @staticmethod
-    def _row(entry: dict, clip: dict, root: Path, strip: int) -> dict:
+    @classmethod
+    def _row(cls, entry: dict, clip: dict, root: Path, strip: int) -> dict:
         """Flatten one manifest entry into a benchmark row."""
-        parts = PurePosixPath(clip["fname"]).parts
+        fname = PurePosixPath(*PurePosixPath(clip["fname"]).parts[strip:])
         return {
-            "audio_file": str(root.joinpath(*parts[strip:])),
+            "audio_file": str(cls._safe_target(root, str(fname))),
             "transcript": entry["transcript"],
             "duration": float(
                 entry.get("original_duration", clip.get("duration", 0.0))

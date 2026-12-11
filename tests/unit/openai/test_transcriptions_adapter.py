@@ -260,6 +260,15 @@ class TestDatasetTransforms:
         assert b'name="language"' in body
         assert b"\r\n\r\nen\r\n" in body
 
+    def test_dataset_model_column_cannot_override_model_params(self):
+        # A row-level model would send the run to a model other than the one
+        # the config and the submission reference name, with nothing in the
+        # artifacts to show it happened.
+        df = pd.DataFrame(
+            [{"audio_file": "/a.wav", "transcript": "hello", "model": "tiny"}]
+        )
+        assert self._apply(df).iloc[0]["model"] == "openai/whisper-large-v3"
+
     def test_dataset_language_overrides_defaults(self):
         df = pd.DataFrame(
             [{"audio_file": "/a.wav", "transcript": "hola", "language": "es"}]

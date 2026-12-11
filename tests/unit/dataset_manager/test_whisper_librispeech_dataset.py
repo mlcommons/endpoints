@@ -23,6 +23,7 @@ executes.
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,6 +34,7 @@ from inference_endpoint.dataset_manager.predefined.whisper_librispeech import (
     MANIFEST_FILENAME,
     SOURCE_ENV,
     WhisperLibriSpeech,
+    _Progress,
 )
 
 _MODULE = "inference_endpoint.dataset_manager.predefined.whisper_librispeech"
@@ -87,10 +89,19 @@ def _corpus(**overrides: bytes) -> dict[str, bytes]:
 
 
 class _FakeResponse:
-    def __init__(self, body: bytes, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        body: bytes,
+        error: Exception | None = None,
+        redirect_to: str | None = None,
+        stream_error: Exception | None = None,
+    ) -> None:
         self._body = body
         self._error = error
+        self._stream_error = stream_error
         self.text = body.decode()
+        self.is_redirect = redirect_to is not None
+        self.headers = {"Location": redirect_to} if redirect_to else {}
 
     def raise_for_status(self) -> None:
         if self._error is not None:
@@ -98,6 +109,11 @@ class _FakeResponse:
 
     def iter_content(self, chunk_size: int = 1):
         yield self._body
+        if self._stream_error is not None:
+            raise self._stream_error
+
+    def close(self) -> None:
+        return None
 
     def __enter__(self) -> "_FakeResponse":
         return self
@@ -119,7 +135,10 @@ class _FakeSession:
         served: dict[str, bytes] | None = None,
         corrupt: dict[str, bytes] | None = None,
         fail_once: set[str] | None = None,
+        redirects: dict[str, str] | None = None,
+        stream_fail: set[str] | None = None,
     ) -> None:
+        self.redirects = redirects or {}
         files = _corpus() if served is None else served
         digests = {path: hashlib.md5(body).hexdigest() for path, body in files.items()}
         files = {**files, **(corrupt or {})}
@@ -131,6 +150,7 @@ class _FakeSession:
             **{f"{_BASE_URL}/{path}": body for path, body in files.items()},
         }
         self.fail_once = {f"{_BASE_URL}/{p}" for p in (fail_once or ())}
+        self.stream_fail = {f"{_BASE_URL}/{p}" for p in (stream_fail or ())}
         self.requested: list[str] = []
 
     @property
@@ -144,9 +164,16 @@ class _FakeSession:
 
     def get(self, url: str, **kwargs: object) -> _FakeResponse:
         self.requested.append(url)
+        if url in self.redirects:
+            return _FakeResponse(b"", redirect_to=self.redirects[url])
         if url in self.fail_once:
             self.fail_once.discard(url)
             return _FakeResponse(b"", requests.HTTPError("503 transient"))
+        if url in self.stream_fail:
+            return _FakeResponse(
+                self.bodies[url],
+                stream_error=requests.ConnectionError("dropped mid-transfer"),
+            )
         if url not in self.bodies:
             return _FakeResponse(b"", requests.HTTPError(f"404 {url}"))
         return _FakeResponse(self.bodies[url])
@@ -185,6 +212,26 @@ class TestRegistration:
             "transcript",
             "duration",
         ]
+
+
+@pytest.mark.unit
+class TestDownloadProgress:
+    def test_logs_once_per_decile_not_once_per_file(self, caplog):
+        # A log line per file would be ~1600 lines for the real corpus.
+        progress = _Progress(100)
+        with caplog.at_level(logging.INFO, logger=_MODULE):
+            for _ in range(100):
+                progress.tick()
+        assert len(caplog.records) == 10
+
+    def test_the_final_file_always_logs(self, caplog):
+        # 7 is not a multiple of its own decile step, so the last tick would
+        # otherwise fall short of the threshold and the run would look stalled.
+        progress = _Progress(7)
+        with caplog.at_level(logging.INFO, logger=_MODULE):
+            for _ in range(7):
+                progress.tick()
+        assert "7/7 files" in caplog.records[-1].getMessage()
 
 
 @pytest.mark.unit
@@ -235,6 +282,16 @@ class TestGenerate:
 
         df = WhisperLibriSpeech.generate(tmp_path / "cache", manifest=path)
         assert df.iloc[0]["audio_file"] == str(tmp_path / "data/dev-all-repack/0.wav")
+
+    @pytest.mark.parametrize("fname", ["../../etc/passwd", "/etc/passwd"])
+    def test_a_clip_escaping_the_data_dir_is_refused(self, tmp_path: Path, fname: str):
+        # fname comes from the fetched manifest, and the adapter reads and
+        # uploads whatever path lands in audio_file.
+        path = tmp_path / MANIFEST_FILENAME
+        path.write_text(json.dumps([_entry(fname, "first")]))
+
+        with pytest.raises(ValueError, match="outside"):
+            WhisperLibriSpeech.generate(tmp_path / "cache", manifest=path)
 
     def test_writes_and_reuses_the_parquet_cache(self, tmp_path: Path, manifest: Path):
         cache = tmp_path / "cache"
@@ -377,6 +434,51 @@ class TestR2Download:
                 WhisperLibriSpeech.generate(tmp_path / "cache")
         assert session.fetched_paths == set()
 
+    def test_a_redirect_off_the_allowlist_is_refused(
+        self, tmp_path: Path, no_local_manifest: None
+    ):
+        # The digest list is fetched the same way the clips are, so a redirect
+        # that captures it also supplies the MD5s the clips are checked
+        # against. Per-file verification cannot catch that; the hop must be.
+        session = _FakeSession(
+            redirects={_CHECKSUMS_URL: "https://evil.example.com/whisper.md5"}
+        )
+        with _patch_session(session):
+            with pytest.raises(ValueError, match="download URL"):
+                WhisperLibriSpeech.generate(tmp_path / "cache")
+        assert "https://evil.example.com/whisper.md5" not in session.requested
+
+    def test_a_redirect_within_the_allowlist_is_followed(
+        self, tmp_path: Path, no_local_manifest: None
+    ):
+        moved = f"{_BASE_URL}/moved/{_CLIP}"
+        session = _FakeSession(redirects={f"{_BASE_URL}/{_CLIP}": moved})
+        session.bodies[moved] = session.bodies[f"{_BASE_URL}/{_CLIP}"]
+        with _patch_session(session):
+            df = WhisperLibriSpeech.generate(tmp_path / "cache")
+        assert moved in session.requested
+        assert df.iloc[0]["transcript"] == "downloaded transcript"
+
+    def test_a_relative_redirect_resolves_against_its_hop(
+        self, tmp_path: Path, no_local_manifest: None
+    ):
+        # A bare path is a legal Location, and treating it as a URL would
+        # reject it as hostless rather than resolving it.
+        session = _FakeSession(
+            redirects={f"{_BASE_URL}/{_CLIP}": "/Whisper/dataset/moved.wav"}
+        )
+        session.bodies[
+            "https://inference.mlcommons-storage.org/Whisper/dataset/moved.wav"
+        ] = session.bodies[f"{_BASE_URL}/{_CLIP}"]
+        with _patch_session(session):
+            WhisperLibriSpeech.generate(tmp_path / "cache")
+
+    def test_a_redirect_loop_gives_up(self, tmp_path: Path, no_local_manifest: None):
+        session = _FakeSession(redirects={_CHECKSUMS_URL: _CHECKSUMS_URL})
+        with _patch_session(session):
+            with pytest.raises(RuntimeError, match="redirects"):
+                WhisperLibriSpeech.generate(tmp_path / "cache")
+
     def test_a_corrupt_file_fails_the_download(
         self, tmp_path: Path, no_local_manifest: None
     ):
@@ -393,6 +495,17 @@ class TestR2Download:
             with pytest.raises(RuntimeError):
                 WhisperLibriSpeech.generate(cache)
         assert not list(cache.rglob(WhisperLibriSpeech.DOWNLOAD_MARKER))
+        assert not list(cache.rglob("*.part"))
+
+    def test_a_transfer_that_drops_leaves_no_part_file(
+        self, tmp_path: Path, no_local_manifest: None
+    ):
+        # The scratch file is already open when the transfer dies, so every
+        # retry of a multi-GB clip would otherwise strand one beside the corpus.
+        cache = tmp_path / "cache"
+        with _patch_session(_FakeSession(stream_fail={_CLIP})):
+            with pytest.raises(RuntimeError, match="Failed to download"):
+                WhisperLibriSpeech.generate(cache)
         assert not list(cache.rglob("*.part"))
 
     def test_a_transient_http_failure_is_retried(
@@ -429,6 +542,29 @@ class TestR2Download:
     def test_a_listed_path_escaping_the_download_dir_is_refused(self, tmp_path: Path):
         with pytest.raises(ValueError, match="outside"):
             WhisperLibriSpeech._safe_target(tmp_path, "dev-all-repack/../../etc/passwd")
+
+    def test_a_different_source_uri_is_not_served_from_the_cache(
+        self,
+        tmp_path: Path,
+        no_local_manifest: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        # Repointing the override at a staging artifact must re-fetch; scoring
+        # the corpus already on disk would report the wrong dataset's WER.
+        cache = tmp_path / "cache"
+        with _patch_session(_FakeSession()):
+            WhisperLibriSpeech.generate(cache)
+
+        staged = "https://inference.mlcommons-storage.org/metadata/staged.uri"
+        monkeypatch.setenv(WhisperLibriSpeech.R2_DATASET_URI_ENV, staged)
+        session = _FakeSession()
+        session.bodies[staged] = session.bodies[WhisperLibriSpeech.R2_DATASET_URI]
+        session.bodies[staged.removesuffix(".uri") + ".md5"] = session.bodies[
+            _CHECKSUMS_URL
+        ]
+        with _patch_session(session):
+            WhisperLibriSpeech.generate(cache, force=True)
+        assert staged in session.requested
 
     def test_the_file_list_keeps_only_the_corpus_paths(self):
         checksums = "\n".join(

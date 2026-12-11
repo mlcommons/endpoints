@@ -100,6 +100,19 @@ class TestProbeCommandIntegration:
             execute_probe(config)
 
     @pytest.mark.integration
+    def test_probe_rejects_transcriptions_api_type(self):
+        """The request body is a multipart audio upload, so a prompt has nowhere to go."""
+        config = ProbeConfig(
+            endpoints="http://localhost:8000",
+            model="openai/whisper-large-v3",
+            api_type=APIType.OPENAI_TRANSCRIPTIONS,
+            requests=1,
+            prompt="hello",
+        )
+        with pytest.raises(InputValidationError, match="openai_transcriptions"):
+            execute_probe(config)
+
+    @pytest.mark.integration
     def test_api_type_help_omits_unsupported_types(self):
         """The --api-type help must not advertise an api_type the probe refuses."""
         param = next(

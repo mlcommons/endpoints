@@ -82,11 +82,26 @@ class APIType(str, Enum):
         """
         return self not in _NO_TEXT_PROMPT_API_TYPES
 
+    @property
+    def reports_usage(self) -> bool:
+        """Whether responses can carry a server-reported token ``usage`` block.
+
+        False means the server basis has nothing to read, so every sample would
+        be counted as missing usage and the run would report incomplete. The
+        configured basis is resolved to CLIENT instead
+        (``effective_token_count_source``).
+        """
+        return self not in _NO_USAGE_API_TYPES
+
 
 _NON_STREAMING_API_TYPES = frozenset({APIType.OPENAI_TRANSCRIPTIONS, APIType.VIDEOGEN})
 
 #: Audio in, transcript out — no prompt column exists to measure or salt.
 _NO_TEXT_PROMPT_API_TYPES = frozenset({APIType.OPENAI_TRANSCRIPTIONS})
+
+#: Neither route defines a `usage` block: videogen returns a video path, and
+#: /v1/audio/transcriptions returns only the transcript text.
+_NO_USAGE_API_TYPES = frozenset({APIType.OPENAI_TRANSCRIPTIONS, APIType.VIDEOGEN})
 
 
 class TokenCountSource(str, Enum):

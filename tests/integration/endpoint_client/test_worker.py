@@ -398,7 +398,7 @@ class TestWorkerErrorHandling:
 
         class FailingAdapter(worker._adapter):  # type: ignore[misc, name-defined]
             @classmethod
-            def encode_query(cls, query):
+            def encode_query(cls, query, *, include_usage: bool):
                 raise FileNotFoundError(error_msg)
 
         worker._adapter = FailingAdapter

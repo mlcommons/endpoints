@@ -19,6 +19,9 @@ from importlib import import_module
 
 import pytest
 from inference_endpoint.core.types import APIType
+from inference_endpoint.endpoint_client.accumulator_protocol import (
+    NonStreamingAccumulator,
+)
 from inference_endpoint.endpoint_client.config import (
     ACCUMULATOR_MAP,
     ADAPTER_MAP,
@@ -60,6 +63,22 @@ def test_client_config_resolves_the_pair():
     config = HTTPClientConfig(api_type=APIType.OPENAI_TRANSCRIPTIONS)
     assert config.adapter.__name__ == "OpenAITranscriptionsAdapter"
     assert config.accumulator.__name__ == "NonStreamingAccumulator"
+
+
+@pytest.mark.unit
+def test_accumulator_swallows_chunks():
+    accumulator = NonStreamingAccumulator("q1", stream_all_chunks=True)
+    assert accumulator.add_chunk({"text": "ignored"}) is None
+
+
+@pytest.mark.unit
+def test_accumulator_final_output_raises_with_the_query_id():
+    # The raise is the point of the class: a streamed body with no `data:`
+    # frames accumulates nothing, so returning an empty QueryResult here would
+    # record a zero-output query as successful.
+    accumulator = NonStreamingAccumulator("q1", stream_all_chunks=False)
+    with pytest.raises(RuntimeError, match="q1"):
+        accumulator.get_final_output()
 
 
 @pytest.mark.unit

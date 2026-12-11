@@ -240,6 +240,38 @@ class TestPartialRuns:
         assert breakdown["missing_samples"] == len(REFERENCES)
         assert breakdown["wer_percent"] == pytest.approx(100.0)
 
+    def test_blank_references_yield_no_score(self, tmp_path: Path):
+        # No reference words means no WER denominator, so there is no number to
+        # report: a 0.0 here would read as a perfect error rate.
+        blank = MagicMock()
+        blank.dataframe = pd.DataFrame({"transcript": ["", "   "]})
+        blank.num_samples.return_value = 2
+        report_dir = tmp_path / "r"
+        report_dir.mkdir()
+        uuids = [f"uuid-{i}" for i in range(2)]
+        (report_dir / "sample_idx_map.json").write_bytes(
+            msgspec.json.encode({DATASET_NAME: {u: i for i, u in enumerate(uuids)}})
+        )
+        encoder = msgspec.json.Encoder(enc_hook=EventType.encode_hook)
+        with (report_dir / "events.jsonl").open("wb") as f:
+            for uuid in uuids:
+                f.write(
+                    encoder.encode(
+                        EventRecord(
+                            event_type=SampleEventType.COMPLETE,
+                            sample_uuid=uuid,
+                            data=TextModelOutput(output=""),
+                        )
+                    )
+                    + b"\n"
+                )
+        scorer = _scorer(report_dir, blank)
+        score, n_repeats = scorer.score()
+        assert score is None
+        assert n_repeats == 1
+        breakdown = scorer.score_breakdown()
+        assert breakdown == {"wer_percent": None, "missing_samples": 0}
+
     def test_nothing_issued_yields_no_score(self, tmp_path: Path, dataset):
         report_dir = tmp_path / "r"
         report_dir.mkdir()

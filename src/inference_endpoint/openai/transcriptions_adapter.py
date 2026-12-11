@@ -175,8 +175,7 @@ class OpenAITranscriptionsAdapter(HttpRequestAdapter):
 
     @classmethod
     def dataset_transforms(cls, model_params: ModelParams) -> list[Transform]:
-        metadata = {
-            "model": model_params.name,
+        row_defaults = {
             "language": cls.DEFAULT_LANGUAGE,
             "response_format": "json",
             "temperature": model_params.temperature,
@@ -188,7 +187,11 @@ class OpenAITranscriptionsAdapter(HttpRequestAdapter):
             ),
             # overwrite=False so a dataset row that carries its own `language`
             # or `prompt` wins over the model_params defaults.
-            AddStaticColumns(metadata, overwrite=False),
+            AddStaticColumns(row_defaults, overwrite=False),
+            # `model` is not a per-row choice. Applied last and unconditionally
+            # so a dataset column of that name cannot redirect the run to a
+            # model other than the one the config names.
+            AddStaticColumns({"model": model_params.name}),
         ]
 
     @classmethod
