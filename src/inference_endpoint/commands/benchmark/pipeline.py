@@ -59,7 +59,11 @@ from inference_endpoint.async_utils.services.metrics_aggregator.subscriber impor
     MetricsSnapshotSubscriber,
 )
 from inference_endpoint.async_utils.transport.zmq.context import ManagedZMQContext
-from inference_endpoint.config.schema import LoadPatternType, StreamingMode
+from inference_endpoint.config.schema import (
+    LoadPatternType,
+    PromptParityMode,
+    StreamingMode,
+)
 from inference_endpoint.core.types import APIType, TokenCountSource
 from inference_endpoint.exceptions import SetupError
 from inference_endpoint.metrics.report import Report
@@ -165,17 +169,19 @@ def resolve_token_count_source(config: BenchmarkConfig) -> TokenCountSource:
     api_type = config.endpoint_config.api_type
     effective = effective_token_count_source(configured, api_type)
     if (
-        effective is TokenCountSource.SERVER
+        (
+            effective is TokenCountSource.SERVER
+            or config.settings.prompt_parity == PromptParityMode.STRICT
+        )
         and not config.settings.client.stream_include_usage
         and api_type in _STREAM_OPTIONS_API_TYPES
         and config.model_params.streaming == StreamingMode.ON
     ):
         raise SetupError(
-            "settings.token_count_source: server needs usage on every streamed "
+            "settings.token_count_source: server or strict prompt parity needs usage on every streamed "
             "response, but settings.client.stream_include_usage is false "
             "(--no-stream-include-usage), so every streamed sample would miss "
-            "it. Set --token-count-source client (YAML: "
-            "settings.token_count_source: client) or remove "
+            "it. Enable settings.client.stream_include_usage or remove "
             "--no-stream-include-usage."
         )
     if effective is configured:

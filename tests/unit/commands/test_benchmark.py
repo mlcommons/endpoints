@@ -30,6 +30,7 @@ from urllib import error as urllib_error
 
 import cyclopts
 import inference_endpoint.commands.benchmark.execute as execute_mod
+import msgspec
 import pandas as pd
 import pytest
 from inference_endpoint.commands.benchmark.cli import (
@@ -4484,3 +4485,167 @@ class TestRunBenchmarkAuditDispatch:
 
         benchmark_spy.assert_not_called()
         assert audit_calls == [tmp_path / "audit"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("policy", "status", "fails"),
+    [
+        ("off", None, False),
+        ("warn", "mismatch", False),
+        ("warn", "unverified", False),
+        ("strict", "pass", False),
+        ("strict", "mismatch", True),
+        ("strict", "unverified", True),
+    ],
+)
+def test_prompt_parity_reports_before_applying_exit_policy(
+    tmp_path, monkeypatch, caplog, policy, status, fails
+):
+    config = OfflineConfig(**_OFFLINE_KWARGS)
+    config = config.model_copy(
+        update={
+            "settings": config.settings.model_copy(update={"prompt_parity": policy})
+        }
+    )
+    ctx = _make_benchmark_context(config, tmp_path)
+    bench = _make_benchmark_result(tmp_path)
+    bench.report = make_report()
+    monkeypatch.setattr(execute_mod, "setup_benchmark", MagicMock(return_value=ctx))
+    monkeypatch.setattr(
+        execute_mod, "run_benchmark_async", MagicMock(return_value=bench)
+    )
+    from inference_endpoint.metrics.report import ParityStatus, PromptParity
+
+    check = MagicMock(
+        return_value=PromptParity(
+            status=ParityStatus(status or "unverified"),
+            compared=1,
+            mismatched=int(status == "mismatch"),
+        )
+    )
+    monkeypatch.setattr(execute_mod, "prompt_parity_for_report", check)
+
+    if fails:
+        with pytest.raises(ExecutionError, match="Strict prompt token parity failed"):
+            execute_mod.run_benchmark(config, TestMode.PERF)
+    else:
+        assert execute_mod.run_benchmark(config, TestMode.PERF) == tmp_path
+
+    summary = json.loads((tmp_path / "performance" / "result_summary.json").read_text())
+    report = (tmp_path / "report.txt").read_text()
+    if policy == "off":
+        check.assert_not_called()
+        assert "prompt_parity" not in summary
+        assert "Prompt token parity" not in report
+    else:
+        check.assert_called_once()
+        assert summary["prompt_parity"]["status"] == status
+        assert f"Prompt token parity: {status}" in report
+        warnings = [
+            r
+            for r in caplog.records
+            if r.levelname == "WARNING"
+            and r.getMessage().startswith("Prompt token parity:")
+        ]
+        assert len(warnings) == int(status != "pass")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "failure",
+    ["parity_interrupt", "osl_interrupt", "exception", "incomplete", "aborted"],
+)
+def test_parity_preserves_report_on_failure(tmp_path, monkeypatch, failure):
+    from inference_endpoint.metrics.report import ParityStatus, PromptParity
+
+    config = OfflineConfig(**_OFFLINE_KWARGS)
+    config = config.with_updates(
+        settings=config.settings.with_updates(prompt_parity="warn")
+    )
+    ctx = _make_benchmark_context(config, tmp_path)
+    bench = _make_benchmark_result(tmp_path)
+    bench.report = make_report()
+    if failure == "incomplete":
+        bench.report = msgspec.structs.replace(bench.report, complete=False)
+    if failure == "aborted":
+        bench.user_interrupted = True
+    scan = MagicMock(return_value=PromptParity(status=ParityStatus.PASS, compared=1))
+    if failure == "exception":
+        scan.side_effect = RuntimeError("broken scan")
+    if failure == "parity_interrupt":
+        scan.side_effect = KeyboardInterrupt
+    monkeypatch.setattr(execute_mod, "prompt_parity_for_report", scan)
+    if failure == "osl_interrupt":
+        monkeypatch.setattr(
+            execute_mod,
+            "full_run_osl_for_report",
+            MagicMock(side_effect=KeyboardInterrupt),
+        )
+    if failure.endswith("interrupt"):
+        with pytest.raises(KeyboardInterrupt):
+            execute_mod.finalize_benchmark(ctx, bench)
+    else:
+        execute_mod.finalize_benchmark(ctx, bench)
+    if failure in ("osl_interrupt", "aborted"):
+        scan.assert_not_called()
+    result = json.loads((tmp_path / "performance/result_summary.json").read_text())
+    parity = result["prompt_parity"]
+    assert parity["status"] == "unverified"
+    assert parity["reason"] in (tmp_path / "report.txt").read_text()
+    if failure.endswith("interrupt"):
+        assert result["state"] == "interrupted"
+
+
+@pytest.mark.unit
+def test_yaml_off_and_strict_accuracy_only(tmp_path):
+    from inference_endpoint.config.schema import PromptParityMode
+
+    config = OfflineConfig(**_OFFLINE_KWARGS)
+    assert (
+        type(config.settings).model_validate({"prompt_parity": False}).prompt_parity
+        == PromptParityMode.OFF
+    )
+    strict = config.with_updates(
+        settings=config.settings.with_updates(prompt_parity="strict")
+    )
+    with pytest.raises(SetupError, match="performance phase"):
+        execute_mod.setup_benchmark(strict, TestMode.ACC)
+
+
+@pytest.mark.unit
+def test_strict_parity_needs_server_usage_even_with_client_primary():
+    config = _usage_opt_out_config(
+        api_type=APIType.OPENAI,
+        streaming=StreamingMode.ON,
+        source=TokenCountSource.CLIENT,
+        stream_include_usage=False,
+    )
+    strict = config.with_updates(
+        settings=config.settings.with_updates(prompt_parity="strict")
+    )
+    with pytest.raises(SetupError, match="stream_include_usage"):
+        resolve_token_count_source(strict)
+
+
+@pytest.mark.unit
+def test_strict_parity_rejects_salted_performance_input():
+    config = OnlineConfig(
+        endpoint_config={"endpoints": ["http://test:8000"]},
+        model_params={"name": "test-model"},
+        datasets=[
+            {
+                "path": "test.jsonl",
+                "type": "performance",
+                "agentic_inference": {"enable_salt": True},
+            }
+        ],
+        settings=OnlineSettings(
+            load_pattern=LoadPattern(
+                type=LoadPatternType.AGENTIC_INFERENCE, target_concurrency=1
+            ),
+            prompt_parity="strict",
+        ),
+    )
+    with pytest.raises(SetupError, match="unsalted"):
+        execute_mod.setup_benchmark(config, TestMode.PERF)

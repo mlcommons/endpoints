@@ -65,6 +65,7 @@ from inference_endpoint.commands.benchmark.profiling import (
     ProfileController,
     write_profiling_section,
 )
+from inference_endpoint.commands.benchmark.prompt_parity import prompt_parity_for_report
 from inference_endpoint.commands.benchmark.watchdog import (
     RunWatchdog,
     SigintGovernor,
@@ -79,6 +80,7 @@ from inference_endpoint.config.schema import (
     DatasetType,
     LoadPattern,
     LoadPatternType,
+    PromptParityMode,
     StreamingMode,
     TestMode,
     TestType,
@@ -110,7 +112,7 @@ from inference_endpoint.load_generator.session import (
     PhaseConfig,
     SessionResult,
 )
-from inference_endpoint.metrics.report import Report
+from inference_endpoint.metrics.report import ParityStatus, PromptParity, Report
 from inference_endpoint.openai.types import requests_multiple_choices
 from inference_endpoint.utils.version import get_version_info
 
@@ -526,6 +528,18 @@ def setup_benchmark(
     ``audit_run_spec``, when set, overrides the issue count and sample order
     for a compliance-audit phase (see ``commands/audit.py:run_audit``).
     """
+    if config.settings.prompt_parity == PromptParityMode.STRICT:
+        if test_mode == TestMode.ACC:
+            raise SetupError("Strict prompt parity requires a performance phase")
+        if any(
+            d.type == DatasetType.PERFORMANCE
+            and d.agentic_inference
+            and d.agentic_inference.enable_salt
+            for d in config.datasets or []
+        ):
+            raise SetupError("Strict prompt parity requires unsalted dataset inputs")
+        if config.endpoint_config.api_type == APIType.VIDEOGEN:
+            raise SetupError("Strict prompt parity requires a server with prompt usage")
     # Pins source provenance for the process before any work runs; every report
     # (main run and audit phases) records this value.
     version_info = get_version_info()
@@ -1310,6 +1324,12 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
     # complete.
     full_run_osl: dict[str, Any] | None = None
     accuracy_scores: list[dict[str, Any]] = []
+    enabled = ctx.config.settings.prompt_parity != PromptParityMode.OFF
+    parity = (
+        PromptParity(status=ParityStatus.UNVERIFIED, reason="Benchmark did not finish")
+        if enabled
+        else None
+    )
     try:
         if aborted:
             logger.warning("Run aborted — skipping accuracy scoring on partial data")
@@ -1320,6 +1340,21 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
                 token_count_source=ctx.token_count_source,
             )
             accuracy_scores = score_accuracy(ctx, result)
+            if enabled and report is not None:
+                try:
+                    parity = prompt_parity_for_report(ctx.report_dir)
+                except Exception as exc:  # noqa: BLE001 - preserve benchmark artifacts
+                    logger.exception("Prompt parity scan failed")
+                    parity = PromptParity(
+                        status=ParityStatus.UNVERIFIED, reason=str(exc)
+                    )
+                if not report.complete and parity.status == ParityStatus.PASS:
+                    parity = msgspec.structs.replace(
+                        parity,
+                        status=ParityStatus.UNVERIFIED,
+                        reason="Incomplete performance report",
+                    )
+
     except KeyboardInterrupt:
         if report is not None:
             report = msgspec.structs.replace(
@@ -1331,10 +1366,17 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
         # Attach the per-dataset accuracy list so result_summary.json, the
         # console summary, and report.txt all carry it.
         if report is not None:
+            if enabled and (aborted or report.state == "interrupted"):
+                parity = PromptParity(
+                    status=ParityStatus.UNVERIFIED, reason="Interrupted benchmark"
+                )
+            if parity is not None and parity.status != ParityStatus.PASS:
+                logger.warning("Prompt token parity: %s", parity.status.value)
             final_report = msgspec.structs.replace(
                 report,
                 accuracy=accuracy_scores,
                 output_sequence_lengths_full_run=full_run_osl,
+                prompt_parity=parity,
             )
             _write_report_artifacts(ctx, final_report, bench.profiling)
             report = final_report
@@ -1412,6 +1454,13 @@ def run_benchmark(
                 raise ExecutionError("Benchmark produced no usable metrics report")
             if not bench.report.complete:
                 raise ExecutionError(bench.report.incomplete_reason())
+            if config.settings.prompt_parity == PromptParityMode.STRICT and (
+                bench.report.prompt_parity is None
+                or bench.report.prompt_parity.status != ParityStatus.PASS
+            ):
+                raise ExecutionError(
+                    "Strict prompt token parity failed; see result_summary.json"
+                )
         except KeyboardInterrupt:
             # Salvage results (finally), then propagate to main.py -> exit 130.
             logger.warning("Benchmark interrupted by user")

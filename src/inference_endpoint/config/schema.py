@@ -93,6 +93,12 @@ def _non_default_completion_controls(mp: ModelParams) -> list[str]:
     return [name for name, non_default in checks.items() if non_default]
 
 
+class PromptParityMode(str, Enum):
+    OFF = "off"
+    WARN = "warn"
+    STRICT = "strict"
+
+
 class LoadPatternType(str, Enum):
     """Load pattern types."""
 
@@ -1016,6 +1022,16 @@ class Settings(WithUpdatesMixin, BaseModel):
         True,
         description="Collect input sequence length (ISL) metrics (default: true).",
     )
+    prompt_parity: PromptParityMode = Field(
+        PromptParityMode.OFF,
+        description="Compare recorded expected_prompt_tokens with server usage exactly per request. Strict fails on mismatched or unverified results.",
+    )
+
+    @field_validator("prompt_parity", mode="before")
+    @classmethod
+    def _yaml_off(cls, value: Any) -> Any:
+        return "off" if value is False else value
+
     token_count_source: Annotated[
         TokenCountSource,
         cyclopts.Parameter(
