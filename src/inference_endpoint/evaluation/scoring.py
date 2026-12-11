@@ -49,11 +49,12 @@ except ImportError:
     _evaluate = None
     _nltk = None
 
-from ..core.record import EventRecord, EventType, SampleEventType
+from ..core.record import EventRecord, EventType, SampleEventType, leading_event_topic
 from ..core.types import TextModelOutput
 from ..dataset_manager.agentic_inference_dataset import AgenticInferenceDataset
 from ..dataset_manager.dataset import Dataset
 from ..dataset_manager.predefined.shopify_product_catalogue import ProductMetadata
+from ..metrics.token_count_basis import read_server_usage
 from .accuracy_results import build_breakdown
 from .extractor import (
     Extractor,
@@ -61,6 +62,84 @@ from .extractor import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The compact layout JSONLWriter emits puts event_type first, so a line can be
+# classified from its leading bytes (leading_event_topic) without decoding its
+# payload. Any other layout is decoded whole; see guess_and_decode.
+_ISSUED_TOPIC: bytes = SampleEventType.ISSUED.topic_bytes  # type: ignore[attr-defined]
+_COMPLETE_TOPIC: bytes = SampleEventType.COMPLETE.topic_bytes  # type: ignore[attr-defined]
+# An ISSUED line's key fields come before "data"; the cut is only attempted when
+# "data" starts within this many bytes.
+_ISSUED_KEY_WINDOW_BYTES = 1024
+_DATA_FIELD = b',"data":'
+_KEY_FIELDS = (b'"sample_uuid":', b'"conversation_id":', b'"turn":')
+
+
+class _IssuedKey(msgspec.Struct):
+    """The fields of an ISSUED record that the inline scorer reads."""
+
+    sample_uuid: str = ""
+    conversation_id: str = ""
+    turn: int | None = None
+
+
+_EVENT_DECODER = msgspec.json.Decoder(type=EventRecord, dec_hook=EventType.decode_hook)
+_ISSUED_DECODER = msgspec.json.Decoder(_IssuedKey)
+
+
+def _decode_issued_key(line: bytes) -> _IssuedKey:
+    """The key fields of an ISSUED line, decoding only what is needed.
+
+    The cut at "data" is an optimization: it applies when the key fields precede
+    "data" (the writer's field order) and the cut is valid JSON. In every other
+    case, including a cut that landed inside a nested object, the whole line is
+    decoded, which always works for a valid line.
+    """
+    end = line.find(_DATA_FIELD, 0, _ISSUED_KEY_WINDOW_BYTES)
+    if end != -1 and all(field in line[:end] for field in _KEY_FIELDS):
+        try:
+            return _ISSUED_DECODER.decode(line[:end] + b"}")
+        except msgspec.DecodeError:
+            pass  # "data" was not at the top level here: decode the whole line
+    return _ISSUED_DECODER.decode(line)
+
+
+def guess_and_decode(line: bytes) -> EventRecord | _IssuedKey | None:
+    """Decode the ISSUED and COMPLETE events of one ``events.jsonl`` line.
+
+    A line in the writer's compact layout (``event_type`` first) is classified
+    from those leading bytes alone, so other events return ``None`` undecoded and
+    an ISSUED line, which carries the whole prompt after "data", decodes only its
+    key fields into an ``_IssuedKey``. Any other layout (spaces, reordered fields,
+    ``event_type`` past the lead) is decoded whole and classified by its decoded
+    ``event_type``, so a change in how the log is written cannot silently drop
+    events. A blank line returns ``None``.
+
+    Raises:
+        msgspec.DecodeError: the line is not a valid event.
+    """
+    topic = leading_event_topic(line)
+    if topic is None:
+        if not line.strip():
+            return None
+        record = _EVENT_DECODER.decode(line)
+        if record.event_type == SampleEventType.ISSUED:
+            return _IssuedKey(record.sample_uuid, record.conversation_id, record.turn)
+        return record if record.event_type == SampleEventType.COMPLETE else None
+    if topic == _ISSUED_TOPIC:
+        return _decode_issued_key(line)
+    if topic == _COMPLETE_TOPIC:
+        return _EVENT_DECODER.decode(line)
+    return None
+
+
+# The output a COMPLETE event without a text payload is classified against.
+_NO_OUTPUT = TextModelOutput(output="")
+
+
+def _generated_text(data: Any) -> str:
+    """The text the model generated: ``str(TextModelOutput)``, "" without output."""
+    return str(data) if data is not None else ""
 
 
 class Scorer(ABC):
@@ -163,46 +242,93 @@ class Scorer(ABC):
             d = msgspec.json.decode(f.read())
             return d[self.dataset_name]  # Implicitly raises KeyError
 
-    def _iter_complete(self) -> Iterator[tuple[str, Any]]:
-        """Yield ``(sample_uuid, data)`` for each COMPLETE event in events.jsonl.
+    def _iter_complete_records(self) -> Iterator[EventRecord]:
+        """Yield each COMPLETE ``EventRecord`` in events.jsonl.
 
-        The single events reader shared by ``get_raw_outputs`` and any scorer
-        that needs the structured event data (e.g. BFCL's ``tool_calls``). The
-        EventLoggerService writes EventRecord objects serialized via msgspec.
+        The single events reader behind ``_iter_complete``,
+        ``get_raw_outputs`` and ``iter_complete_outputs``. The
+        EventLoggerService writes EventRecord objects serialized via msgspec;
+        in its compact layout only COMPLETE lines are decoded
+        (``leading_event_topic``), and a line in any other layout is decoded
+        whole and classified by its ``event_type``.
         """
         events_log_path = self.report_dir / "events.jsonl"
         if not events_log_path.exists():
             raise FileNotFoundError(f"Events log file not found at {events_log_path}")
 
-        decoder = msgspec.json.Decoder(type=EventRecord, dec_hook=EventType.decode_hook)
-        with events_log_path.open("r") as f:
-            for line in f:
-                stripped = line.strip()
-                if not stripped:
+        with events_log_path.open("rb") as f:
+            for line_no, line in enumerate(f, 1):
+                topic = leading_event_topic(line)
+                if topic is None:
+                    # Not the compact layout: decode the line and classify it by
+                    # its decoded event_type rather than dropping it unseen.
+                    if not line.strip():
+                        continue
+                    try:
+                        record = _EVENT_DECODER.decode(line)
+                    except msgspec.DecodeError as exc:
+                        logger.warning(
+                            "Skipping undecodable event log line %d in %s: %s",
+                            line_no,
+                            events_log_path,
+                            exc,
+                        )
+                        continue
+                elif topic == _COMPLETE_TOPIC:
+                    record = _EVENT_DECODER.decode(line)
+                else:
+                    # Other events (ISSUED lines carry the whole prompt) are
+                    # skipped undecoded.
                     continue
-                record = decoder.decode(stripped)
                 if record.event_type == SampleEventType.COMPLETE:
-                    yield record.sample_uuid, record.data
+                    yield record
 
-    def get_raw_outputs(self, wanted_uuids: set[str] | None = None) -> pd.DataFrame:
+    def _iter_complete(self) -> Iterator[tuple[str, Any]]:
+        """Yield ``(sample_uuid, data)`` for each COMPLETE event in events.jsonl.
+
+        For ``get_raw_outputs`` and any scorer that needs the structured event
+        data (e.g. BFCL's ``tool_calls``).
+        """
+        for record in self._iter_complete_records():
+            yield record.sample_uuid, record.data
+
+    def iter_complete_outputs(
+        self, uuids: set[str] | None
+    ) -> Iterator[tuple[str, str, int | None]]:
+        """Yield ``(uuid, text, completion_tokens)`` per COMPLETE event.
+
+        One read serves accuracy OSL and response accounting on both token
+        bases. ``text`` is the model's generated text, as in
+        ``get_raw_outputs``. ``completion_tokens`` is the event's
+        server-reported count when its usage is usable (``read_server_usage``),
+        else ``None``. ``uuids`` bounds the read to a target population;
+        ``None`` reads every event.
+        """
+        for record in self._iter_complete_records():
+            if uuids is not None and record.sample_uuid not in uuids:
+                continue
+            data = record.data
+            _, completion_tokens = read_server_usage(
+                record.prompt_tokens,
+                record.completion_tokens,
+                data if isinstance(data, TextModelOutput) else _NO_OUTPUT,
+            )
+            yield record.sample_uuid, _generated_text(data), completion_tokens
+
+    def get_raw_outputs(self) -> pd.DataFrame:
         """uuid -> the text the model generated (``str(TextModelOutput)``).
 
         Identical for every scorer: the actual model output before any
-        scoring-specific transform. Used for OSL and response accounting.
-        ``wanted_uuids`` bounds the frame to a target population (one accuracy
-        dataset's issued samples) so finalize need not hold the whole run's
-        response-text corpus.
+        scoring-specific transform, and the base ``get_scoring_outputs``.
+        Accuracy OSL and response accounting read ``iter_complete_outputs``.
         """
         rows = [
-            {"sample_uuid": u, "output": str(d) if d is not None else ""}
+            {"sample_uuid": u, "output": _generated_text(d)}
             for u, d in self._iter_complete()
-            if wanted_uuids is None or u in wanted_uuids
         ]
-        # Fixed columns so an all-filtered (empty) frame still exposes
-        # "sample_uuid"/"output". Callers index those columns; a bare
-        # pd.DataFrame([]) is column-less and would KeyError, dropping response
-        # accounting for an all-missing phase — the exact masking the response
-        # counts exist to prevent.
+        # Fixed columns so a log without COMPLETE events still yields a frame
+        # with "sample_uuid"/"output"; a bare pd.DataFrame([]) is column-less
+        # and callers indexing those columns would KeyError.
         return pd.DataFrame(rows, columns=["sample_uuid", "output"])
 
     def get_scoring_outputs(self) -> pd.DataFrame:
@@ -822,18 +948,14 @@ class AgenticInferenceInlineScorer(Scorer, scorer_id="agentic_inference_inline")
         if not events_path.exists():
             raise FileNotFoundError(f"Events log file not found at {events_path}")
 
-        decoder = msgspec.json.Decoder(type=EventRecord, dec_hook=EventType.decode_hook)
         uuid_to_key: dict[str, tuple[str, int, int]] = {}
         completed_by_uuid: dict[str, dict[str, Any] | None] = {}
         issued_turns: set[tuple[str, int, int]] = set()
         model_turns: dict[tuple[str, int, int], dict[str, Any] | None] = {}
-        with events_path.open() as f:
+        with events_path.open("rb") as f:
             for line_no, line in enumerate(f, 1):
-                stripped = line.strip()
-                if not stripped:
-                    continue
                 try:
-                    record = decoder.decode(stripped)
+                    record = guess_and_decode(line)
                 except msgspec.DecodeError as exc:
                     logger.warning(
                         "Skipping malformed event log line %d in %s: %s",
@@ -842,10 +964,7 @@ class AgenticInferenceInlineScorer(Scorer, scorer_id="agentic_inference_inline")
                         exc,
                     )
                     continue
-                if record.event_type not in (
-                    SampleEventType.ISSUED,
-                    SampleEventType.COMPLETE,
-                ):
+                if record is None:
                     continue
                 if record.turn is None or not record.conversation_id:
                     continue
@@ -861,7 +980,7 @@ class AgenticInferenceInlineScorer(Scorer, scorer_id="agentic_inference_inline")
                     continue
 
                 key = (conversation_id, repeat_id, turn)
-                if record.event_type == SampleEventType.ISSUED:
+                if isinstance(record, _IssuedKey):
                     uuid_to_key[record.sample_uuid] = key
                     issued_turns.add(key)
                     if record.sample_uuid in completed_by_uuid:

@@ -18,7 +18,7 @@ model_params:
   skip_special_tokens: true  # Whether OpenAI text-completions servers omit special tokens from decoded output
   osl_distribution: null  # Output sequence length distribution
   streaming: 'on'  # Streaming mode: auto/on/off | options: auto, on, off
-  tokenizer_name: null  # HF repo ID or local path for the tokenizer. Overrides model name for client-side token metrics (ISL/OSL/TPOT).
+  tokenizer_name: null  # HF repo ID or local path for the tokenizer. Overrides model name for client-side token counting: every token metric when the primary basis is client, the client-basis ISL/OSL/TPOT blocks beside them otherwise.
 datasets:  # Dataset configs
 - name: perf
   type: performance  # Dataset purpose: performance or accuracy | options: performance, accuracy
@@ -55,7 +55,7 @@ settings:
     max_issue_duration_ms: null  # Cap on performance-phase issuing in ms; reaching it ends the phase normally (None = no cap)
     n_samples_to_issue: null  # Sample count override
     scheduler_random_seed: 42  # Scheduler RNG seed
-    dataloader_random_seed: 42  # Dataloader RNG seed
+    dataloader_random_seed: 42  # Dataloader RNG seed (sample shuffle; agentic conversation order)
   load_pattern:
     type: concurrency  # Load pattern type | options: max_throughput, poisson, concurrency, agentic_inference, burst, step
     target_qps: null  # Target QPS
@@ -77,6 +77,7 @@ settings:
       linger: -1  # ZMQ linger on close (-1=block until sent)
       immediate: 1  # ZMQ IMMEDIATE (1=only enqueue on ready)
     stream_all_chunks: false  # Stream all chunks to main thread (caution: perf overhead)
+    stream_include_usage: true  # Request stream_options.include_usage on streaming OpenAI requests (disable if the endpoint rejects it)
     worker_initialization_timeout: 60.0  # Worker init timeout (seconds)
     worker_graceful_shutdown_wait: 0.5  # Post-run graceful shutdown wait (seconds)
     worker_force_kill_timeout: 0.5  # Force kill timeout after graceful wait (seconds)
@@ -86,6 +87,7 @@ settings:
     worker_gc_mode: relaxed  # Worker GC strategy | options: disabled, relaxed, system
   timeouts:  # All global waits and deadlines (see config/schema.py)
     run_timeout_s: null  # Whole-run watchdog seconds (None = off).
+    endpoint_response_idle_timeout_s: null  # Endpoint liveness deadline: fail the run when work is in flight but no response chunk or completion arrives for this many seconds (None = off). When enabled, recommend >=300 seconds and size it above the longest single-request latency. See docs/config/DESIGN.md.
     interrupted_teardown_grace_s: 30.0  # Abort drain grace before remaining services are killed.
     service_ready_timeout_s: 30.0  # Service startup wait in seconds.
     warmup_drain_timeout_s: 240.0  # Warmup drain seconds (None = unlimited).
@@ -103,7 +105,11 @@ settings:
     urls: null  # URL(s) the profiler start/stop triggers are derived from. When None, derived from endpoint_config.endpoints instead. Use when the profiler admin endpoint differs from the inference endpoint.
   early_stopping:  # MLPerf early-stopping percentile estimates (on by default; enabled: false opts out)
     enabled: true  # Early-stopping percentile estimates (default on)
+  steady_state:  # Steady-state window detection (off by default; enabled: true opts in)
+    enabled: false  # Steady-state window detection (default off)
   metrics_tokenizer_workers: 4  # In-process tokenizer threads for live (mid-run) ISL/OSL/TPOT (default: 4; 0 = defer everything to the end-of-run drain).
+  metrics_isl: true  # Collect input sequence length (ISL) metrics (default: true).
+  token_count_source: client  # Primary token-count basis for ISL/OSL/TPS/TPOT: server = the endpoint's per-request usage, client = the local tokenizer. The other basis is reported beside it under a `_<basis>` suffix. | options: server, client
 endpoint_config:
   endpoints:  # Endpoint URL(s). Must include scheme, e.g. 'http://host:port'.
   - http://localhost:8000

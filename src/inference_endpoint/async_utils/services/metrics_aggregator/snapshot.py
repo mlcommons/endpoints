@@ -31,6 +31,7 @@ from typing import ClassVar, Final
 import msgspec
 import msgspec.msgpack
 from inference_endpoint.core.record import TOPIC_FRAME_SIZE
+from inference_endpoint.metrics.steady_state_diagnostics import SteadyState
 
 
 class SessionState(str, Enum):
@@ -161,11 +162,18 @@ class MetricsSnapshot(
                           flushes) and during the drain phase. **An
                           incomplete drain is detected as** ``state ==
                           COMPLETE and n_pending_tasks > 0``: the end-of-run
-                          flush timed out or failed; the token-derived series
-                          are missing those samples.
+                          flush timed out or failed; the client-basis series
+                          (unsuffixed when the client basis is primary,
+                          ``*_client`` otherwise) are missing those samples.
         metrics:          Tagged union of ``CounterStat`` and ``SeriesStat``,
                           ordered counters-first then series, registration
                           order within each.
+        steady_state:     Steady-window verdict from
+                          ``metrics/steady_state_diagnostics.py``. Present only
+                          on the terminal snapshot when collection was enabled
+                          and the series describe the run.
+
+    ``array_like=True`` makes field order the wire format. Append fields only.
     """
 
     counter: int
@@ -173,6 +181,7 @@ class MetricsSnapshot(
     state: SessionState
     n_pending_tasks: int
     metrics: list[MetricStat]
+    steady_state: SteadyState | None = None
 
 
 # 4-byte topic to match TOPIC_FRAME_SIZE-prefix protocol used by the
@@ -215,6 +224,21 @@ def _scrub_nonfinite(v):
     return v
 
 
+def _scrub_deep(value):
+    """Scrub non-finite floats from a nested structure.
+
+    The steady-state verdict is not built field by field like the rest of the
+    snapshot. One non-finite float inside it would make
+    ``json.dumps(..., allow_nan=False)`` raise. Then ``final_snapshot.json``
+    would not be written.
+    """
+    if isinstance(value, dict):
+        return {k: _scrub_deep(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_scrub_deep(v) for v in value]
+    return _scrub_nonfinite(value)
+
+
 def snapshot_to_dict(snap: MetricsSnapshot) -> dict:
     """Convert a wire ``MetricsSnapshot`` to its dict form.
 
@@ -229,6 +253,11 @@ def snapshot_to_dict(snap: MetricsSnapshot) -> dict:
         "state": snap.state.value,
         "n_pending_tasks": snap.n_pending_tasks,
         "metrics": [_metric_to_dict(m) for m in snap.metrics],
+        "steady_state": _scrub_deep(
+            None
+            if snap.steady_state is None
+            else msgspec.to_builtins(snap.steady_state)
+        ),
     }
 
 

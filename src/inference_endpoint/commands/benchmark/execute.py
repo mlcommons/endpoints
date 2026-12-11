@@ -56,7 +56,11 @@ from inference_endpoint.commands.benchmark.accuracy import (
     score_accuracy,
     write_accuracy_results,
 )
-from inference_endpoint.commands.benchmark.pipeline import MetricsPipeline
+from inference_endpoint.commands.benchmark.full_run_osl import full_run_osl_for_report
+from inference_endpoint.commands.benchmark.pipeline import (
+    MetricsPipeline,
+    resolve_token_count_source,
+)
 from inference_endpoint.commands.benchmark.profiling import (
     ProfileController,
     write_profiling_section,
@@ -79,7 +83,7 @@ from inference_endpoint.config.schema import (
     TestMode,
     TestType,
 )
-from inference_endpoint.core.types import QueryResult
+from inference_endpoint.core.types import PhaseType, QueryResult, TokenCountSource
 from inference_endpoint.dataset_manager.agentic_inference_dataset import (
     AgenticInferenceDataset,
 )
@@ -97,15 +101,18 @@ from inference_endpoint.exceptions import (
 )
 from inference_endpoint.load_generator.agentic_inference_strategy import (
     AgenticInferenceStrategy,
+    expected_agentic_sample_count,
 )
 from inference_endpoint.load_generator.conversation_manager import ConversationManager
 from inference_endpoint.load_generator.session import (
     BenchmarkSession,
+    EndpointResponseIdleTimeoutError,
     PhaseConfig,
-    PhaseType,
     SessionResult,
 )
 from inference_endpoint.metrics.report import Report
+from inference_endpoint.openai.types import requests_multiple_choices
+from inference_endpoint.utils.version import get_version_info
 
 if TYPE_CHECKING:
     from inference_endpoint.async_utils.event_publisher import EventPublisherService
@@ -170,6 +177,9 @@ class BenchmarkResult:
     profiling: dict[str, Any] | None = None
     run_timed_out: bool = False
     user_interrupted: bool = False
+    # Endpoint response idle timeout message when the endpoint stalled; the run still drains
+    # and finalizes its artifacts, then run_benchmark fails with this message.
+    stall_error: str | None = None
 
 
 @dataclass
@@ -186,6 +196,7 @@ class BenchmarkContext:
     dataloader: Dataset | None
     rt_settings: RuntimeSettings | None
     total_samples: int
+    token_count_source: TokenCountSource
     eval_configs: list[AccuracyConfiguration] = field(default_factory=list)
     affinity_plan: AffinityPlan | None = None
 
@@ -248,9 +259,6 @@ def _check_tokenizer_exists(model_name: str) -> bool:
         return True
     except Exception as e:
         logger.warning(f"Could not verify tokenizer for {model_name}: {e}")
-        logger.warning(
-            "Continuing without tokenizer (ISL/OSL/TPOT metrics will be unavailable)"
-        )
         return False
 
 
@@ -294,6 +302,58 @@ def _validate_accuracy_config_for_scorer(
             f"Dataset '{dataset_name}' uses scorer '{scorer_cls.SCORER_ID}'; "
             "accuracy_config.num_repeats must be 1 because the scorer runs "
             "externally once per benchmark."
+        )
+
+
+def _issued_datasets(
+    config: BenchmarkConfig,
+    dataloader: Dataset | None,
+    eval_configs: list[AccuracyConfiguration],
+) -> list[tuple[str, Dataset]]:
+    """Each distinct dataset whose rows are sent to the endpoint, with its name."""
+    issued: list[tuple[str, Dataset]] = []
+    if dataloader is not None:
+        perf_name = next(
+            (d.name for d in config.datasets if d.type == DatasetType.PERFORMANCE),
+            "performance",
+        )
+        issued.append((perf_name, dataloader))
+    for ec in eval_configs:
+        # The performance dataset's inline scorer reuses the loader above, and
+        # an external scorer never sends its rows to the endpoint.
+        if ec.dataset is not dataloader and not ec.scorer.SKIP_ENDPOINT_PHASE:
+            issued.append((ec.dataset_name, ec.dataset))
+    return issued
+
+
+def _check_multi_choice_rows(
+    datasets: list[tuple[str, Dataset]], *, token_count_source: TokenCountSource
+) -> None:
+    """Reject (server basis) or count and warn about (client basis) ``n > 1`` rows.
+
+    Server usage sums the tokens of all ``n`` choices, but only ``choices[0]``
+    is measured, so those rows have no usable server counts.
+    """
+    n_rows = 0
+    for name, dataset in datasets:
+        for index, row in enumerate(dataset.data or ()):
+            n = row.get("n")
+            if not requests_multiple_choices(n):
+                continue
+            if token_count_source is TokenCountSource.SERVER:
+                raise SetupError(
+                    f"Dataset '{name}': sample {index} sets n={n}. "
+                    "Server token usage sums all n choices but only choices[0] is "
+                    "measured; remove 'n' or set --token-count-source client "
+                    "(YAML: settings.token_count_source: client)."
+                )
+            n_rows += 1
+    if n_rows:
+        logger.warning(
+            "%d sample(s) set n > 1: server token usage sums all n choices but "
+            "only choices[0] is measured, so they get no server-reported "
+            "(*_server) token counts",
+            n_rows,
         )
 
 
@@ -466,6 +526,15 @@ def setup_benchmark(
     ``audit_run_spec``, when set, overrides the issue count and sample order
     for a compliance-audit phase (see ``commands/audit.py:run_audit``).
     """
+    # Pins source provenance for the process before any work runs; every report
+    # (main run and audit phases) records this value.
+    version_info = get_version_info()
+    logger.info(
+        "Endpoints %s, git SHA %s (source: %s)",
+        version_info["version"],
+        version_info["git_sha"] or "unknown",
+        version_info["git_sha_source"],
+    )
     # Accuracy-only runs force single-stream (1 worker / 1 connection) for
     # deterministic sample ordering. Bake it into the config here — before CPU
     # affinity, report_dir/config.yaml persistence, and RuntimeSettings — so the
@@ -520,6 +589,21 @@ def setup_benchmark(
         tokenizer_name = tokenizer_override
     else:
         tokenizer_name = model_name if _check_tokenizer_exists(model_name) else None
+    token_count_source = resolve_token_count_source(config)
+    if tokenizer_name is None:
+        if token_count_source is TokenCountSource.CLIENT:
+            logger.warning(
+                "No tokenizer: ISL/OSL/TPOT are unavailable while the client "
+                "basis is primary; the *_server ISL/OSL/TPOT blocks are "
+                "reported when the server returns usage. Set --tokenizer "
+                "(model_params.tokenizer_name) or --token-count-source server "
+                "(settings.token_count_source)"
+            )
+        else:
+            logger.warning(
+                "No tokenizer: the *_client ISL/OSL/TPOT blocks are unavailable; "
+                "ISL/OSL/TPOT use server-reported usage"
+            )
 
     # Streaming
     logger.info(
@@ -529,6 +613,10 @@ def setup_benchmark(
 
     # Datasets
     dataloader, eval_configs = _load_datasets(config, report_dir, test_mode)
+    _check_multi_choice_rows(
+        _issued_datasets(config, dataloader, eval_configs),
+        token_count_source=token_count_source,
+    )
 
     rt_settings: RuntimeSettings | None = None
     total_samples = 0
@@ -541,6 +629,26 @@ def setup_benchmark(
                 sample_order=audit_run_spec.sample_order,
             )
         total_samples = rt_settings.total_samples_to_issue()
+        # WAR (TODO: clean up the logic of agentic issue mode and single issue mode)
+        # calculate the correct number of samples to issue for agentic inference dataset
+        if isinstance(dataloader, AgenticInferenceDataset):
+            perf_ds_cfg = next(
+                (d for d in config.datasets if d.type == DatasetType.PERFORMANCE),
+                None,
+            )
+            agentic_cfg = (
+                perf_ds_cfg.agentic_inference if perf_ds_cfg is not None else None
+            )
+            assert dataloader.conversation_metadata is not None
+            total_samples = expected_agentic_sample_count(
+                dataloader.conversation_metadata,
+                (
+                    agentic_cfg.num_trajectories_to_issue
+                    if agentic_cfg is not None
+                    else None
+                ),
+                rt_settings.rng_sample_index,
+            )
 
     total_samples += sum(
         ec.dataset.num_samples() * ec.dataset.repeats
@@ -577,6 +685,7 @@ def setup_benchmark(
         total_samples=total_samples,
         eval_configs=eval_configs,
         affinity_plan=affinity_plan,
+        token_count_source=token_count_source,
     )
 
 
@@ -769,11 +878,15 @@ def _build_agentic_strategy(
         if perf_ds_cfg is not None:
             agentic_cfg = perf_ds_cfg.agentic_inference
     assert ctx.dataloader.conversation_metadata is not None
+    rng_sample_index = (
+        ctx.rt_settings.rng_sample_index if ctx.rt_settings is not None else None
+    )
     return AgenticInferenceStrategy(
         conversation_manager=ConversationManager(),
         dataset_metadata=ctx.dataloader.conversation_metadata,
         agentic_inference_config=agentic_cfg,
         target_concurrency=ctx.config.settings.load_pattern.target_concurrency,
+        rng_sample_index=rng_sample_index,
     )
 
 
@@ -839,9 +952,11 @@ async def _run_benchmark_async(
         config,
         tokenizer_name=ctx.tokenizer_name,
         enable_streaming=ctx.enable_streaming,
+        accuracy_only=ctx.accuracy_only,
         event_log_dir=event_log_dir,
         metrics_output_dir=metrics_output_dir,
         loop=loop,
+        token_count_source=ctx.token_count_source,
     )
     report: Report | None = None
     profiler: ProfileController
@@ -890,6 +1005,7 @@ async def _run_benchmark_async(
                     loop=loop,
                     on_sample_complete=on_sample_complete,
                     session_id=session_id,
+                    endpoint_response_idle_timeout_s=ctx.config.settings.timeouts.endpoint_response_idle_timeout_s,
                 )
                 watchdog.bind_session(session)
                 sigint.bind_session(session, abort_event)
@@ -902,6 +1018,7 @@ async def _run_benchmark_async(
                 )
                 _perf_cap_done = False
                 session_completed_normally = False
+                stall_error: str | None = None
 
                 def _on_perf_phase_timeout() -> None:
                     if not _perf_cap_done:
@@ -942,6 +1059,23 @@ async def _run_benchmark_async(
                             "Session error after run timeout fired "
                             "(continuing to finalize)"
                         )
+                        result = SessionResult(
+                            session_id=session_id,
+                            phase_results=[],
+                            start_time_ns=0,
+                            end_time_ns=0,
+                        )
+                    elif isinstance(e, EndpointResponseIdleTimeoutError):
+                        # Endpoint stall is fatal but the drained data is still
+                        # worth keeping: fall through to the drain below so the
+                        # interrupted report and standard artifacts are written,
+                        # then run_benchmark fails with this message.
+                        logger.error(
+                            "Endpoint stalled — finalizing partial results "
+                            "before failing the run: %s",
+                            e,
+                        )
+                        stall_error = str(e)
                         result = SessionResult(
                             session_id=session_id,
                             phase_results=[],
@@ -1029,6 +1163,7 @@ async def _run_benchmark_async(
         profiling=profiler.payload(),
         run_timed_out=watchdog.fired,
         user_interrupted=sigint.interrupted,
+        stall_error=stall_error,
     )
 
 
@@ -1176,6 +1311,7 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
     aborted = (
         bench.run_timed_out
         or bench.user_interrupted
+        or bench.stall_error is not None
         or (report is not None and report.state == "interrupted")
     )
     if report is not None and aborted and report.state != "interrupted":
@@ -1186,13 +1322,22 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
     # sample_idx_map.json + events.jsonl from here).
     _write_scoring_artifacts(ctx, result, bench.tmpfs_dir)
 
-    # Accuracy scoring runs before report writing so its headline can attach.
-    # The finally block still writes the performance report if scoring fails.
+    # Full-run OSL over every turn, including those issued after the performance
+    # window closed, plus accuracy scoring. Both run inside the try/finally so a
+    # Ctrl-C during the (large) event-log scan still writes an interrupted report
+    # instead of losing it. Skipped on abort: a partial tail would report as
+    # complete.
+    full_run_osl: dict[str, Any] | None = None
     accuracy_scores: list[dict[str, Any]] = []
     try:
         if aborted:
             logger.warning("Run aborted — skipping accuracy scoring on partial data")
         else:
+            full_run_osl = full_run_osl_for_report(
+                ctx.report_dir,
+                ctx.tokenizer_name,
+                token_count_source=ctx.token_count_source,
+            )
             accuracy_scores = score_accuracy(ctx, result)
     except KeyboardInterrupt:
         if report is not None:
@@ -1205,7 +1350,11 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
         # Attach the per-dataset accuracy list so result_summary.json, the
         # console summary, and report.txt all carry it.
         if report is not None:
-            final_report = msgspec.structs.replace(report, accuracy=accuracy_scores)
+            final_report = msgspec.structs.replace(
+                report,
+                accuracy=accuracy_scores,
+                output_sequence_lengths_full_run=full_run_osl,
+            )
             _write_report_artifacts(ctx, final_report, bench.profiling)
             report = final_report
     bench.report = report
@@ -1225,7 +1374,9 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
 
     # Emit the accuracy results as a focused artifact under accuracy/. Written
     # after the report artifacts so a write failure here can't discard them.
-    write_accuracy_results(ctx.report_dir, accuracy_scores)
+    write_accuracy_results(
+        ctx.report_dir, accuracy_scores, token_count_source=ctx.token_count_source
+    )
 
 
 def run_benchmark(
@@ -1272,16 +1423,14 @@ def run_benchmark(
                     f"Run timeout ({run_timeout_s}s) reached; run aborted and "
                     "report marked INTERRUPTED"
                 )
+            if bench.stall_error is not None:
+                raise ExecutionError(
+                    f"{bench.stall_error}; run aborted and report marked INTERRUPTED"
+                )
             if bench.report is None:
                 raise ExecutionError("Benchmark produced no usable metrics report")
-            if not (report := bench.report).complete:
-                if report.state == "complete" and report.n_samples_dropped == 0:
-                    raise ExecutionError("Metrics tokenization did not finish")
-                raise ExecutionError(
-                    "Benchmark report is incomplete "
-                    f"(state={report.state}, "
-                    f"n_samples_dropped={report.n_samples_dropped})"
-                )
+            if not bench.report.complete:
+                raise ExecutionError(bench.report.incomplete_reason())
         except KeyboardInterrupt:
             # Salvage results (finally), then propagate to main.py -> exit 130.
             logger.warning("Benchmark interrupted by user")
