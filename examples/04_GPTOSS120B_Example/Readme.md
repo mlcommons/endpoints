@@ -253,6 +253,12 @@ python eval_gpqa.py \
 
 ### AIME25
 
+Benchmark runs automatically rebuild AIME25 caches with duplicate questions. An
+older sampled cache may contain distinct questions all drawn from AIME2025-I. To
+rebuild one, set `generate_params: {force_regenerate: true}` on the AIME25
+dataset entry for one benchmark run. Score the new report with its matching
+parquet.
+
 ```bash
 python eval_aime.py \
     --dataset-path datasets/aime25/aime25.parquet \
