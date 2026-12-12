@@ -1,0 +1,74 @@
+# One concurrency point for MLPerf speech2text (whisper-large-v3 / LibriSpeech).
+#
+# offline_whisper.yaml issues everything at t=0 and reports the peak-throughput
+# end of the curve. This config holds a fixed number of requests in flight for
+# the whole run, which is the shape a Pareto curve is traced in: one run per
+# concurrency, each run one point. `target_concurrency: 1` is the single-stream
+# point. README.md ("Scenarios and the Pareto curve") lists what each point
+# reports, the axis units, and how the sweep is driven.
+#
+# Needs a server on /v1/audio/transcriptions:
+#   vllm serve openai/whisper-large-v3 --port 8000
+#
+# The corpus downloads itself on first run. See README.md for the reference
+# accuracy, the storage requirement for the WAVs, how to point at a local
+# manifest, and what api_type validation derives rather than reading here.
+
+name: "online-whisper-librispeech"
+version: "1.0"
+type: "online"
+
+# Streaming, metrics_isl and warmup salt are all settled by api_type
+# validation, so they are deliberately absent below rather than set to the
+# value they would be forced to. `auto` resolves to `off` here as well:
+# /v1/audio/transcriptions has no SSE mode, which is why this point reports
+# whole-request latency instead of TTFT/TPOT.
+model_params:
+  name: "openai/whisper-large-v3"
+  temperature: 0.0
+datasets:
+  # setup_benchmark() requires a performance dataset to drive issuance; the
+  # accuracy entry below reuses the same corpus and scores the transcripts.
+  - name: whisper_librispeech
+    type: "performance"
+    samples: 1633
+  - name: whisper_librispeech
+    type: "accuracy"
+    samples: 1633
+    accuracy_config:
+      eval_method: "wer"
+      ground_truth: "transcript"
+      num_repeats: 1
+      # extras:
+      #   normalizer_source: "/path/to/whisper-large-v3"
+
+settings:
+  runtime:
+    # Count-driven: the phase ends after this many clips. Keeping it at the
+    # corpus size means no clip is issued twice, so a server-side response
+    # cache cannot inflate the point.
+    n_samples_to_issue: 1633
+    scheduler_random_seed: 42
+    dataloader_random_seed: 42
+
+  load_pattern:
+    type: "concurrency"
+    # The one knob that moves the point along the curve, read from the
+    # environment so a whole sweep runs off this single config:
+    #   for C in 1 4 16 64; do WHISPER_CONCURRENCY=$C inference-endpoint ...; done
+    # Each point then writes its own report_dir (see the bottom of this file).
+    target_concurrency: "${WHISPER_CONCURRENCY:-8}"
+
+  client:
+    num_workers: 8
+
+  warmup:
+    enabled: false
+
+endpoint_config:
+  endpoints:
+    - "http://localhost:8000"
+  api_type: "openai_transcriptions"
+  api_key: null
+
+report_dir: "logs/whisper_librispeech_c${WHISPER_CONCURRENCY:-8}"

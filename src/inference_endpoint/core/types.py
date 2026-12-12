@@ -40,6 +40,7 @@ class APIType(str, Enum):
 
     OPENAI = "openai"
     OPENAI_COMPLETIONS = "openai_completions"
+    OPENAI_TRANSCRIPTIONS = "openai_transcriptions"
     SGLANG = "sglang"
     VIDEOGEN = "videogen"
 
@@ -50,12 +51,57 @@ class APIType(str, Enum):
                 return "v1/chat/completions"
             case APIType.OPENAI_COMPLETIONS:
                 return "v1/completions"
+            case APIType.OPENAI_TRANSCRIPTIONS:
+                return "v1/audio/transcriptions"
             case APIType.SGLANG:
                 return "generate"
             case APIType.VIDEOGEN:
                 return "v1/videos/generations"
             case _:
                 raise ValueError(f"Invalid API type: {self}")
+
+    @property
+    def supports_streaming(self) -> bool:
+        """Whether this API has an SSE mode at all.
+
+        False means streaming is a property of the protocol rather than a user
+        choice: its adapter's ``decode_sse_message`` raises, and its registered
+        accumulator is a stub. Config validation resolves AUTO to OFF and
+        rejects an explicit ON rather than letting the run fail per request.
+        """
+        return self not in _NON_STREAMING_API_TYPES
+
+    @property
+    def has_text_prompt(self) -> bool:
+        """Whether a request body carries a text prompt from the dataset row.
+
+        False means anything keyed on prompt text is meaningless here: there is
+        no input sequence length to tokenize and no prompt to salt. Distinct
+        from :attr:`supports_streaming` — videogen is non-streaming but is
+        text-to-video, so it keeps both.
+        """
+        return self not in _NO_TEXT_PROMPT_API_TYPES
+
+    @property
+    def reports_usage(self) -> bool:
+        """Whether responses can carry a server-reported token ``usage`` block.
+
+        False means the server basis has nothing to read, so every sample would
+        be counted as missing usage and the run would report incomplete. The
+        configured basis is resolved to CLIENT instead
+        (``effective_token_count_source``).
+        """
+        return self not in _NO_USAGE_API_TYPES
+
+
+_NON_STREAMING_API_TYPES = frozenset({APIType.OPENAI_TRANSCRIPTIONS, APIType.VIDEOGEN})
+
+#: Audio in, transcript out — no prompt column exists to measure or salt.
+_NO_TEXT_PROMPT_API_TYPES = frozenset({APIType.OPENAI_TRANSCRIPTIONS})
+
+#: Neither route defines a `usage` block: videogen returns a video path, and
+#: /v1/audio/transcriptions returns only the transcript text.
+_NO_USAGE_API_TYPES = frozenset({APIType.OPENAI_TRANSCRIPTIONS, APIType.VIDEOGEN})
 
 
 class TokenCountSource(str, Enum):
