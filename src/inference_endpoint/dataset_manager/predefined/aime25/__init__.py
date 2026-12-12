@@ -17,6 +17,7 @@ import random
 import re
 from logging import getLogger
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 
@@ -78,12 +79,18 @@ class AIME25(
         """
         filename = f"{cls.DATASET_ID}.parquet"
         dst_path = datasets_dir / cls.DATASET_ID / filename
-        if not dst_path.parent.exists():
-            dst_path.parent.mkdir(parents=True)
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
 
         if dst_path.exists() and not force:
             logger.info(f"Dataset already exists at {dst_path}. Loading from file.")
-            return pd.read_parquet(dst_path)
+            cached = pd.read_parquet(dst_path)
+            if not cached["question"].duplicated().any():
+                return cached
+            logger.warning(
+                "Duplicate questions in cached AIME25 dataset at %s; "
+                "rebuilding from the separate AIME2025-I and AIME2025-II caches.",
+                dst_path,
+            )
 
         try:
             df_i = load_from_huggingface(
@@ -131,7 +138,9 @@ class AIME25(
             processed_rows.append(processed_row)
         df = pd.DataFrame(processed_rows)
 
-        # Save to parquet file
-        df.to_parquet(dst_path)
+        with TemporaryDirectory(dir=dst_path.parent) as tmp:
+            tmp_path = Path(tmp) / filename
+            df.to_parquet(tmp_path)
+            tmp_path.replace(dst_path)
         logger.info(f"Saved {len(df)} samples to {dst_path}")
         return df

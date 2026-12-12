@@ -14,6 +14,10 @@
 # limitations under the License.
 
 import json
+import runpy
+from argparse import Namespace
+from pathlib import Path
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -26,6 +30,7 @@ from inference_endpoint.dataset_manager.agentic_inference_dataset import (
     AgenticInferenceDataset,
 )
 from inference_endpoint.dataset_manager.dataset import Dataset
+from inference_endpoint.dataset_manager.predefined import aime25
 from inference_endpoint.dataset_manager.predefined.aime25 import AIME25
 from inference_endpoint.dataset_manager.predefined.random import RandomDataset
 from inference_endpoint.dataset_manager.transforms import ColumnFilter
@@ -101,15 +106,90 @@ def test_ds_reader_unique_dataset(ds_reader):
 
 
 @pytest.mark.unit
-def test_aime25_generate_keeps_subsets_distinct(tmp_path, monkeypatch):
+def test_aime25_rebuilds_legacy_parquet_and_reuses_caches_offline(
+    tmp_path, monkeypatch
+):
+    legacy = DatasetDict(
+        {"test": HFDataset.from_dict({"question": ["AIME2025-I"], "answer": ["1"]})}
+    )
+    legacy.save_to_disk(str(tmp_path / "hf_cache" / "aime25"))
+    legacy_df = pd.concat([legacy["test"].to_pandas()] * 2, ignore_index=True)
+    parquet = tmp_path / "aime25" / "aime25.parquet"
+    parquet.parent.mkdir()
+    legacy_df.to_parquet(parquet)
+
     def fake_load_dataset(_dataset_path, dataset_name, **_load_options):
         return DatasetDict(
             {"test": HFDataset.from_dict({"question": [dataset_name], "answer": ["1"]})}
         )
 
     monkeypatch.setattr(dataset_module, "load_dataset", fake_load_dataset)
-    generated = AIME25.generate(datasets_dir=tmp_path)
+    generated = AIME25.get_dataloader(datasets_dir=tmp_path).dataframe
     assert generated["question"].tolist() == ["AIME2025-I", "AIME2025-II"]
+    pd.testing.assert_frame_equal(pd.read_parquet(parquet), generated)
+
+    monkeypatch.setattr(
+        dataset_module,
+        "load_dataset",
+        Mock(side_effect=AssertionError("Unexpected network access")),
+    )
+    pd.testing.assert_frame_equal(AIME25.generate(tmp_path, force=True), generated)
+    monkeypatch.setattr(
+        aime25,
+        "load_from_huggingface",
+        Mock(side_effect=AssertionError("Expected healthy parquet reuse")),
+    )
+    pd.testing.assert_frame_equal(AIME25.generate(tmp_path), generated)
+
+
+@pytest.mark.unit
+def test_aime25_failed_rebuild_write_preserves_legacy_parquet(tmp_path, monkeypatch):
+    parquet = tmp_path / "aime25" / "aime25.parquet"
+    parquet.parent.mkdir()
+    pd.DataFrame({"question": ["I", "I"], "answer": ["1", "1"]}).to_parquet(parquet)
+    original = parquet.read_bytes()
+
+    monkeypatch.setattr(
+        aime25,
+        "load_from_huggingface",
+        lambda _path, dataset_name, **_: pd.DataFrame(
+            {"question": [dataset_name], "answer": ["1"]}
+        ),
+    )
+
+    def fail_write(_df, path, **_options):
+        Path(path).write_bytes(b"partial parquet")
+        raise OSError("Rebuild write failed")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", fail_write)
+    with pytest.raises(OSError, match="Rebuild write failed"):
+        AIME25.get_dataloader(datasets_dir=tmp_path)
+    assert parquet.read_bytes() == original
+    assert list(parquet.parent.iterdir()) == [parquet]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("duplicate", [True, False], ids=["duplicate", "healthy"])
+def test_standalone_aime_evaluation_validates_parquet(tmp_path, monkeypatch, duplicate):
+    script = (
+        Path(__file__).resolve().parents[3]
+        / "examples/04_GPTOSS120B_Example/eval_aime.py"
+    )
+    evaluate = runpy.run_path(str(script))["main"]
+    parquet = tmp_path / "aime25.parquet"
+    questions = ["I", "I" if duplicate else "II"]
+    pd.DataFrame({"question": questions, "answer": ["1", "2"]}).to_parquet(parquet)
+    scorer = Mock()
+    scorer.return_value.score.return_value = (1.0, 1)
+    monkeypatch.setitem(evaluate.__globals__, "PassAt1Scorer", scorer)
+    args = Namespace(dataset_path=parquet, report_dir=tmp_path / "report")
+    if duplicate:
+        with pytest.raises(ValueError, match="Regenerate.*rerun the benchmark"):
+            evaluate(args)
+        scorer.assert_not_called()
+    else:
+        evaluate(args)
+        scorer.return_value.score.assert_called_once_with()
 
 
 @pytest.mark.unit
