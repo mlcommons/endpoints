@@ -26,7 +26,6 @@ type: "online"
 model_params:
   name: "openai/whisper-large-v3"
   temperature: 0.0
-
 datasets:
   # setup_benchmark() requires a performance dataset to drive issuance; the
   # accuracy entry below reuses the same corpus and scores the transcripts.
@@ -40,6 +39,8 @@ datasets:
       eval_method: "wer"
       ground_truth: "transcript"
       num_repeats: 1
+      # extras:
+      #   normalizer_source: "/path/to/whisper-large-v3"
 
 settings:
   runtime:

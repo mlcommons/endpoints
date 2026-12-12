@@ -15,12 +15,10 @@ type: "offline"
 
 # Streaming, metrics_isl and warmup salt are all settled by api_type
 # validation, so they are deliberately absent below rather than set to the
-# value they would be forced to. README.md ("Notes on the run config") lists
-# what is derived and why.
+# value they would be forced to.
 model_params:
   name: "openai/whisper-large-v3"
   temperature: 0.0
-
 datasets:
   # setup_benchmark() requires a performance dataset to drive issuance; the
   # accuracy entry below reuses the same corpus and scores the transcripts.
@@ -34,6 +32,8 @@ datasets:
       eval_method: "wer"
       ground_truth: "transcript"
       num_repeats: 1
+      # extras:
+      #   normalizer_source: "/path/to/whisper-large-v3"
 
 settings:
   runtime:
