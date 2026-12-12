@@ -5,11 +5,14 @@
 
 import hashlib
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import MagicMock
 
 import inference_endpoint.dataset_manager.download as download_module
 import pytest
+import requests
 from inference_endpoint.dataset_manager.download import (
     DEFAULT_R2_DOWNLOADER_COMMIT,
     download_r2_artifact,
@@ -25,6 +28,7 @@ _COMMIT = "a" * 40
 def _response() -> MagicMock:
     response = MagicMock()
     response.content = b"#!/bin/sh\nexit 0\n"
+    response.status_code = 200
     return response
 
 
@@ -40,13 +44,6 @@ def test_verify_sha256_incrementally(tmp_path: Path) -> None:
     payload = b"0123456789"
     path.write_bytes(payload)
     verify_sha256(path, hashlib.sha256(payload).hexdigest(), chunk_size=3)
-
-
-def test_verify_sha256_mismatch(tmp_path: Path) -> None:
-    path = tmp_path / "artifact.bin"
-    path.write_bytes(b"wrong")
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        verify_sha256(path, "0" * 64)
 
 
 @pytest.mark.parametrize(
@@ -81,22 +78,47 @@ def test_rejects_untrusted_downloader_url_before_network(
     get.assert_not_called()
 
 
-def test_timeout_cleans_temporary_script(tmp_path: Path, monkeypatch) -> None:
+def test_rejects_mutable_downloader_ref_before_network(tmp_path: Path, monkeypatch):
+    get = MagicMock()
+    monkeypatch.setattr(f"{_MODULE}.requests.get", get)
+    with pytest.raises(ValueError, match="hexadecimal SHA"):
+        download_r2_artifact(_URI, tmp_path, "artifact.bin", "main")
+    get.assert_not_called()
+
+
+def test_redirected_script_response_is_not_executed(tmp_path: Path, monkeypatch):
+    response = _response()
+    response.status_code = 302
+    monkeypatch.setattr(f"{_MODULE}.requests.get", MagicMock(return_value=response))
+    run = MagicMock()
+    monkeypatch.setattr(f"{_MODULE}.subprocess.run", run)
+    with pytest.raises(RuntimeError, match=r"raw\.githubusercontent\.com.*HTTP 302"):
+        download_r2_artifact(_URI, tmp_path, "artifact.bin", _COMMIT)
+    run.assert_not_called()
+
+
+def test_script_fetch_error_includes_url(tmp_path: Path, monkeypatch):
+    error = requests.ConnectionError("unavailable")
+    monkeypatch.setattr(f"{_MODULE}.requests.get", MagicMock(side_effect=error))
+    with pytest.raises(RuntimeError, match="raw.githubusercontent.com") as exc:
+        download_r2_artifact(_URI, tmp_path, "artifact.bin", _COMMIT)
+    assert exc.value.__cause__ is error
+
+
+def test_timeout_cleans_staging_directory(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(f"{_MODULE}.requests.get", lambda *args, **kwargs: _response())
 
-    def timeout(*args, **kwargs):
-        assert any(
-            path.name.startswith(".mlc-r2-downloader-") for path in tmp_path.iterdir()
-        )
-        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+    def timeout(command, **kwargs):
+        (Path(command[3]) / "artifact.bin").write_bytes(b"incomplete")
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
 
     monkeypatch.setattr(f"{_MODULE}.subprocess.run", timeout)
     with pytest.raises(RuntimeError, match="timed out"):
         download_r2_artifact(_URI, tmp_path, "artifact.bin", _COMMIT, timeout_s=2)
-    assert not list(tmp_path.glob(".mlc-r2-downloader-*.sh"))
+    assert not list(tmp_path.iterdir())
 
 
-def test_nonzero_exit_cleans_script(tmp_path: Path, monkeypatch) -> None:
+def test_nonzero_exit_cleans_staging_directory(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(f"{_MODULE}.requests.get", lambda *args, **kwargs: _response())
     monkeypatch.setattr(
         f"{_MODULE}.subprocess.run",
@@ -104,42 +126,38 @@ def test_nonzero_exit_cleans_script(tmp_path: Path, monkeypatch) -> None:
     )
     with pytest.raises(RuntimeError, match="code 3"):
         download_r2_artifact(_URI, tmp_path, "artifact.bin", _COMMIT)
-    assert not list(tmp_path.glob(".mlc-r2-downloader-*.sh"))
+    assert not list(tmp_path.iterdir())
 
 
-def test_missing_artifact(tmp_path: Path, monkeypatch) -> None:
+def test_rejects_stale_and_symlink_artifacts(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(f"{_MODULE}.requests.get", lambda *args, **kwargs: _response())
-    monkeypatch.setattr(
-        f"{_MODULE}.subprocess.run", lambda *args, **kwargs: _run_result()
-    )
+    stale = tmp_path / "stale" / "artifact.bin"
+    stale.parent.mkdir()
+    stale.write_bytes(b"old")
+
+    def run(command, **kwargs):
+        (Path(command[3]) / "artifact.bin").symlink_to(stale)
+        return _run_result()
+
+    monkeypatch.setattr(f"{_MODULE}.subprocess.run", run)
     with pytest.raises(FileNotFoundError, match="artifact.bin"):
         download_r2_artifact(_URI, tmp_path, "artifact.bin", _COMMIT)
+    assert not (tmp_path / "artifact.bin").exists()
 
 
-@pytest.mark.parametrize(
-    ("artifact_name", "decoy_name"),
-    [
-        ("artifact.bin", None),
-        ("artifact[1].bin", "artifact1.bin"),
-    ],
-)
-def test_relocates_exact_nested_artifact(
-    tmp_path: Path,
-    monkeypatch,
-    artifact_name: str,
-    decoy_name: str | None,
-) -> None:
+def test_relocates_exact_nested_artifact(tmp_path: Path, monkeypatch) -> None:
+    artifact_name = "artifact[1].bin"
     payload = b"nested artifact"
     monkeypatch.setattr(f"{_MODULE}.requests.get", lambda *args, **kwargs: _response())
 
-    def run(*args, **kwargs):
-        nested = tmp_path / "manifest-directory" / artifact_name
+    def run(command, **kwargs):
+        staging_dir = Path(command[3])
+        nested = staging_dir / "manifest-directory" / artifact_name
         nested.parent.mkdir()
         nested.write_bytes(payload)
-        if decoy_name is not None:
-            decoy = tmp_path / "decoy-directory" / decoy_name
-            decoy.parent.mkdir()
-            decoy.write_bytes(b"decoy")
+        decoy = staging_dir / "decoy-directory" / "artifact1.bin"
+        decoy.parent.mkdir()
+        decoy.write_bytes(b"decoy")
         return _run_result()
 
     monkeypatch.setattr(f"{_MODULE}.subprocess.run", run)
@@ -157,9 +175,9 @@ def test_relocates_exact_nested_artifact(
 def test_ambiguous_artifact_rejected(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(f"{_MODULE}.requests.get", lambda *args, **kwargs: _response())
 
-    def run(*args, **kwargs):
+    def run(command, **kwargs):
         for directory in ("one", "two"):
-            path = tmp_path / directory / "artifact.bin"
+            path = Path(command[3]) / directory / "artifact.bin"
             path.parent.mkdir()
             path.write_bytes(directory.encode())
         return _run_result()
@@ -169,11 +187,13 @@ def test_ambiguous_artifact_rejected(tmp_path: Path, monkeypatch) -> None:
         download_r2_artifact(_URI, tmp_path, "artifact.bin", _COMMIT)
 
 
-def test_checksum_mismatch_cleans_script(tmp_path: Path, monkeypatch) -> None:
+def test_checksum_mismatch_preserves_published_artifact(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(f"{_MODULE}.requests.get", lambda *args, **kwargs: _response())
+    target = tmp_path / "artifact.bin"
+    target.write_bytes(b"existing")
 
-    def run(*args, **kwargs):
-        (tmp_path / "artifact.bin").write_bytes(b"wrong")
+    def run(command, **kwargs):
+        (Path(command[3]) / target.name).write_bytes(b"wrong")
         return _run_result()
 
     monkeypatch.setattr(f"{_MODULE}.subprocess.run", run)
@@ -181,7 +201,8 @@ def test_checksum_mismatch_cleans_script(tmp_path: Path, monkeypatch) -> None:
         download_r2_artifact(
             _URI, tmp_path, "artifact.bin", _COMMIT, expected_sha256="0" * 64
         )
-    assert not list(tmp_path.glob(".mlc-r2-downloader-*.sh"))
+    assert target.read_bytes() == b"existing"
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_success_uses_pinned_script_and_timeout(tmp_path: Path, monkeypatch) -> None:
@@ -189,12 +210,12 @@ def test_success_uses_pinned_script_and_timeout(tmp_path: Path, monkeypatch) -> 
     response = _response()
     get = MagicMock(return_value=response)
     monkeypatch.setattr(f"{_MODULE}.requests.get", get)
-    run = MagicMock(
-        side_effect=lambda *args, **kwargs: (
-            (tmp_path / "artifact.bin").write_bytes(payload),
-            _run_result(),
-        )[1]
-    )
+
+    def write_artifact(command, **kwargs):
+        (Path(command[3]) / "artifact.bin").write_bytes(payload)
+        return _run_result()
+
+    run = MagicMock(side_effect=write_artifact)
     monkeypatch.setattr(f"{_MODULE}.subprocess.run", run)
 
     result = download_r2_artifact(
@@ -210,6 +231,45 @@ def test_success_uses_pinned_script_and_timeout(tmp_path: Path, monkeypatch) -> 
         f"{DEFAULT_R2_DOWNLOADER_COMMIT}/"
         "mlc-r2-downloader.sh",
         timeout=30,
+        allow_redirects=False,
     )
     assert run.call_args.kwargs["timeout"] == 17
-    assert not list(tmp_path.glob(".mlc-r2-downloader-*.sh"))
+    assert list(tmp_path.iterdir()) == [result]
+
+
+def test_overlapping_downloads_publish_only_complete_artifacts(
+    tmp_path: Path, monkeypatch
+):
+    target = tmp_path / "artifact.bin"
+    target.write_bytes(b"existing")
+    payload = b"verified replacement"
+    digest = hashlib.sha256(payload).hexdigest()
+    both_partial = Barrier(2, timeout=5)
+    cache_checked = Barrier(2, timeout=5)
+    staging_dirs = []
+    monkeypatch.setattr(f"{_MODULE}.requests.get", lambda *args, **kwargs: _response())
+
+    def run(command, **kwargs):
+        staging_dir = Path(command[3])
+        staging_dirs.append(staging_dir)
+        artifact = staging_dir / target.name
+        artifact.write_bytes(b"incomplete")
+        both_partial.wait()
+        assert target.read_bytes() == b"existing"
+        cache_checked.wait()
+        artifact.write_bytes(payload)
+        return _run_result()
+
+    monkeypatch.setattr(f"{_MODULE}.subprocess.run", run)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        downloads = [
+            executor.submit(
+                download_r2_artifact, _URI, tmp_path, target.name, _COMMIT, digest
+            )
+            for _ in range(2)
+        ]
+        assert all(download.result() == target for download in downloads)
+
+    assert len(set(staging_dirs)) == 2
+    assert target.read_bytes() == payload
+    assert list(tmp_path.iterdir()) == [target]

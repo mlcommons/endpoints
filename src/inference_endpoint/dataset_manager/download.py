@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import hashlib
-import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -80,24 +80,37 @@ def download_r2_artifact(
     _validate_https_host(uri, allowed_host)
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", downloader_commit):
+        raise ValueError("downloader_commit must be a 40-character hexadecimal SHA")
 
     destination_dir = Path(destination_dir)
-    destination_dir.mkdir(parents=True, exist_ok=True)
     target = _artifact_target(destination_dir, artifact_name)
-    target.unlink(missing_ok=True)
     downloader_url = _DOWNLOADER_URL_TEMPLATE.format(commit=downloader_commit)
     _validate_https_host(downloader_url, _DOWNLOADER_HOST)
 
-    script_fd, script_name = tempfile.mkstemp(
-        prefix=".mlc-r2-downloader-", suffix=".sh", dir=destination_dir
-    )
-    os.close(script_fd)
-    script_path = Path(script_name)
     try:
-        response = requests.get(downloader_url, timeout=_REQUEST_TIMEOUT_S)
-        response.raise_for_status()
+        response = requests.get(
+            downloader_url, timeout=_REQUEST_TIMEOUT_S, allow_redirects=False
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"Failed to fetch R2 downloader from {downloader_url}"
+        ) from exc
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(
+            f"Failed to fetch R2 downloader from {downloader_url}: "
+            f"HTTP {response.status_code}"
+        )
+
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    # Keep partial downloads out of the cache and publish on the same filesystem.
+    with tempfile.TemporaryDirectory(
+        prefix=".mlc-r2-download-", dir=destination_dir
+    ) as work_dir:
+        staging_dir = Path(work_dir) / "artifacts"
+        staging_dir.mkdir()
+        script_path = Path(work_dir) / "mlc-r2-downloader.sh"
         script_path.write_bytes(response.content)
-        script_path.chmod(0o755)
 
         try:
             result = subprocess.run(
@@ -105,7 +118,7 @@ def download_r2_artifact(
                     "bash",
                     str(script_path.resolve()),
                     "-d",
-                    str(destination_dir.resolve()),
+                    str(staging_dir.resolve()),
                     uri,
                 ],
                 stdout=subprocess.DEVNULL,
@@ -126,26 +139,22 @@ def download_r2_artifact(
 
         candidates = [
             path
-            for path in destination_dir.rglob("*")
-            if path.is_file() and path.name == artifact_name and path != script_path
+            for path in staging_dir.rglob("*")
+            if path.name == artifact_name and not path.is_symlink() and path.is_file()
         ]
         if len(candidates) != 1:
             if not candidates:
                 raise FileNotFoundError(
                     f"R2 download completed but exact artifact {artifact_name!r} "
-                    f"is missing under {destination_dir}"
+                    f"is missing under {staging_dir}"
                 )
             raise RuntimeError(
                 f"R2 download produced ambiguous artifact {artifact_name!r}: "
-                f"{len(candidates)} files found under {destination_dir}"
+                f"{len(candidates)} files found under {staging_dir}"
             )
 
         found = candidates[0]
-        if found != target:
-            target.unlink(missing_ok=True)
-            found.replace(target)
         if expected_sha256 is not None:
-            verify_sha256(target, expected_sha256)
+            verify_sha256(found, expected_sha256)
+        found.replace(target)
         return target
-    finally:
-        script_path.unlink(missing_ok=True)

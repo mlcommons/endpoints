@@ -259,8 +259,7 @@ class BFCLv4(
 
         # Load or generate the full dataset (cached as parquet)
         dst_path = datasets_dir / "bfcl_v4" / "bfcl_v4_single_turn.parquet"
-        if not dst_path.parent.exists():
-            dst_path.parent.mkdir(parents=True)
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
 
         cache_ok = dst_path.exists() and not force
         uri_configured = bool(
@@ -268,7 +267,7 @@ class BFCLv4(
         )
         if cache_ok and uri_configured:
             # A hosted dataset is configured: only trust the cache if its bytes
-            # match the pinned SHA-256. Otherwise drop it and fall through to a
+            # match the pinned SHA-256. Otherwise fall through to a
             # verified R2 download, so a stale or locally-built parquet can't
             # silently win and make the run score different data.
             try:
@@ -280,7 +279,6 @@ class BFCLv4(
                     dst_path.name,
                     exc,
                 )
-                dst_path.unlink()
                 cache_ok = False
 
         if cache_ok:
@@ -403,14 +401,9 @@ class BFCLv4(
         if not uri:
             return False
 
-        download_dir = dst_path.parent
-        download_dir.mkdir(parents=True, exist_ok=True)
-        # Start from a clean target so a stale parquet can't shadow the fresh
-        # download.
-        dst_path.unlink(missing_ok=True)
         download_r2_artifact(
             uri=uri,
-            destination_dir=download_dir,
+            destination_dir=dst_path.parent,
             artifact_name=dst_path.name,
             expected_sha256=cls.SINGLE_TURN_SHA256,
         )

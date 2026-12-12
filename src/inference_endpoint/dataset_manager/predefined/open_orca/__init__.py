@@ -17,6 +17,7 @@ import gzip
 import shutil
 from logging import getLogger
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 
@@ -43,27 +44,15 @@ class OpenOrca(
     )
 
     @classmethod
-    def _extract_gz_files(cls, download_dir: Path, gzip_dir: Path) -> None:
-        """Extract .pkl.gz files into download_dir, overwriting any existing .pkl files."""
-        for gz_path in gzip_dir.glob("*.pkl.gz"):
-            pkl_path = download_dir / gz_path.with_suffix("").name
-            with gzip.open(gz_path, "rb") as f_in:
-                with pkl_path.open(mode="wb") as f_out:
-                    shutil.copyfileobj(f_in, f_out)
-        logger.info("OpenOrca dataset extracted to: %s", download_dir.resolve())
-
-    @classmethod
     def _convert_pickle_cache(cls, pickle_path: Path, jsonl_path: Path) -> pd.DataFrame:
         """Convert the upstream pickle artifact into the local JSONL cache."""
         verify_sha256(pickle_path, cls.SOURCE_SHA256)
         dataframe = pd.read_pickle(pickle_path)
-        tmp_path = jsonl_path.with_suffix(".jsonl.tmp")
-        try:
+        with TemporaryDirectory(dir=jsonl_path.parent) as work_dir:
+            tmp_path = Path(work_dir) / jsonl_path.name
             dataframe.to_json(tmp_path, orient="records", lines=True)
             tmp_path.replace(jsonl_path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
-        pickle_path.unlink()
+        pickle_path.unlink(missing_ok=True)
         return dataframe
 
     @classmethod
@@ -103,8 +92,7 @@ class OpenOrca(
         cache_dir = datasets_dir / cls.DATASET_ID / variant
         jsonl_path = cache_dir / cls.CACHE_FILENAME
         pickle_path = cache_dir / cls.SOURCE_FILENAME
-        if not cache_dir.exists():
-            cache_dir.mkdir(parents=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
         if jsonl_path.exists() and not force:
             logger.info("Dataset already exists at %s. Loading from file.", jsonl_path)
@@ -116,21 +104,20 @@ class OpenOrca(
             )
             return cls._convert_pickle_cache(pickle_path, jsonl_path)
 
-        downloaded_gzip = download_r2_artifact(
-            uri=cls.DATASET_URI,
-            destination_dir=cache_dir,
-            artifact_name=f"{cls.SOURCE_FILENAME}.gz",
-        )
-        try:
-            cls._extract_gz_files(cache_dir, downloaded_gzip.parent)
-            if not pickle_path.exists():
-                raise FileNotFoundError(
-                    f"OpenOrca was downloaded, but {pickle_path} does not exist"
-                )
-            return cls._convert_pickle_cache(pickle_path, jsonl_path)
-        finally:
-            for gz_path in downloaded_gzip.parent.glob("*.pkl.gz"):
-                gz_path.unlink()
+        with TemporaryDirectory(dir=cache_dir) as work_dir:
+            staging_dir = Path(work_dir)
+            downloaded_gzip = download_r2_artifact(
+                uri=cls.DATASET_URI,
+                destination_dir=staging_dir,
+                artifact_name=f"{cls.SOURCE_FILENAME}.gz",
+            )
+            staged_pickle = staging_dir / cls.SOURCE_FILENAME
+            with (
+                gzip.open(downloaded_gzip, "rb") as source,
+                staged_pickle.open("wb") as destination,
+            ):
+                shutil.copyfileobj(source, destination)
+            return cls._convert_pickle_cache(staged_pickle, jsonl_path)
 
 
 __all__ = ["OpenOrca"]

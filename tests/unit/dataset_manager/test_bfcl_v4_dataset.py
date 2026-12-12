@@ -214,3 +214,13 @@ class TestGenerateSelection:
 
         dl.assert_not_called()  # verified cache is trusted, no re-download
         assert len(df) == 2
+
+    def test_invalid_forced_refresh_preserves_parquet(self, tmp_path, monkeypatch):
+        path = _write_cached_parquet(tmp_path, {"simple_python": 2})
+        original = path.read_bytes()
+        monkeypatch.setenv(BFCLv4.R2_DATASET_URI_ENV, "http://invalid.example/data.uri")
+
+        with pytest.raises(ValueError, match="untrusted URI"):
+            BFCLv4.generate(tmp_path, subsets=["simple_python"], force=True)
+
+        assert path.read_bytes() == original

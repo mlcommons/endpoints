@@ -276,14 +276,12 @@ class AgenticInferenceDataset(Dataset, dataset_id="agentic_inference_conversatio
                     "re-downloading.",
                     exc,
                 )
-                jsonl_path.unlink()
             else:
                 logger.info(
                     "Loading cached Agentic Inference dataset from %s", jsonl_path
                 )
                 return pd.read_json(jsonl_path, lines=True)
 
-        jsonl_path.unlink(missing_ok=True)
         return cls._download_dataset(cache_dir, jsonl_path)
 
     def __init__(self, dataframe: pd.DataFrame, **kwargs):

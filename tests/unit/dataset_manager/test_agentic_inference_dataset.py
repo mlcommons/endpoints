@@ -282,6 +282,7 @@ def test_agentic_inference_dataset_recovers_from_corrupt_cache(tmp_path, monkeyp
 
     def fake_download_r2_artifact(**kwargs):
         downloaded_path = kwargs["destination_dir"] / kwargs["artifact_name"]
+        assert downloaded_path.read_bytes() == b"corrupt"
         downloaded_path.write_bytes(payload)
         return downloaded_path
 
