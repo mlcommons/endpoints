@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-CUA_LITE_COMMIT = "ece0140034c1a359b02cd589dd7c1b37039e25b4"
+CUA_LITE_COMMIT = "1eb6307fd6711b871a0d23442954569889fc3e06"
 
 #: The ``lite.src_hash`` label of the image: CUA-Lite's env-source freshness hash
 #: of ``lite.osworld`` at ``CUA_LITE_COMMIT`` (``python -m

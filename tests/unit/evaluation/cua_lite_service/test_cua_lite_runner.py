@@ -223,7 +223,7 @@ def _run_dir(tmp_path):
 
 class TestRunnerChecks:
     def test_pins(self):
-        assert pins.CUA_LITE_COMMIT == "ece0140034c1a359b02cd589dd7c1b37039e25b4"
+        assert pins.CUA_LITE_COMMIT == "1eb6307fd6711b871a0d23442954569889fc3e06"
         assert cua_lite.ENV_ID == "lite.osworld"
         assert MODEL in pins.MODELS
         assert pins.MODELS[MODEL].config_path.endswith("/lite.osworld.yaml")
