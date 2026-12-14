@@ -160,7 +160,7 @@ class TestScore:
         request = runner.requests[0]
         assert request.task_ids == [t for t, _ in tasks]
         assert request.task_apps == [app for _, app in tasks]
-        assert request.max_turns == 100 and request.concurrency == 32
+        assert request.max_turns == 100 and request.concurrency == 16
         # Unset: the scorer's 0.5 s wait after each action.
         assert request.post_action_delay_s == 0.5
         assert request.endpoint_url == "http://gpu-node:30000"

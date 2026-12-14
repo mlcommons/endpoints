@@ -100,7 +100,7 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
         # The step limit cua_lite_osworld_216 was selected at (its tasks finish within
         # 100 steps). CUA-Lite's own lite.osworld recipe says 30.
         "max_turns": 100,
-        "concurrency": 32,
+        "concurrency": 16,
         "service_timeout_s": 12 * 60 * 60,
         "poll_interval_s": 10.0,
         # Wait after each action before the screenshot. CUA-Lite's lite.osworld

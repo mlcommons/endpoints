@@ -26,10 +26,10 @@ This subproject commits its own `uv.lock`.
   desktops never run while performance is measured. Before the benchmark starts,
   the scorer only calls `GET /health`, which checks the endpoint with
   `GET /v1/models` and starts nothing.
-- **Desktops per node.** 32 is the scorer's default; at most 16 per rollout
-  process (`--max-desktops-per-process`), so 32 desktops run as two processes.
-  With `squashfuse`, every desktop starts straight from one squashfs and nothing
-  is copied per desktop; CPU and the model server set the limit.
+- **Desktops per node.** 16 is the scorer's default; at most 16 per rollout
+  process (`--max-desktops-per-process`), so 32 desktops would run as two
+  processes. With `squashfuse`, every desktop starts straight from one squashfs
+  and nothing is copied per desktop; CPU and the model server set the limit.
 
 ## Models
 

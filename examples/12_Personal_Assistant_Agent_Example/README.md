@@ -480,7 +480,5 @@ Results land in `REPORT_DIR`:
   record;
 - `report.txt`: the performance phase.
 
-A pass of the 216 tasks at 100 steps with 16 desktops (`OSWORLD_CONCURRENCY=16`)
-and the server's default speculative decoding took 38 to 63 min in our latest
-runs, 52 min at the median (30 passes on x86_64 and aarch64 desktops); plan for
-about an hour per pass.
+A pass of the 216 tasks at 100 steps with the default 16 desktops normally takes
+around 40 to 60 minutes.

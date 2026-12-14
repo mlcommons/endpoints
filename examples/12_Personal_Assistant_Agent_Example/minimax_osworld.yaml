@@ -22,7 +22,7 @@
 # OSWorld task success (only with --mode both or --mode acc):
 #   CUA_LITE_SERVICE_URL    CUA-Lite service root URL (required in those modes)
 #   CUA_LITE_SERVICE_TOKEN  its auth token [none]
-#   OSWORLD_CONCURRENCY     desktops at once on the service's node [32]
+#   OSWORLD_CONCURRENCY     desktops at once on the service's node [16]
 #   OSWORLD_TASK_SET        the task set [cua_lite_osworld_216]
 #   OSWORLD_NUM_TASKS       first N tasks of the task set [all]
 #   OSWORLD_MAX_TURNS       steps per episode [100, the limit cua_lite_osworld_216 was
@@ -80,7 +80,7 @@ datasets:
         task_set: "${OSWORLD_TASK_SET:-cua_lite_osworld_216}"
         num_tasks: "${OSWORLD_NUM_TASKS:-}"
         max_turns: "${OSWORLD_MAX_TURNS:-100}"
-        concurrency: "${OSWORLD_CONCURRENCY:-32}"
+        concurrency: "${OSWORLD_CONCURRENCY:-16}"
         post_action_delay_s: "${OSWORLD_POST_ACTION_DELAY_S:-}"
 
 settings:
