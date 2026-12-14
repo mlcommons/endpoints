@@ -85,10 +85,14 @@ class CuaLiteRunner:
         self.runtime_env: dict[str, str] = {}
         self.pool: subprocess.Popen | None = None
         self.evaluators: str | None = None
+        # The desktop runtime ("pyxis" or "enroot") and why it was chosen.
+        self.runtime: str | None = None
+        self.runtime_reason: str | None = None
         if prepare:
             self.evaluators = cua_lite.check_evaluators(cfg)
+            self.runtime, self.runtime_reason = cua_lite.resolve_runtime(cfg.runtime)
             log = (log_dir or cfg.work_root) / "prepare_node.log"
-            self.runtime_env = cua_lite.prepare_node(cfg, log)
+            self.runtime_env = cua_lite.prepare_node(cfg, log, self.runtime)
             self.pool = cua_lite.start_pool(
                 self.runtime_env,
                 (log_dir or cfg.work_root) / "rootfs_pool.log",
@@ -110,6 +114,8 @@ class CuaLiteRunner:
             "models": sorted(pins.MODELS),
             "tasks_known": len(self.tasks),
             "tasks_scored": sum(1 for r in self.tasks.values() if r is None),
+            "runtime": self.runtime,
+            "runtime_reason": self.runtime_reason,
             "rootfs_mode": self.runtime_env.get("CUALITE_ROOTFS_MODE"),
         }
         if endpoint_url:
@@ -162,6 +168,10 @@ class CuaLiteRunner:
 
         try:
             check("platform", platform)
+            check(
+                "runtime",
+                lambda: {"runtime": self.runtime, "reason": self.runtime_reason},
+            )
             check("tasks", tasks)
             check("agent", model)
             entry = check(
@@ -190,6 +200,7 @@ class CuaLiteRunner:
                 "eval_catalog_sha256": pins.EVAL_CATALOG_SHA256,
                 "osworld_evaluators": self.evaluators,
                 "platform": self.platform,
+                "runtime": self.runtime,
             },
         )
 
@@ -375,6 +386,7 @@ class CuaLiteRunner:
             "post_action_delay_s": post_action_delay_s,
             "max_desktops_per_process": self.cfg.max_desktops_per_process,
             "max_attempts": self.cfg.max_attempts,
+            "runtime": self.runtime,
             "rootfs_mode": self.runtime_env.get("CUALITE_ROOTFS_MODE"),
             "cua_lite_commit": self.commit,
             "image_sqsh_sha256": self.image_sha256,

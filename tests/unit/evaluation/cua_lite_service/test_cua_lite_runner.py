@@ -288,11 +288,14 @@ class TestRunnerChecks:
         cfg, commit = lite_cfg
         logs: list = []
 
-        def fake_prepare(cfg_, log):
-            logs.append(log)
+        def fake_prepare(cfg_, log, runtime):
+            logs.append((log, runtime))
             return {"ARMGP_BASE": str(tmp_path / "armgp")}
 
         monkeypatch.setattr(cua_lite, "prepare_node", fake_prepare)
+        # Outside a Slurm job, "auto" picks the enroot runtime.
+        monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+        monkeypatch.delenv("SLURMD_NODENAME", raising=False)
         # This interpreter has no OSWorld evaluators (desktop_env).
         with pytest.raises(RunnerError, match="desktop_env"):
             CuaLiteRunner(cfg, pinned_commit=commit, log_dir=tmp_path)
@@ -302,8 +305,13 @@ class TestRunnerChecks:
         (evaluators / "__init__.py").write_text("")
         monkeypatch.setenv("PYTHONPATH", str(cfg.cua_lite_dir))
         runner = CuaLiteRunner(cfg, pinned_commit=commit, log_dir=tmp_path)
-        assert logs == [tmp_path / "prepare_node.log"]
+        assert logs == [(tmp_path / "prepare_node.log", "enroot")]
         assert runner.runtime_env == {"ARMGP_BASE": str(tmp_path / "armgp")}
+        assert (runner.runtime, runner.runtime_reason) == (
+            "enroot",
+            "auto: not inside a Slurm job",
+        )
+        assert runner.health(None)["runtime"] == "enroot"
         assert runner.evaluators == "unknown"
 
     def test_health_checks_the_endpoint_without_generating(self, lite_cfg, fake_vllm):
@@ -416,6 +424,7 @@ class TestRun:
         assert preflight["ok"]
         assert [c["name"] for c in preflight["checks"]] == [
             "platform",
+            "runtime",
             "tasks",
             "agent",
             "served_model",
@@ -530,7 +539,7 @@ class TestRun:
         )
         assert result["trials_reported"] == 2
         assert result["tasks_excluded_by_cua_lite"] == EXCLUDED
-        tasks_check = json.loads((run_dir / "preflight.json").read_text())["checks"][1]
+        tasks_check = json.loads((run_dir / "preflight.json").read_text())["checks"][2]
         assert tasks_check["detail"]["excluded_by_cua_lite"] == EXCLUDED
 
     def test_an_unfinished_task_scores_zero(
@@ -866,3 +875,92 @@ class TestHuggingFaceToken:
         monkeypatch.setenv("HF_TOKEN", "hf_env")
         assert service_main.hf_token(None) == "hf_env"
         assert service_main.hf_token("hf_flag") == "hf_flag"
+
+
+JOB = {"SLURM_JOB_ID": "4242", "SLURMD_NODENAME": "cpu-001"}
+
+
+def _no_srun_call():
+    raise AssertionError("srun must not be asked")
+
+
+@pytest.mark.unit
+class TestResolveRuntime:
+    def test_auto_picks_pyxis_inside_a_slurm_job_with_pyxis(self):
+        assert cua_lite.resolve_runtime("auto", JOB, lambda: True) == (
+            "pyxis",
+            "auto: Slurm job 4242 with pyxis",
+        )
+
+    def test_auto_picks_enroot_without_pyxis(self):
+        runtime, reason = cua_lite.resolve_runtime("auto", JOB, lambda: False)
+        assert runtime == "enroot"
+        assert "no pyxis" in reason
+
+    def test_auto_picks_enroot_outside_a_slurm_job(self):
+        assert cua_lite.resolve_runtime("auto", {}, _no_srun_call) == (
+            "enroot",
+            "auto: not inside a Slurm job",
+        )
+        # An salloc shell on a login node has a job id but no node name.
+        login = {"SLURM_JOB_ID": "4242"}
+        assert cua_lite.resolve_runtime("auto", login, _no_srun_call)[0] == "enroot"
+
+    def test_enroot_can_be_forced_inside_a_slurm_job(self):
+        assert cua_lite.resolve_runtime("enroot", JOB, _no_srun_call) == (
+            "enroot",
+            "requested",
+        )
+
+    def test_pyxis_can_be_forced(self):
+        assert cua_lite.resolve_runtime("pyxis", JOB, _no_srun_call) == (
+            "pyxis",
+            "requested",
+        )
+
+    def test_pyxis_outside_a_slurm_job_is_refused(self):
+        with pytest.raises(RunnerError, match="srun step of the service's"):
+            cua_lite.resolve_runtime("pyxis", {}, _no_srun_call)
+
+    def test_unknown_runtime_is_refused(self):
+        with pytest.raises(RunnerError, match="unknown desktop runtime 'docker'"):
+            cua_lite.resolve_runtime("docker", JOB, _no_srun_call)
+
+    def test_srun_has_pyxis_reads_srun_help(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PATH", str(tmp_path))
+        assert not cua_lite.srun_has_pyxis()
+        srun = tmp_path / "srun"
+        srun.write_text(
+            "#!/bin/sh\necho '      --container-image=[USER@][REGISTRY#]IMAGE[:TAG]|PATH'\n"
+        )
+        srun.chmod(0o755)
+        assert cua_lite.srun_has_pyxis()
+        srun.write_text("#!/bin/sh\necho 'Usage: srun [OPTIONS(0)...]'\n")
+        assert not cua_lite.srun_has_pyxis()
+
+    def test_prepare_node_passes_the_runtime_and_checks_what_it_set_up(
+        self, tmp_path, monkeypatch
+    ):
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["runtime"] = kwargs["env"]["CUALITE_RUNTIME"]
+            (tmp_path / "runtime.env").write_text(
+                "ARMGP_BASE=/b\nCUALITE_RUNTIME=enroot\n"
+            )
+            return subprocess.CompletedProcess(argv, 0)
+
+        monkeypatch.setattr(cua_lite.subprocess, "run", fake_run)
+        cfg = CuaLiteConfig(
+            cua_lite_dir=tmp_path,
+            image_sqsh=tmp_path / "i.sqsh",
+            image_json=tmp_path / "i.json",
+            hf_home=tmp_path,
+            work_root=tmp_path,
+        )
+        log = tmp_path / "prepare_node.log"
+        env = cua_lite.prepare_node(cfg, log, "enroot")
+        assert seen["runtime"] == "enroot"
+        assert env["CUALITE_RUNTIME"] == "enroot"
+        with pytest.raises(RunnerError, match="not the 'pyxis' runtime"):
+            cua_lite.prepare_node(cfg, log, "pyxis")

@@ -42,6 +42,9 @@ class CuaLiteConfig:
     image_json: Path
     hf_home: Path
     work_root: Path
+    # Desktop runtime: "auto" (pyxis inside a Slurm job whose srun has pyxis,
+    # else enroot), "pyxis" or "enroot" (``cua_lite.resolve_runtime``).
+    runtime: str = "auto"
     min_max_model_len: int = 131072
     run_timeout_s: int = 12 * 60 * 60
     # Episodes in flight per rollout process; a run's concurrency is split over

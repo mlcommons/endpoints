@@ -2,7 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Prepare this node's unprivileged Enroot desktop runtime for CUA-Lite (run once per service start).
+# Prepare this node's unprivileged desktop runtime for CUA-Lite (run once per service start).
+#
+# CUALITE_RUNTIME (the service sets it from --runtime) picks the runtime:
+#   pyxis   each desktop is an `srun --container-image` step of this Slurm job (needs srun, unsquashfs, nsenter);
+#   enroot  (default) each desktop is `enroot start`ed on this host, with or without Slurm (needs enroot, nsenter,
+#           mksquashfs, slirp4netns).
 #
 # usage: prepare_node.sh IMAGE_SQSH IMAGE_JSON WORK_ROOT
 #   IMAGE_SQSH  the lite.osworld desktop image as an Enroot squashfs (pinned by sha256 in pins.py)
@@ -28,14 +33,18 @@ set -euo pipefail
 IMG=$(readlink -f "$1"); JSON=$(readlink -f "$2"); W=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
 HOSTPY=/usr/bin/python3; [ -x $HOSTPY ] || HOSTPY=$(command -v python3)
-for tool in enroot nsenter mksquashfs; do command -v $tool >/dev/null || { echo "prepare_node: $tool not found"; exit 2; }; done
+case "${CUALITE_RUNTIME:-enroot}" in
+  pyxis) TOOLS="srun unsquashfs nsenter" ;;
+  enroot) TOOLS="enroot nsenter mksquashfs" ;;
+  *) echo "prepare_node: CUALITE_RUNTIME must be pyxis or enroot, not '$CUALITE_RUNTIME'"; exit 2 ;;
+esac
+for tool in $TOOLS; do command -v $tool >/dev/null || { echo "prepare_node: $tool not found (needed by the ${CUALITE_RUNTIME:-enroot} runtime)"; exit 2; }; done
 if [ "${CUALITE_RUNTIME:-}" = pyxis ]; then
   # Desktops as `srun --container-image` steps of this job, sharing the node's network (no network namespace, no
   # slirp4netns, no unprivileged mounts here). Nothing is unpacked: the image's 5 files that need the patches below are
   # extracted, patched and bind-mounted over the image in every desktop, with liblite_portmap.so (portmap.c, built
   # with the image's own gcc) preloaded to move each desktop's fixed ports and X display :1 to its slot.
   : "${SLURM_JOB_ID:?the pyxis runtime starts desktops as srun steps of this job}" "${SLURMD_NODENAME:?}"
-  command -v srun unsquashfs >/dev/null || { echo "prepare_node: srun and unsquashfs are needed"; exit 2; }
   mkdir -p "$W"; W=$(readlink -f "$W"); BASE=$W/base; X=$W/pyxis-files; OV=$W/pyxis-lib; PE=$W/pyxis-etc
   rm -rf "$BASE" "$X" "$OV" "$W/dtmp" "$PE" "$PE.x"
   mkdir -p "$BASE"/{ctr,specs,shimstate} "$OV" "$W/dtmp" "$W/logs"
@@ -175,6 +184,7 @@ ENROOT_TEMP_PATH=$W/enroot/tmp
 CAPSHIM_CONF=$BASE/capshim.json
 CAPSHIM_AGENT=capagent2.py
 CUALITE_ROOTFS_MODE=$MODE
+CUALITE_RUNTIME=enroot
 CAP_POOL_WAIT_S=$([ $MODE = pool ] && echo 40)
 CAP_ROOTFS=$( { [ $MODE = image ] || [ $MODE = overlay ]; } && echo $MODE)
 CAP_IMAGE_PATH=$P

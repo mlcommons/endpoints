@@ -24,6 +24,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .config import CuaLiteConfig, ServiceConfig
+from .cua_lite import RUNTIMES
 from .runner import CuaLiteRunner
 from .server import create_app
 
@@ -84,6 +85,16 @@ def main() -> None:
         "--work-root", required=True, help="node-local directory for desktops"
     )
     parser.add_argument(
+        "--runtime",
+        choices=RUNTIMES,
+        help=(
+            "how desktops start: 'pyxis' as srun --container-image steps of the "
+            "service's Slurm job, 'enroot' with enroot start on this host (with or "
+            "without Slurm), 'auto' pyxis inside a Slurm job whose srun has pyxis, "
+            "else enroot; default: the CUALITE_RUNTIME environment variable, else auto"
+        ),
+    )
+    parser.add_argument(
         "--max-desktops-per-process",
         type=int,
         default=16,
@@ -114,6 +125,7 @@ def main() -> None:
         image_json=Path(args.image_json).resolve(),
         hf_home=Path(args.hf_home).resolve(),
         work_root=Path(args.work_root).resolve(),
+        runtime=args.runtime or os.environ.get("CUALITE_RUNTIME") or "auto",
         max_desktops_per_process=args.max_desktops_per_process,
         hf_token=hf_token(args.hf_token),
     )

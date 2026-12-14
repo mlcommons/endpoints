@@ -29,8 +29,10 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +60,12 @@ _POST_ACTION_DELAY = re.compile(r"^(\s*post_action_delay:\s*)(\S+)(.*)$", re.MUL
 #: ``docker run`` (``LITE_DOCKER_RUN_TIMEOUT_S``). Either can be set in the
 #: service's environment or ``extra_env``.
 SHIM_RUN_TIMEOUT_S = 180
+
+#: Desktop runtimes (``--runtime``, else ``CUALITE_RUNTIME``; runtime/README.md).
+#: ``pyxis``: each desktop is an ``srun --container-image`` step of the service's
+#: Slurm job. ``enroot``: ``enroot start`` on this host, with or without Slurm.
+#: ``auto``: pyxis inside a Slurm job whose ``srun`` has pyxis, else enroot.
+RUNTIMES = ("auto", "pyxis", "enroot")
 DOCKER_RUN_SLACK_S = 30
 
 _DROP_ENV = (
@@ -174,8 +182,59 @@ def check_evaluators(cfg: CuaLiteConfig) -> str:
     return proc.stdout.strip()
 
 
-def prepare_node(cfg: CuaLiteConfig, log: Path) -> dict[str, str]:
-    """Build the node's pre-patched desktop squashfs once; returns the runtime env."""
+def srun_has_pyxis() -> bool:
+    """Whether this node's ``srun`` has the pyxis plugin (its ``--container-image`` option)."""
+    srun = shutil.which("srun")
+    if srun is None:
+        return False
+    try:
+        out = subprocess.run(
+            [srun, "--help"], capture_output=True, text=True, timeout=60, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "--container-image" in out.stdout + out.stderr
+
+
+def resolve_runtime(
+    requested: str,
+    environ: Mapping[str, str] | None = None,
+    has_pyxis: Callable[[], bool] = srun_has_pyxis,
+) -> tuple[str, str]:
+    """The desktop runtime this service uses, and why: ``("pyxis" | "enroot", reason)``.
+
+    ``auto`` picks pyxis inside a Slurm job (``SLURM_JOB_ID`` and ``SLURMD_NODENAME``
+    set) whose ``srun`` has pyxis, else enroot. ``pyxis`` outside a Slurm job is
+    refused: its desktops are steps of the service's own job.
+    """
+    env = os.environ if environ is None else environ
+    if requested not in RUNTIMES:
+        raise RunnerError(
+            f"unknown desktop runtime {requested!r}; choose one of {', '.join(RUNTIMES)}"
+        )
+    job = env.get("SLURM_JOB_ID") if env.get("SLURMD_NODENAME") else None
+    if requested == "enroot":
+        return "enroot", "requested"
+    if requested == "pyxis":
+        if not job:
+            raise RunnerError(
+                "the pyxis runtime starts each desktop as an srun step of the service's "
+                "Slurm job: run the service inside a job (SLURM_JOB_ID and SLURMD_NODENAME "
+                "are unset here), or use --runtime enroot"
+            )
+        return "pyxis", "requested"
+    if not job:
+        return "enroot", "auto: not inside a Slurm job"
+    if not has_pyxis():
+        return (
+            "enroot",
+            f"auto: Slurm job {job}, but srun has no pyxis (--container-image)",
+        )
+    return "pyxis", f"auto: Slurm job {job} with pyxis"
+
+
+def prepare_node(cfg: CuaLiteConfig, log: Path, runtime: str) -> dict[str, str]:
+    """Prepare the node's desktop runtime (``pyxis`` or ``enroot``) once; returns the runtime env."""
     with open(log, "ab") as out:
         proc = subprocess.run(
             [
@@ -187,6 +246,7 @@ def prepare_node(cfg: CuaLiteConfig, log: Path) -> dict[str, str]:
             ],
             stdout=out,
             stderr=subprocess.STDOUT,
+            env={**os.environ, "CUALITE_RUNTIME": runtime},
         )
     if proc.returncode != 0:
         raise RunnerError(f"prepare_node.sh exited {proc.returncode}; see {log}")
@@ -195,6 +255,10 @@ def prepare_node(cfg: CuaLiteConfig, log: Path) -> dict[str, str]:
         key, _, value = line.partition("=")
         if key:
             env[key] = value
+    if env.get("CUALITE_RUNTIME") != runtime:
+        raise RunnerError(
+            f"prepare_node.sh set up {env.get('CUALITE_RUNTIME')!r}, not the {runtime!r} runtime; see {log}"
+        )
     return env
 
 

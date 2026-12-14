@@ -41,13 +41,21 @@ same set as `lite/gym/envs/lite/osworld/data/eval_216.prompt_data.parquet`.
   support (`vllm/vllm-openai:minimax-m31-flash`, vLLM 0.33 or later), and Docker
   with GPU access.
 - **CPU node** for the desktops: another node, or the GPU node itself. The
-  desktops are unprivileged Enroot containers that the service starts, so they
-  need no Docker daemon and no root. The node needs:
-  - `enroot`, `nsenter`, `mksquashfs` and `slirp4netns`, or its static release
-    binary (see below);
-  - a `/dev/net/tun` its user can open;
-  - outbound HTTPS, because task setup downloads the tasks' files;
-  - for 32 desktops, about 48 cores and 180 GB of memory.
+  desktops are unprivileged containers that the service starts, so they need no
+  Docker daemon and no root. The service picks one of two desktop runtimes
+  (`--runtime`, default `auto`; the service README, "Desktop runtimes"):
+
+  - **`pyxis`**, chosen when the service runs inside a Slurm job whose `srun`
+    has the pyxis plugin: each desktop is an `srun --container-image` step of
+    that job. The node needs `srun`, `unsquashfs` and `nsenter`.
+  - **`enroot`**, chosen everywhere else, with or without Slurm: each desktop is
+    `enroot start`ed on the host. The node needs `enroot`, `nsenter`,
+    `mksquashfs` and `slirp4netns` (or its static release binary, see below),
+    and a `/dev/net/tun` its user can open.
+
+  Either way the node needs outbound HTTPS, because task setup downloads the
+  tasks' files, and about 48 cores and 180 GB of memory for 32 desktops.
+
 - **A shared work directory** `W` on both nodes, built once as below, with about
   30 GB free for the performance dataset (2.5 GB download, 5.5 GB processed
   trace, 18.4 GB converted file).
@@ -227,7 +235,7 @@ export CUA_LITE_SERVICE_TOKEN=$(openssl rand -hex 16) CUA_LITE_SERVICE_URL=http:
    --auth-token "$CUA_LITE_SERVICE_TOKEN" --artifact-root "$W/runs/service" \
    --cua-lite-dir "$W/cua-lite" --image-sqsh "$LOCAL/desktop.sqsh" \
    --image-json "docker/images/$IMG.image.json" --hf-home "$W/hf_home" \
-   --work-root "$LOCAL/work") > service.log 2>&1 &
+   --work-root "$LOCAL/work") > service.log 2>&1 &     # desktop runtime: auto (pyxis in a Slurm job with pyxis, else enroot)
 until curl -sf "$CUA_LITE_SERVICE_URL/health" >/dev/null; do sleep 2; done
 
 export ENDPOINT_URL=http://<gpu node>:8000

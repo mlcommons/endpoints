@@ -89,22 +89,42 @@ the environment variable keeps the token out of the process list. The service
 hands it to CUA-Lite's rollouts on this host only; it never reaches a desktop or
 a log. Without a token the downloads stay anonymous.
 
-The node needs `enroot`, `nsenter`, `mksquashfs` and `slirp4netns`; no Docker
-daemon and no privileges. The desktops are unprivileged Enroot containers
-started by the `docker` shim in
-[`cua_lite_service/runtime/`](cua_lite_service/runtime/), which the env calls
-instead of Docker (`runtime/README.md`). At startup the service builds one
-pre-patched squashfs from the image (`runtime/prepare_node.sh`, about 15 s on an
-x86_64 CPU node). Where the node has `squashfuse`, every desktop starts straight
-from that squashfs (`/health` reports `rootfs_mode: image`). Where it does not,
-the patched rootfs is unpacked once and each desktop runs on a kernel overlayfs
-over it with its own small upper layer, mounted without privileges in a user and
-mount namespace (`rootfs_mode: overlay`, `runtime/ovl_exec.py`; kernel 5.11 or
-later). Only if that mount is refused does each desktop get its own full rootfs
-unpacked by `enroot create`, kept ready ahead of use by `runtime/capool.py`
-(`rootfs_mode: pool`). `CUALITE_ROOTFS_MODE` forces a mode; `CUALITE_ROOTFS_DIR`
-puts the base rootfs and the upper layers (or the pool) on a faster filesystem
-such as `/dev/shm`.
+### Desktop runtimes
+
+The env drives its desktops through the `docker` CLI; the service puts the
+`docker` shim in [`cua_lite_service/runtime/`](cua_lite_service/runtime/) first
+on the rollouts' `PATH`, and the shim starts each desktop as an unprivileged
+container in one of two runtimes (`runtime/README.md`). Neither needs a Docker
+daemon or privileges; the env, the evaluators and the scores are the same in
+both.
+
+| `--runtime` | Desktops                                                                                                                          | Needs on the node                                            |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `pyxis`     | Each desktop is an `srun --container-image` step of the service's own Slurm job, on the node's network (ports moved per desktop)  | Slurm with the pyxis plugin, `srun`, `unsquashfs`, `nsenter` |
+| `enroot`    | Each desktop is `enroot start`ed on this host, in its own network namespace (`slirp4netns`); works with or without Slurm          | `enroot`, `nsenter`, `mksquashfs`, `slirp4netns`             |
+| `auto`      | `pyxis` when the service runs inside a Slurm job (`SLURM_JOB_ID` and `SLURMD_NODENAME` set) whose `srun` has pyxis, else `enroot` | What the runtime it picks needs                              |
+
+`--runtime` overrides the `CUALITE_RUNTIME` environment variable, which
+overrides the default, `auto`. On a Slurm cluster with pyxis, run the service
+inside the CPU node's job and `auto` picks `pyxis`, the cluster's supported
+container path; `pyxis` outside a Slurm job is refused at startup. The chosen
+runtime and why are in `/health` (`runtime`, `runtime_reason`), in each run's
+`preflight.json`, `server_record.json` and results (`runtime`).
+
+In the `pyxis` runtime, the service extracts and patches the image's few files
+that need it and bind-mounts them over the image in every desktop
+(`rootfs_mode: pyxis`). In the `enroot` runtime, at startup the service builds
+one pre-patched squashfs from the image (`runtime/prepare_node.sh`, about 15 s
+on an x86_64 CPU node). Where the node has `squashfuse`, every desktop starts
+straight from that squashfs (`/health` reports `rootfs_mode: image`). Where it
+does not, the patched rootfs is unpacked once and each desktop runs on a kernel
+overlayfs over it with its own small upper layer, mounted without privileges in
+a user and mount namespace (`rootfs_mode: overlay`, `runtime/ovl_exec.py`;
+kernel 5.11 or later). Only if that mount is refused does each desktop get its
+own full rootfs unpacked by `enroot create`, kept ready ahead of use by
+`runtime/capool.py` (`rootfs_mode: pool`). `CUALITE_ROOTFS_MODE` forces a mode;
+`CUALITE_ROOTFS_DIR` puts the base rootfs and the upper layers (or the pool) on
+a faster filesystem such as `/dev/shm`.
 
 The OSWorld evaluators grade every episode on the host, in the checkout's venv
 (the pinned `osworld` package, `desktop_env`); the service refuses to start
@@ -164,6 +184,11 @@ uv run --project src/inference_endpoint/evaluation/cua_lite_service \
   --hf-home /shared/fs/cua-lite/hf_home \
   --work-root /local/cua-lite-desktops
 ```
+
+The desktop runtime is `auto` here: run inside a Slurm job whose `srun` has
+pyxis, the desktops are `srun` steps of that job; anywhere else they are
+`enroot start`ed on the host. Add `--runtime pyxis` or `--runtime enroot` to fix
+it ("Desktop runtimes" above).
 
 Then point the benchmark config's `cua_lite_service_url` at
 `http://<cpu node>:18091` and run
