@@ -278,6 +278,9 @@ T2V_GATE = 0.99 * T2V_REFERENCE
 T2V_LATENT = "55b16771aff295da3978aef8075bfbe2d5d8b2d5eeaa36bd65cb73dc54e33e6f"
 # The wan22_vbench run shape (unit_samples x num_repeats) in the cohort catalog.
 T2V_PROMPTS = 248
+# First issue to last issue: under DURATION_NS by the last clip's latency.
+T2V_ISSUE_SPAN_NS = DURATION_NS - 20_000_000_000
+TEN_MINUTES_NS = 600_000_000_000
 
 
 def _to_t2v(root: Path, *, score: float) -> None:
@@ -294,6 +297,7 @@ def _to_t2v(root: Path, *, score: float) -> None:
             summary.pop(key, None)
         summary["tps"] = None
         summary["qps"] = 1.0
+        summary["issue_span_ns"] = T2V_ISSUE_SPAN_NS
         summary["n_samples_failed"] = 0
         (run_dir / "result_summary.json").write_text(json.dumps(summary))
         point = yaml.safe_load((run_dir / "point.yaml").read_text())
@@ -463,6 +467,38 @@ class TestShippedCohortVideo:
         self._apply(root, run, edits)
         assert main([str(COHORT), str(root)]) == (0 if ok else 1)
         assert (f"FAIL {row}" in capsys.readouterr().out) is not ok
+
+    @pytest.mark.parametrize(
+        ("run", "edit", "flagged"),
+        [
+            # Clears 600 s through the last clip but issued for under 600 s.
+            pytest.param(
+                "r8",
+                {
+                    "duration_ns": TEN_MINUTES_NS + 1,
+                    "issue_span_ns": TEN_MINUTES_NS - 1,
+                },
+                True,
+                id="issue-span-short",
+            ),
+            pytest.param(
+                "r8", {"issue_span_ns": TEN_MINUTES_NS}, False, id="issue-span-at-floor"
+            ),
+            # A dedicated Offline run issues every clip at once: judged on duration_ns.
+            pytest.param(
+                OFFLINE_RUN, {"issue_span_ns": 1}, False, id="offline-no-issue-span"
+            ),
+        ],
+    )
+    def test_the_video_duration_floor_is_the_issue_span(
+        self, tmp_path, capsys, run, edit, flagged
+    ):
+        root = self._video_upload(tmp_path)
+        self._edit(root, "result_summary.json", lambda d: d.update(edit), run=run)
+        main([str(COHORT), str(root)])
+        out = capsys.readouterr().out
+        assert ("WARN point_duration_minimum_video " in out) is flagged
+        assert "WARN point_duration_minimum_video_offline " not in out
 
     def test_an_elected_offline_point_needs_a_full_pass(self, tmp_path, capsys):
         root = self._video_upload(tmp_path)

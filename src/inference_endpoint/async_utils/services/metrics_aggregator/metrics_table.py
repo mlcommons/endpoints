@@ -111,6 +111,9 @@ class MetricCounterKey(str, Enum):
     TRACKED_DURATION_NS = "tracked_duration_ns"
     # Legacy MLPerf LoadGen Server "completed" window (final_query_all_samples_done_time).
     LEGACY_LOADGEN_WINDOW_DURATION_NS = "legacy_loadgen_window_duration_ns"
+    # First issued tracked request to the last issued one (the video run
+    # duration of Endpoints Policy §6.2).
+    ISSUE_SPAN_NS = "issue_span_ns"
     # Total wall-clock duration since session start. Updated on every event as
     # max(current, event_timestamp - session_start). Stored as a counter
     # rather than computed from (now - start) at read time because
@@ -682,6 +685,7 @@ class MetricsTable:
         self._loadgen_max_issued_ns: int = -1
         self._loadgen_window_end_ns: int | None = None
         self._loadgen_window_start_ns: int | None = None
+        self._last_issued_ns: int | None = None
 
     # --- Trigger registration ---
 
@@ -743,6 +747,14 @@ class MetricsTable:
             return 0
         return max(0, self._loadgen_window_end_ns - self._loadgen_window_start_ns)
 
+    @property
+    def total_issue_span_ns(self) -> int:
+        """Window from the first issued tracked request to the last issued one,
+        whether or not it completed. Returns 0 before any tracked issue."""
+        if self._last_issued_ns is None or self._loadgen_window_start_ns is None:
+            return 0
+        return max(0, self._last_issued_ns - self._loadgen_window_start_ns)
+
     # --- Field updates ---
 
     def set_field(
@@ -770,6 +782,8 @@ class MetricsTable:
             row.tracked_block_idx = len(self.tracked_blocks) - 1
             if self._loadgen_window_start_ns is None:
                 self._loadgen_window_start_ns = value
+            if self._last_issued_ns is None or value > self._last_issued_ns:
+                self._last_issued_ns = value
         else:
             row = self._in_flight.get(sample_uuid)
             if row is None:

@@ -535,6 +535,10 @@ class MetricsAggregatorService(ZmqMessageSubscriber[EventRecord]):
                             MetricCounterKey.LEGACY_LOADGEN_WINDOW_DURATION_NS.value,
                             table.total_loadgen_window_ns,
                         )
+                        registry.set_counter(
+                            MetricCounterKey.ISSUE_SPAN_NS.value,
+                            table.total_issue_span_ns,
+                        )
                 logger.debug("Session event: %s", ev)
                 continue
 
@@ -665,6 +669,10 @@ class MetricsAggregatorService(ZmqMessageSubscriber[EventRecord]):
                 registry.set_counter(
                     MetricCounterKey.LEGACY_LOADGEN_WINDOW_DURATION_NS.value,
                     table.total_loadgen_window_ns,
+                )
+                registry.set_counter(
+                    MetricCounterKey.ISSUE_SPAN_NS.value,
+                    table.total_issue_span_ns,
                 )
                 await self._publisher.publish_final(
                     registry,

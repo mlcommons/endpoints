@@ -183,6 +183,8 @@ point:
     state: { type: str }
     qps: { type: float, nullable: true }
     duration_ns: { type: int, nullable: true }
+    # First issued tracked request to the last issued one (video duration, §6.2).
+    issue_span_ns: { type: int, nullable: true }
     n_samples_issued: { type: int }
     n_samples_completed: { type: int }
     n_samples_failed: { type: int }

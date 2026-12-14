@@ -926,11 +926,13 @@ class TestLoadgenWindowAggregation:
     @pytest.mark.asyncio
     async def test_loadgen_window_duration_emitted(self, tmp_path):
         """The aggregator emits ``legacy_loadgen_window_duration_ns`` = first
-        issue to the completion of the last-issued request.
+        issue to the completion of the last-issued request, and
+        ``issue_span_ns`` = first issue to the last issue.
 
         Sequence: STARTED, START_PERFORMANCE_TRACKING, ISSUED(s1, t=100),
         COMPLETE(s1, t=500), ISSUED(s2, t=200, last-issued), COMPLETE(s2,
-        t=600), STOP_PERFORMANCE_TRACKING. Window = 600 - 100 = 500.
+        t=600), STOP_PERFORMANCE_TRACKING. Window = 600 - 100 = 500, issue
+        span = 200 - 100 = 100.
         """
         loop = asyncio.get_event_loop()
         with ManagedZMQContext.scoped(socket_dir=str(tmp_path)) as ctx:
@@ -958,6 +960,7 @@ class TestLoadgenWindowAggregation:
                     counters[MetricCounterKey.LEGACY_LOADGEN_WINDOW_DURATION_NS.value]
                     == 600 - 100
                 )
+                assert counters[MetricCounterKey.ISSUE_SPAN_NS.value] == 200 - 100
             finally:
                 agg.close()
 

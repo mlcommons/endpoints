@@ -128,10 +128,11 @@ working in this layer:
   percentiles in the `COMPLETE` snapshot). Hot path is
   `registry.record(name, value)` — no allocation, no I/O.
 - **Counter API**: `registry.increment(name, delta=1)` for sample-event
-  counters. `registry.set_counter(name, value)` only for the three
+  counters. `registry.set_counter(name, value)` only for the four
   derived-duration counters (`total_duration_ns` max-of-elapsed,
   `tracked_duration_ns` sum-of-blocks, `legacy_loadgen_window_duration_ns`
-  first-issue→last-issued-completion span for LoadGen-parity QPS/TPS).
+  first-issue→last-issued-completion span for LoadGen-parity QPS/TPS,
+  `issue_span_ns` first-issue→last-issue span, the video run duration of §6.2).
 - **Lifecycle**: `INITIALIZE` (constructed, awaiting first `STARTED`) → `LIVE`
   (run in progress, ticking every `--publish-interval` seconds) → `DRAINING`
   (set on `ENDED`; tick continues; bounded by the `--drain-timeout` budget /
