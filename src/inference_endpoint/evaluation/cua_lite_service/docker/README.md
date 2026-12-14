@@ -23,8 +23,9 @@ files that hash covers. [`images/`](images/) holds each image's
 Any x86 node with `enroot` and access to ghcr.io (no Docker), about 10 minutes:
 
 ```bash
-OUT=/shared/fs/cua-lite-images bash x86/import_osworld_x86.sh
-# -> $OUT/images/osworld_x86.sqsh, .sqsh.sha256, .image.json
+# Writes $OUT/images/osworld_x86.sqsh, .sqsh.sha256 and .image.json
+OUT=/shared/fs/cua-lite-images \
+  bash x86/import_osworld_x86.sh
 ```
 
 [`build_env.sh`](build_env.sh) holds the image digest and its expected
@@ -45,8 +46,10 @@ CUA-Lite publishes no arm64 image. The pinned one was built on an aarch64 node
 of the published x86 image, CUA-Lite main `2af6926`:
 
 ```bash
-CUA_LITE_SRC=<a cua-lite clone> OUT=/shared/fs/cua-lite-images bash arm64/build_osworld_arm64.sh
-# -> $OUT/images/osworld_arm64.sqsh, .sqsh.sha256, .image.json
+# Writes $OUT/images/osworld_arm64.sqsh, .sqsh.sha256 and .image.json
+CUA_LITE_SRC=<a cua-lite clone> \
+OUT=/shared/fs/cua-lite-images \
+  bash arm64/build_osworld_arm64.sh
 ```
 
 - **Arch edits** ([`arm64/patch_arm64.py`](arm64/patch_arm64.py)): the base's

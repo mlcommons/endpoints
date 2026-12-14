@@ -138,23 +138,32 @@ filesystem (not a small home directory), for example `UV_CACHE_DIR`,
 `XDG_CACHE_HOME` and `TMPDIR` under the work directory:
 
 ```bash
-git clone -b minimax-m3.1-osworld https://github.com/CentML/cua-lite && cd cua-lite
-git checkout <pins.CUA_LITE_COMMIT>   # the minimax_m3 agent and the 216-task split
-uv sync --extra gym --extra data                                 # .venv, Python 3.12, no torch/sglang
+# The pinned commit has the minimax_m3 agent and the 216-task split
+git clone -b minimax-m3.1-osworld https://github.com/CentML/cua-lite
+cd cua-lite
+git checkout <pins.CUA_LITE_COMMIT>
+
+# .venv with Python 3.12 (no torch or sglang)
+uv sync --extra gym --extra data
+
+# Provision the env (about 3 minutes):
+# - the pinned OSWorld evaluators (osworld @ cua-lite/OSWorld 3b33421), with only
+#   the headless OpenCV build, since the full one needs libGL.so.1, which CPU
+#   nodes often lack;
+# - the env's task assets;
+# - its eval catalog (lite/gym/envs/lite/osworld/data/eval.jsonl, whose sha256
+#   is pins.EVAL_CATALOG_SHA256).
 uv run --no-sync bash lite/gym/envs/lite/osworld/scripts/install.sh provision
-# ^ the pinned OSWorld evaluators (osworld @ cua-lite/OSWorld 3b33421, ~3 min), the env's task assets and
-#   its eval catalog (lite/gym/envs/lite/osworld/data/eval.jsonl, sha256 = pins.EVAL_CATALOG_SHA256)
-uv pip install --python .venv/bin/python --reinstall --no-deps "opencv-python-headless==5.1.0.95"
-# ^ osworld installs both opencv-python and -headless; the non-headless cv2 needs libGL.so.1, which CPU nodes
-#   often lack (every episode's scoring then fails)
 ```
 
 CUA-Lite's `uv.lock` resolves for x86_64 only, so on aarch64 `uv sync` fails.
 Install the lock's versions instead, then provision as above:
 
 ```bash
+# The lock's pinned versions, without its x86_64 markers
 uv export --frozen --extra gym --extra data --no-hashes --no-emit-project --no-header \
-  | sed 's/ ;.*//' > /tmp/cua-lite-lock.txt          # the lock's pins, without its x86_64 markers
+  | sed 's/ ;.*//' > /tmp/cua-lite-lock.txt
+
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r /tmp/cua-lite-lock.txt
 uv pip install --python .venv/bin/python --no-deps -e .

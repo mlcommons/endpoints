@@ -56,15 +56,15 @@ same set as `lite/gym/envs/lite/osworld/data/eval_216.prompt_data.parquet`.
   Either way the node needs outbound HTTPS, because task setup downloads the
   tasks' files, and about 48 cores and 180 GB of memory for 32 desktops.
 
-- **A shared work directory** `W` on both nodes, built once as below, with about
-  30 GB free for the performance dataset (2.5 GB download, 5.5 GB processed
-  trace, 18.4 GB converted file).
+- **A shared work directory** `WORK_DIR` on both nodes, built once as below,
+  with about 30 GB free for the performance dataset (2.5 GB download, 5.5 GB
+  processed trace, 18.4 GB converted file).
 - **For the performance dataset:** the `hf` CLI (`huggingface_hub`), `zstd` and
   uv.
 - **Fast storage for the checkpoint.** Keep `MODEL_DIR` on node-local disk or a
   fast filesystem. In one test, vLLM loaded the weights in 34 s from local disk,
   but took almost 4 hours from a slow NFS mount. Step 2 also copies the 5.5 GB
-  desktop image out of `W`.
+  desktop image out of `WORK_DIR`.
 
 ## Build the CUA-Lite service and its desktop image (once)
 
@@ -77,32 +77,44 @@ caches (`UV_CACHE_DIR`, `XDG_CACHE_HOME`, `TMPDIR`) on a filesystem with a few
 tens of GB free:
 
 ```bash
-W=/shared/cua-lite; mkdir -p "$W"/{bin,hf_home,images,perf,runs}
+WORK_DIR=/shared/cua-lite
+mkdir -p "$WORK_DIR"/{bin,hf_home,images,perf,runs}
 
-# Only if the CPU node has no slirp4netns: its static release binary
-# (slirp4netns-aarch64 on aarch64), checked against the release's SHA256SUMS
-R=https://github.com/rootless-containers/slirp4netns/releases/download/v1.3.1
-(cd "$W/bin" && curl -fLO "$R/slirp4netns-x86_64" && curl -fLO "$R/SHA256SUMS" &&
-  grep ' slirp4netns-x86_64$' SHA256SUMS | sha256sum -c - &&
-  mv slirp4netns-x86_64 slirp4netns && chmod +x slirp4netns)
+# Only if the CPU node has no slirp4netns: download its static release binary
+# (slirp4netns-aarch64 on aarch64) and check it against the release's SHA256SUMS.
+# Stop here if the check fails.
+SLIRP_RELEASE_URL=https://github.com/rootless-containers/slirp4netns/releases/download/v1.3.1
+cd "$WORK_DIR/bin"
+curl -fLO "$SLIRP_RELEASE_URL/slirp4netns-x86_64"
+curl -fLO "$SLIRP_RELEASE_URL/SHA256SUMS"
+grep ' slirp4netns-x86_64$' SHA256SUMS | sha256sum -c -
+mv slirp4netns-x86_64 slirp4netns
+chmod +x slirp4netns
 
-# This checkout, its venv and the service's venv
-git clone -b feat/cua-lite-osworld-eval https://github.com/CentML/mlperf-endpoints "$W/endpoints"
-EP=$W/endpoints; SVC=$EP/src/inference_endpoint/evaluation/cua_lite_service
-python3.12 -m venv "$EP/.venv" && "$EP/.venv/bin/pip" install -e "$EP"
-(cd "$SVC" && uv sync --frozen)
+# This checkout and its venv
+ENDPOINTS_DIR=$WORK_DIR/endpoints
+SERVICE_DIR=$ENDPOINTS_DIR/src/inference_endpoint/evaluation/cua_lite_service
+git clone -b feat/cua-lite-osworld-eval https://github.com/CentML/mlperf-endpoints "$ENDPOINTS_DIR"
+python3.12 -m venv "$ENDPOINTS_DIR/.venv"
+"$ENDPOINTS_DIR/.venv/bin/pip" install -e "$ENDPOINTS_DIR"
+
+# The CUA-Lite service's venv
+cd "$SERVICE_DIR"
+uv sync --frozen
 
 # CUA-Lite at the commit the service pins, with the lite.osworld env provisioned
-PIN=$(sed -n 's/^CUA_LITE_COMMIT = "\(.*\)"/\1/p' "$SVC/cua_lite_service/pins.py")
-git clone -b minimax-m3.1-osworld https://github.com/CentML/cua-lite "$W/cua-lite"
-cd "$W/cua-lite" && git checkout "$PIN"
-uv sync --extra gym --extra data        # x86_64; for aarch64 see the service README
+# (x86_64; for aarch64 see the service README, "Node setup")
+CUA_LITE_COMMIT=$(sed -n 's/^CUA_LITE_COMMIT = "\(.*\)"/\1/p' "$SERVICE_DIR/cua_lite_service/pins.py")
+git clone -b minimax-m3.1-osworld https://github.com/CentML/cua-lite "$WORK_DIR/cua-lite"
+cd "$WORK_DIR/cua-lite"
+git checkout "$CUA_LITE_COMMIT"
+uv sync --extra gym --extra data
 uv run --no-sync bash lite/gym/envs/lite/osworld/scripts/install.sh provision
-uv pip install --python .venv/bin/python --reinstall --no-deps "opencv-python-headless==5.1.0.95"
 
-# The desktop image: x86_64 imports CUA-Lite's published image (needs enroot);
-# aarch64 builds it with docker/arm64/build_osworld_arm64.sh (docker/README.md)
-OUT=$W bash "$SVC/docker/x86/import_osworld_x86.sh"   # -> $W/images/osworld_x86.sqsh
+# The desktop image. x86_64 imports CUA-Lite's published image (needs enroot)
+# into $WORK_DIR/images/osworld_x86.sqsh. aarch64 builds it instead, with
+# docker/arm64/build_osworld_arm64.sh (docker/README.md).
+OUT=$WORK_DIR bash "$SERVICE_DIR/docker/x86/import_osworld_x86.sh"
 ```
 
 **Where the desktop image comes from.** The x86_64 image is not built here.
@@ -153,18 +165,26 @@ rebuilt from a conversation.
 > through the benchmark's maintainers.
 
 ```bash
-mkdir -p $W/perf && cd $W/perf
-# 1. Download (2.5 GB) and check the file against the dataset's metadata
+mkdir -p "$WORK_DIR/perf"
+cd "$WORK_DIR/perf"
+
+# 1. Download the dataset (2.5 GB). Compare the sha256 with the one in
+#    h_cua_perf/h_cua.meta.json.
 hf download Hcompany/h_cua_perf --repo-type dataset --local-dir h_cua_perf
-sha256sum h_cua_perf/h_cua.jsonl.zst            # compare with h_cua_perf/h_cua.meta.json
+sha256sum h_cua_perf/h_cua.jsonl.zst
+
 # 2. Keep the 3 latest screenshots in each request, with the dataset's own tool
-#    (the recorded requests keep 1; older ones are placeholders)
+#    (the recorded requests keep 1; older ones are placeholders).
 uv run --no-project --with tyro --with zstandard --with pydantic \
-  python h_cua_perf/trace_processor.py --input-path h_cua_perf/h_cua.jsonl.zst \
-  --output-path h_cua.win3.trace.jsonl.zst --n-screenshots 3
-# 3. Convert to Endpoints rows (one per request; needs the zstd CLI)
-python3 $EP/examples/12_Personal_Assistant_Agent_Example/convert_h_cua_perf.py \
-  --input h_cua.win3.trace.jsonl.zst --output h_cua_perf.win3.endpoints.jsonl
+  python h_cua_perf/trace_processor.py \
+  --input-path h_cua_perf/h_cua.jsonl.zst \
+  --output-path h_cua.win3.trace.jsonl.zst \
+  --n-screenshots 3
+
+# 3. Convert to Endpoints rows, one per request (needs the zstd CLI).
+python3 "$ENDPOINTS_DIR/examples/12_Personal_Assistant_Agent_Example/convert_h_cua_perf.py" \
+  --input h_cua.win3.trace.jsonl.zst \
+  --output h_cua_perf.win3.endpoints.jsonl
 ```
 
 | Trace field         | Converted row                              |
@@ -192,21 +212,46 @@ output cap, per-session order and think times). The check turns salting off
 (`ENABLE_SALT=false`), since salt changes each session's system prompt:
 
 ```bash
-E=$EP/examples/12_Personal_Assistant_Agent_Example
-zstd -dc h_cua.win3.trace.jsonl.zst | python3 -c 'import sys,json
-seen=[]
-for l in sys.stdin:
-    s=json.loads(l)["session_id"]
-    if s not in seen:
-        if len(seen)==4: break
-        seen.append(s)
-    sys.stdout.write(l)' > check.trace.jsonl
-python3 $E/convert_h_cua_perf.py --input check.trace.jsonl --output check.endpoints.jsonl
-python3 $E/recording_echo_server.py --port 12345 --out check.captured.jsonl &
-PERF_DATASET=$W/perf/check.endpoints.jsonl ENDPOINT_URL=http://127.0.0.1:12345 \
-TOKENIZER=$EP/tests/assets/tokenizers/char_chat REPORT_DIR=$W/perf/check CONCURRENCY=4 ENABLE_SALT=false \
-  "$EP/.venv/bin/inference-endpoint" benchmark from-config -c $E/minimax_osworld.yaml --mode perf
-python3 $E/verify_payloads.py --trace check.trace.jsonl --captured check.captured.jsonl
+EXAMPLE_DIR=$ENDPOINTS_DIR/examples/12_Personal_Assistant_Agent_Example
+
+# Keep the first 4 sessions of the trace and convert them
+zstd -dc h_cua.win3.trace.jsonl.zst | python3 -c '
+import json
+import sys
+
+sessions = []
+for line in sys.stdin:
+    session_id = json.loads(line)["session_id"]
+    if session_id not in sessions:
+        if len(sessions) == 4:
+            break
+        sessions.append(session_id)
+    sys.stdout.write(line)
+' > check.trace.jsonl
+python3 "$EXAMPLE_DIR/convert_h_cua_perf.py" \
+  --input check.trace.jsonl \
+  --output check.endpoints.jsonl
+
+# A stub server that records every request it receives
+python3 "$EXAMPLE_DIR/recording_echo_server.py" \
+  --port 12345 \
+  --out check.captured.jsonl &
+
+# Replay the subset against the stub, with salting off
+PERF_DATASET=$WORK_DIR/perf/check.endpoints.jsonl \
+ENDPOINT_URL=http://127.0.0.1:12345 \
+TOKENIZER=$ENDPOINTS_DIR/tests/assets/tokenizers/char_chat \
+REPORT_DIR=$WORK_DIR/perf/check \
+CONCURRENCY=4 \
+ENABLE_SALT=false \
+  "$ENDPOINTS_DIR/.venv/bin/inference-endpoint" benchmark from-config \
+  -c "$EXAMPLE_DIR/minimax_osworld.yaml" \
+  --mode perf
+
+# Compare what the stub received with the trace, then stop the stub
+python3 "$EXAMPLE_DIR/verify_payloads.py" \
+  --trace check.trace.jsonl \
+  --captured check.captured.jsonl
 kill %1
 ```
 
@@ -215,51 +260,107 @@ kill %1
 ### 1. Start the model server (GPU node)
 
 ```bash
-W=/shared/cua-lite; EP=$W/endpoints
+WORK_DIR=/shared/cua-lite
+ENDPOINTS_DIR=$WORK_DIR/endpoints
 MODEL_DIR=/models/MiniMax-M3.1-Flash
 VLLM_IMAGE=vllm/vllm-openai:minimax-m31-flash
-docker run -d --name m31 --gpus '"device=0,1,2,3"' --ipc=host --network host \
+
+docker run -d \
+  --name m31 \
+  --gpus '"device=0,1,2,3"' \
+  --ipc=host \
+  --network host \
   -v "$MODEL_DIR:$MODEL_DIR:ro" \
-  -v "$EP/examples/12_Personal_Assistant_Agent_Example/serve_minimax_vllm.sh:/serve.sh:ro" \
-  -e MODEL_DIR="$MODEL_DIR" -e TP=4 -e PORT=8000 -e VLLM_HTTP_TIMEOUT_KEEP_ALIVE=600 \
-  --entrypoint bash "$VLLM_IMAGE" /serve.sh \
-  --limit-mm-per-prompt '{"image":100,"video":0}' --logprobs-mode processed_logprobs
-until curl -sf localhost:8000/v1/models >/dev/null; do sleep 10; done
+  -v "$ENDPOINTS_DIR/examples/12_Personal_Assistant_Agent_Example/serve_minimax_vllm.sh:/serve.sh:ro" \
+  -e MODEL_DIR="$MODEL_DIR" \
+  -e TP=4 \
+  -e PORT=8000 \
+  -e VLLM_HTTP_TIMEOUT_KEEP_ALIVE=600 \
+  --entrypoint bash \
+  "$VLLM_IMAGE" /serve.sh \
+  --limit-mm-per-prompt '{"image":100,"video":0}' \
+  --logprobs-mode processed_logprobs
+
+# Wait until the server is up
+until curl -sf localhost:8000/v1/models >/dev/null; do
+  sleep 10
+done
 ```
 
 ### 2. Start the CUA-Lite service (CPU node)
 
 ```bash
-W=/shared/cua-lite; EP=$W/endpoints; SVC=$EP/src/inference_endpoint/evaluation/cua_lite_service
-IMG=osworld_x86; [ "$(uname -m)" = aarch64 ] && IMG=osworld_arm64
-LOCAL=/tmp/$USER-cualite                 # node-local disk
-mkdir -p "$LOCAL" && cp -L "$W/images/$IMG.sqsh" "$LOCAL/desktop.sqsh"
-ulimit -n "$(ulimit -Hn)"; ulimit -u "$(ulimit -Hu)"
-export PATH=$W/bin:$PATH                 # a static slirp4netns, if the build step added one
-# Nodes without squashfuse: keep the desktops' rootfs in RAM
-# command -v squashfuse >/dev/null || export CUALITE_ROOTFS_DIR=/dev/shm/$USER-cualite
-export CUA_LITE_SERVICE_TOKEN=$(openssl rand -hex 16) CUA_LITE_SERVICE_URL=http://127.0.0.1:18091
-# Optional: a Hugging Face token for OSWorld's task-file downloads, which are anonymous otherwise and
-# can hit Hugging Face's rate limit when many desktops start (HTTP 429 fails the task). Set HF_TOKEN
-# here, or add --hf-token <token> below; the variable keeps it out of the process list.
-# export HF_TOKEN=<your Hugging Face token>
-(cd "$SVC" && exec .venv/bin/python -m cua_lite_service --host 127.0.0.1 --port 18091 \
-   --auth-token "$CUA_LITE_SERVICE_TOKEN" --artifact-root "$W/runs/service" \
-   --cua-lite-dir "$W/cua-lite" --image-sqsh "$LOCAL/desktop.sqsh" \
-   --image-json "docker/images/$IMG.image.json" --hf-home "$W/hf_home" \
-   --work-root "$LOCAL/work") > service.log 2>&1 &     # desktop runtime: auto (pyxis in a Slurm job with pyxis, else enroot)
-until curl -sf "$CUA_LITE_SERVICE_URL/health" >/dev/null; do sleep 2; done
+WORK_DIR=/shared/cua-lite
+ENDPOINTS_DIR=$WORK_DIR/endpoints
+SERVICE_DIR=$ENDPOINTS_DIR/src/inference_endpoint/evaluation/cua_lite_service
 
+# The desktop image for this node's architecture, copied to node-local disk
+DESKTOP_IMAGE=osworld_x86
+if [ "$(uname -m)" = aarch64 ]; then
+  DESKTOP_IMAGE=osworld_arm64
+fi
+LOCAL_DIR=/tmp/$USER-cualite
+mkdir -p "$LOCAL_DIR"
+cp -L "$WORK_DIR/images/$DESKTOP_IMAGE.sqsh" "$LOCAL_DIR/desktop.sqsh"
+
+# The desktops are child processes of the service: raise the soft limits
+ulimit -n "$(ulimit -Hn)"
+ulimit -u "$(ulimit -Hu)"
+
+# A static slirp4netns, if the build step added one
+export PATH=$WORK_DIR/bin:$PATH
+
+# Nodes without squashfuse: keep the desktops' root filesystems in RAM
+# if ! command -v squashfuse >/dev/null; then
+#   export CUALITE_ROOTFS_DIR=/dev/shm/$USER-cualite
+# fi
+
+export CUA_LITE_SERVICE_TOKEN=$(openssl rand -hex 16)
+export CUA_LITE_SERVICE_URL=http://127.0.0.1:18091
+
+# Optional: a Hugging Face token for OSWorld's task-file downloads. They are
+# anonymous otherwise and can hit Hugging Face's rate limit when many desktops
+# start (HTTP 429 fails the task). Set HF_TOKEN here, or add --hf-token below;
+# the variable keeps the token out of the process list.
+# export HF_TOKEN=<your Hugging Face token>
+
+# Start the service. The desktop runtime is auto: pyxis inside a Slurm job
+# whose srun has pyxis, else enroot.
+cd "$SERVICE_DIR"
+.venv/bin/python -m cua_lite_service \
+  --host 127.0.0.1 \
+  --port 18091 \
+  --auth-token "$CUA_LITE_SERVICE_TOKEN" \
+  --artifact-root "$WORK_DIR/runs/service" \
+  --cua-lite-dir "$WORK_DIR/cua-lite" \
+  --image-sqsh "$LOCAL_DIR/desktop.sqsh" \
+  --image-json "$SERVICE_DIR/docker/images/$DESKTOP_IMAGE.image.json" \
+  --hf-home "$WORK_DIR/hf_home" \
+  --work-root "$LOCAL_DIR/work" \
+  > "$WORK_DIR/runs/service.log" 2>&1 &
+
+until curl -sf "$CUA_LITE_SERVICE_URL/health" >/dev/null; do
+  sleep 2
+done
+
+# Check that the service can reach the model server
 export ENDPOINT_URL=http://<gpu node>:8000
-curl -s "$CUA_LITE_SERVICE_URL/health?endpoint=$ENDPOINT_URL"; echo      # the service can reach the server
+curl -s "$CUA_LITE_SERVICE_URL/health?endpoint=$ENDPOINT_URL"
+echo
 ```
 
 ### 3. Performance, then OSWorld, back to back
 
 ```bash
-PERF_DATASET=$W/perf/h_cua_perf.win3.endpoints.jsonl TOKENIZER=$MODEL_DIR REPORT_DIR=$W/runs/report \
-  "$EP/.venv/bin/inference-endpoint" benchmark from-config \
-  -c "$EP/examples/12_Personal_Assistant_Agent_Example/minimax_osworld.yaml" --mode both
+MODEL_DIR=/models/MiniMax-M3.1-Flash
+EXAMPLE_DIR=$ENDPOINTS_DIR/examples/12_Personal_Assistant_Agent_Example
+
+PERF_DATASET=$WORK_DIR/perf/h_cua_perf.win3.endpoints.jsonl \
+TOKENIZER=$MODEL_DIR \
+REPORT_DIR=$WORK_DIR/runs/report \
+  "$ENDPOINTS_DIR/.venv/bin/inference-endpoint" benchmark from-config \
+  -c "$EXAMPLE_DIR/minimax_osworld.yaml" \
+  --mode both
 ```
 
 `CONCURRENCY` (default 32) is the number of sessions replayed at once; each
@@ -273,10 +374,20 @@ and service with `--mode acc` and a new `REPORT_DIR` each time.
 ### 4. Clean up
 
 ```bash
-kill %1                                             # the service stops its desktops
+# On the CPU node: stop the service (it stops its desktops), then anything left
+kill %1
 pkill -u "$USER" -f 'capagent2.py|capool.py|slirp4netns|enroot-nsenter'
-chmod -R u+rwx "$LOCAL" ${CUALITE_ROOTFS_DIR:-}; rm -rf "$LOCAL" ${CUALITE_ROOTFS_DIR:-}
-docker rm -f m31                                    # on the GPU node
+
+# Delete the node-local copies
+chmod -R u+rwx "${LOCAL_DIR:?}"
+rm -rf "${LOCAL_DIR:?}"
+if [ -n "${CUALITE_ROOTFS_DIR:-}" ]; then
+  chmod -R u+rwx "$CUALITE_ROOTFS_DIR"
+  rm -rf "$CUALITE_ROOTFS_DIR"
+fi
+
+# On the GPU node: stop the model server
+docker rm -f m31
 ```
 
 If the server and the desktops share one node, keep them on separate CPUs, for
