@@ -480,14 +480,7 @@ Results land in `REPORT_DIR`:
   record;
 - `report.txt`: the performance phase.
 
-A pass of the 216 tasks at 100 steps with 32 desktops takes about 33 min on
-x86_64 and aarch64 desktops alike, about 50 min with `SPEC_DECODE=0`. In our
-runs the score did not change measurably with the desktop architecture, with the
-server's KV-cache dtype (NVFP4, FP8, BF16), or with the official vLLM recipe's
-tuning flags that `serve_minimax_vllm.sh` leaves out (`--block-size 128`,
-`--disable-hybrid-kv-cache-manager`, `--kv-cache-dtype nvfp4`,
-`--attention-config`, `--compilation-config` and the tuned DSpark options). The
-score varies from pass to pass, so compare configurations over several passes
-each. vLLM already uses FULL_AND_PIECEWISE CUDA graphs for this model. Without
-the recipe's block size and KV-cache flags the KV cache holds about 4.2M tokens
-instead of 13.3M, still far more than 32 desktops use.
+A pass of the 216 tasks at 100 steps with 16 desktops (`OSWORLD_CONCURRENCY=16`)
+and the server's default speculative decoding took 38 to 63 min in our latest
+runs, 52 min at the median (30 passes on x86_64 and aarch64 desktops); plan for
+about an hour per pass.
