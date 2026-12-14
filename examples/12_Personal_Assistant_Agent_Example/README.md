@@ -13,7 +13,7 @@ aarch64).
 | -------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `minimax_osworld.yaml`     | `h_cua_perf` replay (performance), then the 216-task `cua_lite_osworld_216` eval (`--mode both` / `acc`) |
 | `serve_minimax_vllm.sh`    | MiniMax-M3.1-Flash on vLLM (vLLM defaults, tool-call and reasoning parsers, DSpark, image input)         |
-| `convert_h_cua_perf.py`    | `h_cua_perf` traces to verbatim agentic-inference rows (the performance dataset)                         |
+| `convert_h_cua_perf.py`    | `h_cua_perf` traces to verbatim agentic-inference rows (the performance dataset). Do not modify.         |
 | `recording_echo_server.py` | Stub server that logs every request body, for the payload check                                          |
 | `verify_payloads.py`       | Compares the logged requests with the trace, 1:1                                                         |
 
@@ -141,6 +141,17 @@ before it. Each record is the complete request the agent sent at one step, so it
 is replayed as is (`messages` unchanged, one client turn per record), not
 rebuilt from a conversation.
 
+> **Do not modify the performance dataset.** Every submitter builds it with the
+> three steps below, exactly as written: the same download, the dataset's
+> `trace_processor.py` with `--n-screenshots 3`, and `convert_h_cua_perf.py` as
+> it is in this repository, with no other options. That way every submission
+> replays the same 18,224 requests. Do not edit `convert_h_cua_perf.py`, filter
+> or reorder the trace, or pass `--max-sessions`, `--session-ids` or
+> `--ignore-eos` for a submission. Those options are for development checks only
+> (the payload check below). A dataset built any other way is a different
+> benchmark, and its results are not comparable. Changes to the dataset go
+> through the benchmark's maintainers.
+
 ```bash
 mkdir -p $W/perf && cd $W/perf
 # 1. Download (2.5 GB) and check the file against the dataset's metadata
@@ -169,9 +180,10 @@ python3 $EP/examples/12_Personal_Assistant_Agent_Example/convert_h_cua_perf.py \
 The recorded output length is not sent: the model answers until it stops at EOS,
 up to `max_new_tokens` in the config (32768). MiniMax-M3.1 thinks longer than
 the agent that recorded the trace, so a cap at the recorded length would cut
-many replies off before their tool call. `--max-sessions N` or
-`--session-ids ...` converts a subset for a shorter run; `--ignore-eos` makes
-the server generate exactly the recorded length instead.
+many replies off before their tool call. For development checks only, not for a
+submission: `--max-sessions N` or `--session-ids ...` converts a subset for a
+shorter run, and `--ignore-eos` makes the server generate exactly the recorded
+length instead.
 
 **Payload check (optional).** To confirm the client sends exactly what was
 recorded, replay a small subset against a stub server that logs every request,

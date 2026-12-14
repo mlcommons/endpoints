@@ -15,6 +15,14 @@
 
 """Convert H Company CUA perf traces into verbatim agentic-inference rows.
 
+DO NOT MODIFY THIS FILE. It defines the benchmark's performance dataset: every
+submitter must build that dataset with this file exactly as it is in the
+repository, from the same input, with the same command (README, "Build the
+performance dataset"), so that every submission replays the same requests. A
+change here (or a different input, or other options) produces a different
+dataset, and results measured on it are not comparable with anyone else's.
+Changes go through the benchmark's maintainers, as a change to the benchmark.
+
 Each h_cua_perf record is the complete chat-completions request the agent sent
 at one step. Every record becomes one verbatim client turn (see
 ``AgenticInferenceDataset``): its ``messages`` are replayed unchanged, so
@@ -115,20 +123,23 @@ def main() -> None:
         "--session-ids",
         nargs="+",
         default=None,
-        help="Keep only these sessions (in input order).",
+        help="Keep only these sessions (in input order). Development checks only: "
+        "the benchmark's dataset uses every session.",
     )
     parser.add_argument(
         "--max-sessions",
         type=int,
         default=None,
-        help="Keep only the first N sessions (after --session-ids filtering).",
+        help="Keep only the first N sessions (after --session-ids filtering). "
+        "Development checks only: the benchmark's dataset uses every session.",
     )
     parser.add_argument(
         "--ignore-eos",
         action="store_true",
         help="Make the server generate exactly output_length tokens (ignore_eos). "
         "By default the recorded length is not sent: the model stops at EOS, "
-        "capped only by the config's max_new_tokens.",
+        "capped only by the config's max_new_tokens. Development checks only: "
+        "the benchmark's dataset does not set it.",
     )
     args = parser.parse_args()
 
