@@ -37,6 +37,13 @@ Sample yaml configurations for benchmarking `meta-llama/Llama-3.1-8B-Instruct`
 Sample yaml configuration to benchmark the multimodal `Qwen/Qwen3-VL-235B-A22B`
 model on a visual reasoning workload.
 
+### [12_Personal_Assistant_Agent_Example](12_Personal_Assistant_Agent_Example/)
+
+A personal assistant (computer-use) agent workload: one run measures
+`MiniMaxAI/MiniMax-M3.1-Flash` serving performance on replayed computer-use
+agent traffic (H Company `h_cua_perf`), then, on the same server, how well the
+model completes 216 OSWorld desktop tasks through the CUA-Lite service.
+
 ## Getting Help
 
 - For general usage: See main [README](../README.md)

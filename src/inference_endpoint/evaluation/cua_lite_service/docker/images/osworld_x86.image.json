@@ -1,0 +1,37 @@
+[
+  {
+    "Id": "sha256:e183a3cece5069bd5eeb3c89187ea35f972f2b8afbb81e1f0f1117fc289603e1",
+    "RepoTags": ["cua-lite/lite.osworld:latest"],
+    "RepoDigests": [
+      "ghcr.io/cua-lite/lite.osworld@sha256:2d51f12e1bff4a8621c3a810cd5399c2c678aafae0db310f757c8c240cf954b1"
+    ],
+    "Architecture": "amd64",
+    "Os": "linux",
+    "Size": 6947453325,
+    "Config": {
+      "User": "root",
+      "ExposedPorts": {
+        "5000/tcp": {},
+        "5901/tcp": {},
+        "6901/tcp": {}
+      },
+      "Env": [
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME=/home/user",
+        "DISPLAY=:1",
+        "NOVNC_PORT=6901",
+        "VNC_RESOLUTION=1024x768",
+        "LANG=en_HK.UTF-8",
+        "LC_ALL=en_HK.UTF-8",
+        "SAL_USE_VCLPLUGIN=gtk3"
+      ],
+      "Cmd": ["/usr/bin/supervisord", "-c", "/etc/supervisor/supervisord.conf"],
+      "WorkingDir": "/home/user",
+      "Labels": {
+        "lite.src_hash": "9689cb5c6d55cf9c4d66e79eba41744ba90342d0da6226d70e18ee4f578e8988",
+        "org.opencontainers.image.version": "22.04"
+      },
+      "ArgsEscaped": true
+    }
+  }
+]
