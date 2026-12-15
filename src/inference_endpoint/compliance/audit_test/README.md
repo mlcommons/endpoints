@@ -79,7 +79,7 @@ D=examples/09_Wan22_VideoGen_Example
 CONCURRENCY=33 N_SAMPLES=496 inference-endpoint benchmark from-config \
     --config "$D/endpoints_point_wan22.yaml"
 # restart the SUT
-CONCURRENCY=33 inference-endpoint benchmark from-config \
+CONCURRENCY=33 AUDIT_ONLY=true inference-endpoint benchmark from-config \
     --config "$D/endpoints_point_wan22_audit.yaml"
 ```
 
@@ -129,7 +129,7 @@ The MLPerf Endpoints point config takes the point from the environment
 `C_max` = 33; `AUDIT_ONLY` defaults to `true`):
 
 ```bash
-CONCURRENCY=1 AUDIT_SAMPLES=20 \
+CONCURRENCY=1 AUDIT_SAMPLES=20 AUDIT_ONLY=true \
     inference-endpoint benchmark from-config \
     --config examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml
 ```

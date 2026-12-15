@@ -26,14 +26,13 @@ shipped 2026-10-C1 cohort checks set A
   Proposed: audit concurrency 1 and `C_max`, the two ends of the curve (the
   rules do not define this audit yet; see
   [`docs/t2v/README.md`](../../docs/t2v/README.md#open-items)). Restart the
-  server before the audit; the config runs the audit alone by default
-  (`AUDIT_ONLY=true`): the point's run issues the prompts the audit compares
-  against, so a caching server would pass an audit that follows it directly.
-  Each audit phase needs at least 20 samples (MLCommons `audit.config`), and at
-  `C_max` at least `C_max` (one round). `AUDIT_SAMPLES` sets the count; the
-  default 33 fits `C_max` = 33. The audit passes when each phase completes at
-  least 90% of its samples and the audit QPS stays below 1.10 x the reference
-  QPS. Details are in the
+  server before the audit and run it with `AUDIT_ONLY=true`: the point's run
+  issues the prompts the audit compares against, so a caching server would pass
+  an audit that follows it directly. Each audit phase needs at least 20 samples
+  (MLCommons `audit.config`), and at `C_max` at least `C_max` (one round).
+  `AUDIT_SAMPLES` sets the count; the default 33 fits `C_max` = 33. The audit
+  passes when each phase completes at least 90% of its samples and the audit QPS
+  stays below 1.10 x the reference QPS. Details are in the
   [audit README](../../src/inference_endpoint/compliance/audit_test/README.md).
 
 ```bash
@@ -46,9 +45,9 @@ CONCURRENCY=33 N_SAMPLES=496 inference-endpoint benchmark from-config \
   -c "$D/endpoints_point_wan22.yaml"
 
 # Audit, after restarting the server for that point:
-CONCURRENCY=1 AUDIT_SAMPLES=20 \
+CONCURRENCY=1 AUDIT_SAMPLES=20 AUDIT_ONLY=true \
   inference-endpoint benchmark from-config -c "$D/endpoints_point_wan22_audit.yaml"
-CONCURRENCY=33 \
+CONCURRENCY=33 AUDIT_ONLY=true \
   inference-endpoint benchmark from-config -c "$D/endpoints_point_wan22_audit.yaml"
 ```
 
