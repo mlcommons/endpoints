@@ -5,8 +5,9 @@
 # the replica width differs between them, so each is its own server
 # configuration.
 #
-# Run the point with endpoints_point_wan22.yaml, restart the server, then run
-# this config. It runs the audit alone by default (AUDIT_ONLY=true):
+# Run the point with endpoints_point_wan22.yaml, restart the server (or flush
+# its response cache), then run this config. It runs the audit alone by
+# default (AUDIT_ONLY=true):
 #
 #   CONCURRENCY=1 AUDIT_SAMPLES=20 \
 #     inference-endpoint benchmark from-config \
