@@ -14,11 +14,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stop every container of this node's capacity runtime: {"op": "stop"} to each exec socket, then SIGTERM to agents that are
-still alive (found in /proc by their argv). usage: capreap.py BASE"""
+"""Stop every container of this service's runtime (BASE): {"op": "stop"} to each exec socket under BASE, then SIGTERM to
+its agents that are still alive (found in /proc by their argv, and only those whose ARMGP_BASE is BASE, so another
+service or evaluation on the node keeps its desktops). usage: capreap.py BASE"""
 import json, os, signal, socket, sys, time
 
 base = sys.argv[1]
+real_base = os.path.realpath(base)
+
+
+def owned_by_this_base(pid):
+    """True when the process's environment names this BASE (agents inherit ARMGP_BASE from the docker shim)."""
+    try:
+        environ = open('/proc/%s/environ' % pid, 'rb').read().split(b'\0')
+    except OSError:
+        return False
+    for entry in environ:
+        if entry.startswith(b'ARMGP_BASE='):
+            value = entry[len(b'ARMGP_BASE='):].decode(errors='replace')
+            return os.path.realpath(value) == real_base
+    return False
+
+
 ctr = os.path.join(base, 'ctr')
 n = 0
 for c in (os.listdir(ctr) if os.path.isdir(ctr) else []):
@@ -44,7 +61,8 @@ for pid in os.listdir('/proc'):
         argv = open('/proc/%s/cmdline' % pid, 'rb').read().split(b'\0')
     except OSError:
         continue
-    if any(x.endswith((b'capagent.py', b'capagent2.py')) for x in argv) and b'run' in argv:
+    is_agent = any(x.endswith((b'capagent.py', b'capagent2.py')) for x in argv) and b'run' in argv
+    if is_agent and owned_by_this_base(pid):
         try:
             os.kill(int(pid), signal.SIGTERM); k += 1
         except ProcessLookupError:
