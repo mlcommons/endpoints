@@ -22,6 +22,7 @@ from inference_endpoint.evaluation.accuracy_results import (
     build_breakdown,
     find_accuracy_breakdown,
     find_accuracy_entry,
+    incomplete_accuracy_datasets,
     samples_weighted_average_accuracy,
     to_float,
 )
@@ -228,6 +229,27 @@ class TestAverageAccuracy:
             {"dataset_name": "aime", "score": 80.0},
         ]
         assert samples_weighted_average_accuracy(scores) == 80.0
+
+    def test_incomplete_component_withholds_the_average(self):
+        scores = [
+            {"dataset_name": "aime", "score": 0.8, "complete": True},
+            {"dataset_name": "osworld", "score": 0.5, "complete": False},
+        ]
+        assert incomplete_accuracy_datasets(scores) == ["osworld"]
+        assert samples_weighted_average_accuracy(scores) is None
+
+    def test_incomplete_inline_perf_entry_does_not_withhold(self):
+        scores = [
+            {
+                "dataset_name": "perf",
+                "score": 0.6,
+                "dataset_type": "performance",
+                "complete": False,
+            },
+            {"dataset_name": "aime", "score": 0.8},
+        ]
+        assert incomplete_accuracy_datasets(scores) == []
+        assert samples_weighted_average_accuracy(scores) == 0.8
 
     def test_homogeneous_fraction_scores_average(self):
         scores = [

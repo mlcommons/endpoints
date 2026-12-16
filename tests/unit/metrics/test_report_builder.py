@@ -491,8 +491,9 @@ class TestReportDisplayAndSerialize:
         assert "(incomplete)" in output
         assert "responses: 1280/1283 scored (2 empty, 1 missing)" in output
         assert "output tokens (avg/min/max): 650.4/12/4096" in output
-        # Cross-component mean (one component here, so it equals its score).
-        assert "Average: 82.3" in output
+        # An incomplete component withholds the cross-component mean.
+        assert "Average: withheld (incomplete: gptoss)" in output
+        assert "Average: 82.3" not in output
         # Total accuracy-path tokenization time (summed per-entry osl_tokenize_s).
         assert "OSL tokenization: 1.23s" in output
 

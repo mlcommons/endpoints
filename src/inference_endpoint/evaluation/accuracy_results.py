@@ -87,6 +87,21 @@ def find_accuracy_breakdown(results: dict[str, Any]) -> dict[str, Any] | None:
     return entry.get("breakdown") if entry is not None else None
 
 
+def incomplete_accuracy_datasets(accuracy_scores: list[dict[str, Any]]) -> list[str]:
+    """Names of the accuracy components whose scorer marked them incomplete.
+
+    The inline perf-scored entry (``dataset_type == "performance"``) is not a
+    component of the headline and is not counted.
+    """
+    return [
+        str(entry.get("dataset_name"))
+        for entry in accuracy_scores
+        if isinstance(entry, dict)
+        and entry.get("dataset_type") != DatasetType.PERFORMANCE.value
+        and entry.get("complete") is False
+    ]
+
+
 def samples_weighted_average_accuracy(
     accuracy_scores: list[dict[str, Any]],
 ) -> float | None:
@@ -122,7 +137,13 @@ def samples_weighted_average_accuracy(
 
     Assumes the components share a scale (gpt-oss: fractions ``[0, 1]``;
     DeepSeek-R1: one percentage ``[0, 100]``); it does not homogenize units.
+
+    Returns ``None`` when any component is incomplete (``complete: false``, see
+    :func:`incomplete_accuracy_datasets`): a partial component would make the
+    headline look like a complete score.
     """
+    if incomplete_accuracy_datasets(accuracy_scores):
+        return None
     numerator = 0.0
     denominator = 0.0
     for entry in accuracy_scores:

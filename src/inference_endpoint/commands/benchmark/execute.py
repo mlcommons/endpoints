@@ -93,6 +93,9 @@ from inference_endpoint.endpoint_client.cpu_affinity import AffinityPlan, pin_lo
 from inference_endpoint.endpoint_client.http_client import HTTPEndpointClient
 from inference_endpoint.endpoint_client.http_sample_issuer import HttpClientSampleIssuer
 from inference_endpoint.evaluation import Extractor
+from inference_endpoint.evaluation.accuracy_results import (
+    incomplete_accuracy_datasets,
+)
 from inference_endpoint.evaluation.scoring import Scorer
 from inference_endpoint.exceptions import (
     ExecutionError,
@@ -1415,6 +1418,16 @@ def run_benchmark(
                 raise ExecutionError("Benchmark produced no usable metrics report")
             if not bench.report.complete:
                 raise ExecutionError(bench.report.incomplete_reason())
+            # A required accuracy evaluation that came back partial fails the
+            # run (non-zero exit) after every artifact is written; its headline
+            # average is withheld in accuracy_results.json.
+            incomplete = incomplete_accuracy_datasets(bench.report.accuracy or [])
+            if incomplete:
+                raise ExecutionError(
+                    "Accuracy is incomplete for "
+                    + ", ".join(incomplete)
+                    + "; average_accuracy withheld (see accuracy/accuracy_results.json)"
+                )
         except KeyboardInterrupt:
             # Salvage results (finally), then propagate to main.py -> exit 130.
             logger.warning("Benchmark interrupted by user")

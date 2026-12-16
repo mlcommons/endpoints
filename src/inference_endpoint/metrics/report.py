@@ -36,6 +36,7 @@ from inference_endpoint.async_utils.services.metrics_aggregator.registry import 
 )
 from inference_endpoint.core.types import TokenCountSource, basis_key
 from inference_endpoint.evaluation.accuracy_results import (
+    incomplete_accuracy_datasets,
     samples_weighted_average_accuracy,
 )
 from inference_endpoint.metrics.steady_state_diagnostics import SteadyState
@@ -850,7 +851,13 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
                 if entry.get("complete") is False:
                     fn(f"    (incomplete){newline}")
             avg = samples_weighted_average_accuracy(self.accuracy)
-            if avg is not None:
+            incomplete = incomplete_accuracy_datasets(self.accuracy)
+            if incomplete:
+                fn(
+                    f"  Average: withheld (incomplete: {', '.join(incomplete)})"
+                    f"{newline}"
+                )
+            elif avg is not None:
                 fn(f"  Average: {avg:.4g}{newline}")
             if any("osl_tokenize_s" in e for e in self.accuracy):
                 osl_tok = sum(e.get("osl_tokenize_s", 0.0) for e in self.accuracy)

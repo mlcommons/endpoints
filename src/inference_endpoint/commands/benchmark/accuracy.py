@@ -47,6 +47,7 @@ from inference_endpoint.core.types import TokenCountSource, basis_key
 from inference_endpoint.dataset_manager.dataset import Dataset
 from inference_endpoint.evaluation import Extractor
 from inference_endpoint.evaluation.accuracy_results import (
+    incomplete_accuracy_datasets,
     samples_weighted_average_accuracy,
 )
 from inference_endpoint.evaluation.scoring import Scorer
@@ -529,6 +530,8 @@ def write_accuracy_results(
     # (weight = each dataset's unit_samples; 3 datasets for gpt-oss, 1 for
     # DeepSeek-R1); None when nothing numeric was scored.
     avg_accuracy = samples_weighted_average_accuracy(accuracy_scores)
+    # A partial component withholds the headline (None above); say which.
+    incomplete = incomplete_accuracy_datasets(accuracy_scores)
     # Total finalize-time spent tokenizing accuracy outputs for OSL (seconds),
     # summed across datasets. Emitted whenever OSL was computed for at least
     # one dataset — gating on the key's presence, not the rounded wall-clock,
@@ -546,6 +549,9 @@ def write_accuracy_results(
         # now the sample-weighted mean, so existing accuracy_results.json consumers
         # don't break on a rename. The value semantics changed, not the key.
         accuracy_payload["average_accuracy"] = avg_accuracy
+    accuracy_payload["complete"] = not incomplete
+    if incomplete:
+        accuracy_payload["incomplete_datasets"] = incomplete
     if osl_computed:
         accuracy_payload["osl_tokenization_s"] = osl_tokenization_s
     accuracy_payload["token_count_source"] = token_count_source.value

@@ -1009,6 +1009,23 @@ def test_write_accuracy_results_keeps_stable_average_accuracy_key(tmp_path):
     assert "samples_weighted_average_accuracy" not in data
     expected = (0.9 * 30 + 0.6 * 1000) / (30 + 1000)
     assert data["average_accuracy"] == pytest.approx(expected)
+    assert data["complete"] is True
+    assert "incomplete_datasets" not in data
+
+
+@pytest.mark.unit
+def test_write_accuracy_results_withholds_an_incomplete_average(tmp_path):
+    scores = [
+        {"dataset_name": "aime", "score": 0.9, "unit_samples": 30, "complete": True},
+        {"dataset_name": "osworld", "score": 0.5, "unit_samples": 2, "complete": False},
+    ]
+    write_accuracy_results(tmp_path, scores, token_count_source=TokenCountSource.SERVER)
+    data = msgspec.json.decode(
+        (tmp_path / "accuracy" / "accuracy_results.json").read_bytes()
+    )
+    assert "average_accuracy" not in data
+    assert data["complete"] is False
+    assert data["incomplete_datasets"] == ["osworld"]
 
 
 @pytest.mark.unit
