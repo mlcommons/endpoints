@@ -98,7 +98,11 @@ def first_diff(a, b, path: str = "") -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
-        "--trace", type=Path, required=True, help="Source h_cua_perf JSONL(.zst)"
+        "--trace",
+        type=Path,
+        required=True,
+        help="The trace the replayed dataset was converted from, JSONL(.zst); "
+        "every session in it must have been replayed",
     )
     parser.add_argument(
         "--captured", type=Path, required=True, help="recording_echo_server.py output"
@@ -141,10 +145,11 @@ def main() -> None:
         if len(errors) < args.max_errors:
             errors.append(msg)
 
+    # Every session of the input trace must have been replayed: a session the
+    # server never received fails below (its trace has N requests, it got 0).
     trace_by_session: dict[str, list[dict]] = defaultdict(list)
     for rec in iter_jsonl(args.trace):
-        if rec["session_id"] in captured:
-            trace_by_session[rec["session_id"]].append(rec)
+        trace_by_session[rec["session_id"]].append(rec)
 
     for sid in captured:
         if sid not in trace_by_session:
