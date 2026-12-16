@@ -2,10 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import json
 import threading
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from inference_endpoint.evaluation.cua_lite_service.cua_lite_service import (
+    server as service_server,
+)
+from inference_endpoint.evaluation.cua_lite_service.cua_lite_service.artifacts import (
+    redact_secrets,
+)
 from inference_endpoint.evaluation.cua_lite_service.cua_lite_service.config import (
     ServiceConfig,
 )
@@ -40,8 +47,10 @@ def _body(**overrides):
     return body
 
 
-async def _client(tmp_path, runner):
-    app = create_app(ServiceConfig(artifact_root=tmp_path, auth_token=TOKEN), runner)
+async def _client(tmp_path, runner, **config):
+    app = create_app(
+        ServiceConfig(artifact_root=tmp_path, auth_token=TOKEN, **config), runner
+    )
     client = TestClient(TestServer(app))
     await client.start_server()
     return client
@@ -55,6 +64,32 @@ async def _wait_terminal(client, run_id):
             return status
         await asyncio.sleep(0.01)
     raise AssertionError("run did not finish")
+
+
+def test_redaction_keeps_sampling_fields_and_hides_secret_keys():
+    redacted = redact_secrets(
+        {
+            "endpoint_api_key": "k",
+            "api-key": "k",
+            "auth_token": "t",
+            "Authorization": "Bearer t",
+            "client_secret": "s",
+            "password": "p",
+            "generation_params": {"max_tokens": 9, "max_new_tokens": 9},
+            "prompt_tokens": 3,
+        },
+        set(),
+    )
+    assert redacted == {
+        "endpoint_api_key": "<redacted>",
+        "api-key": "<redacted>",
+        "auth_token": "<redacted>",
+        "Authorization": "<redacted>",
+        "client_secret": "<redacted>",
+        "password": "<redacted>",
+        "generation_params": {"max_tokens": 9, "max_new_tokens": 9},
+        "prompt_tokens": 3,
+    }
 
 
 class TestRunRequest:
@@ -152,13 +187,31 @@ class TestService:
         ]
 
     @pytest.mark.asyncio
-    async def test_runs_require_the_token(self, tmp_path):
+    async def test_every_route_but_health_requires_the_token(self, tmp_path):
         client = await _client(tmp_path, FakeRunner())
         try:
-            resp = await client.post("/v1/runs", json=_body())
+            run_id = (
+                await (await client.post("/v1/runs", json=_body(), headers=AUTH)).json()
+            )["run_id"]
+            await _wait_terminal(client, run_id)
+            statuses = [
+                (await client.post("/v1/runs", json=_body())).status,
+                (await client.get(f"/v1/runs/{run_id}")).status,
+                (await client.post(f"/v1/runs/{run_id}/cancel")).status,
+                (
+                    await client.get(
+                        f"/v1/runs/{run_id}/artifacts/osworld_results.json"
+                    )
+                ).status,
+                (
+                    await client.get(
+                        f"/v1/runs/{run_id}", headers={"Authorization": "Bearer x"}
+                    )
+                ).status,
+            ]
         finally:
             await client.close()
-        assert resp.status == 401
+        assert statuses == [401] * 5
 
     @pytest.mark.asyncio
     async def test_invalid_request_is_400(self, tmp_path):
@@ -198,8 +251,17 @@ class TestService:
         assert {"osworld_results.json", "preflight.json", "status.json"} <= names
         assert art.status == 200
         assert bad.status == 404
-        request_json = (tmp_path / status["run_id"] / "request.json").read_text()
-        assert "endpoint-secret" not in request_json
+        request_json = json.loads(
+            (tmp_path / status["run_id"] / "request.json").read_text()
+        )
+        assert request_json["endpoint_api_key"] == "<redacted>"
+        assert "endpoint-secret" not in json.dumps(request_json)
+        # Sampling fields are kept as sent (max_tokens names no secret).
+        assert request_json["generation_params"] == {
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "max_tokens": 32768,
+        }
         request = runner.requests[0]
         assert request.generation_params == {
             "temperature": 1.0,
@@ -207,6 +269,52 @@ class TestService:
             "max_tokens": 32768,
         }
         assert request.task_apps == ["libreoffice_calc", "libreoffice_writer"]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_submit_leaves_no_run_behind(self, tmp_path, monkeypatch):
+        real_write = service_server.atomic_write_bytes
+        failures = []
+
+        def full_disk(path, data):
+            if path.name == "request.json" and not failures:
+                failures.append(path)
+                raise OSError(28, "No space left on device")
+            real_write(path, data)
+
+        monkeypatch.setattr(service_server, "atomic_write_bytes", full_disk)
+        client = await _client(tmp_path, FakeRunner())
+        try:
+            failed = await client.post("/v1/runs", json=_body(), headers=AUTH)
+            retried = await client.post("/v1/runs", json=_body(), headers=AUTH)
+            status = await _wait_terminal(client, (await retried.json())["run_id"])
+        finally:
+            await client.close()
+        assert failed.status == 500
+        assert not failures[0].parent.exists()
+        assert retried.status == 202
+        assert status["status"] == "succeeded"
+
+    @pytest.mark.asyncio
+    async def test_old_runs_are_pruned(self, tmp_path):
+        client = await _client(tmp_path, FakeRunner(), max_stored_runs=1)
+        try:
+            run_ids = []
+            for _ in range(2):
+                resp = await client.post("/v1/runs", json=_body(), headers=AUTH)
+                run_ids.append((await resp.json())["run_id"])
+                await _wait_terminal(client, run_ids[-1])
+            for _ in range(500):
+                if not (tmp_path / run_ids[0]).exists():
+                    break
+                await asyncio.sleep(0.01)
+            first = await client.get(f"/v1/runs/{run_ids[0]}", headers=AUTH)
+            second = await client.get(f"/v1/runs/{run_ids[1]}", headers=AUTH)
+        finally:
+            await client.close()
+        assert first.status == 404
+        assert not (tmp_path / run_ids[0]).exists()
+        assert second.status == 200
+        assert (tmp_path / run_ids[1] / "request.json").is_file()
 
     @pytest.mark.asyncio
     async def test_runner_failure_becomes_a_failed_run(self, tmp_path):

@@ -7,19 +7,19 @@ containers on this node. The env code runs unmodified. The scripts come from the
 CUA-Gym parity work (x86_64 and arm64 runs, 2026-10/11), unchanged except where
 noted.
 
-The service's `--runtime` (else `CUALITE_RUNTIME`, else `auto`) picks how the
+The service's `--runtime` (else `CUALITE_RUNTIME`, else `enroot`) picks how the
 shim's agent starts a desktop; `prepare_node.sh` records it in `runtime.env`
 (`CUALITE_RUNTIME`), where `capagent2.py` reads it:
 
-- `pyxis`: an `srun --overlap --container-image` step of the service's Slurm
-  job, with `pyxis_init.py` as PID 1. The desktop shares the node's network;
-  `liblite_portmap.so` (`portmap.c`, preloaded) moves its fixed ports and X
-  display `:1` to its slot.
-- `enroot`: `enroot start` on this host, with `armgp_launcher.py` as PID 1, in
-  its own network namespace with `slirp4netns` for outbound NAT. No Slurm
-  needed.
-- `auto` (the default): `pyxis` inside a Slurm job whose `srun` has pyxis, else
-  `enroot`.
+- `enroot` (the default): `enroot start` on this host, with `armgp_launcher.py`
+  as PID 1, in its own network namespace with `slirp4netns` for outbound NAT. No
+  Slurm needed.
+- `pyxis` (explicit opt-in): an `srun --overlap --container-image` step of the
+  service's Slurm job, with `pyxis_init.py` as PID 1. The desktop shares the
+  node's network; `liblite_portmap.so` (`portmap.c`, preloaded) moves its fixed
+  ports and X display `:1` to its slot. That keeps the desktops from colliding,
+  not from reaching each other: a command in one desktop can connect to another
+  desktop's moved ports, so the desktops are not isolated from each other.
 
 In both, the desktop runs as uid 1000 with the image's own `/run`, `/tmp` and
 account files and a 64 MB `/dev/shm`, and `docker exec` reaches it through the

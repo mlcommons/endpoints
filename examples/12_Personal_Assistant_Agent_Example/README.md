@@ -42,16 +42,19 @@ same set as `lite/gym/envs/lite/osworld/data/eval_216.prompt_data.parquet`.
   with GPU access.
 - **CPU node** for the desktops: another node, or the GPU node itself. The
   desktops are unprivileged containers that the service starts, so they need no
-  Docker daemon and no root. The service picks one of two desktop runtimes
-  (`--runtime`, default `auto`; the service README, "Desktop runtimes"):
+  Docker daemon and no root. The service runs them in one of two desktop
+  runtimes (`--runtime`; the service README, "Desktop runtimes"):
 
-  - **`pyxis`**, chosen when the service runs inside a Slurm job whose `srun`
-    has the pyxis plugin: each desktop is an `srun --container-image` step of
-    that job.[^pyxis-gpus] The node needs `srun`, `unsquashfs` and `nsenter`.
-  - **`enroot`**, chosen everywhere else, with or without Slurm: each desktop is
-    `enroot start`ed on the host. The node needs `enroot`, `nsenter`,
-    `mksquashfs` and `slirp4netns` (or its static release binary, see below),
-    and a `/dev/net/tun` its user can open.
+  - **`enroot`**, the default, with or without Slurm: each desktop is
+    `enroot start`ed on the host, in its own network namespace. The node needs
+    `enroot`, `nsenter`, `mksquashfs` and `slirp4netns` (or its static release
+    binary, see below), and a `/dev/net/tun` its user can open.
+  - **`pyxis`**, only when asked for (`DESKTOP_RUNTIME=pyxis` in step 2), for
+    nodes where the service can't use `enroot` directly: the service must run
+    inside a Slurm job whose `srun` has the pyxis plugin, and each desktop is an
+    `srun --container-image` step of that job.[^pyxis-gpus] The desktops share
+    the node's network, so they are not isolated from each other. The node needs
+    `srun`, `unsquashfs` and `nsenter`.
 
   Either way the node needs outbound HTTPS, because task setup downloads the
   tasks' files, and about 48 cores and 180 GB of memory for 32 desktops.
@@ -324,12 +327,17 @@ export CUA_LITE_SERVICE_URL=http://127.0.0.1:18091
 # the variable keeps the token out of the process list.
 # export HF_TOKEN=<your Hugging Face token>
 
-# Start the service. The desktop runtime is auto: pyxis inside a Slurm job
-# whose srun has pyxis, else enroot.
+# The desktop runtime: enroot, each desktop in its own network namespace. Set
+# pyxis only inside a Slurm job whose srun has pyxis and where enroot can't
+# run; its desktops share the node's network.
+DESKTOP_RUNTIME=enroot
+
+# Start the service
 cd "$SERVICE_DIR"
 .venv/bin/python -m cua_lite_service \
   --host 127.0.0.1 \
   --port 18091 \
+  --runtime "$DESKTOP_RUNTIME" \
   --auth-token "$CUA_LITE_SERVICE_TOKEN" \
   --artifact-root "$WORK_DIR/runs/service" \
   --cua-lite-dir "$WORK_DIR/cua-lite" \

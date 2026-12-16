@@ -89,12 +89,18 @@ class CuaLiteRunner:
         self.runtime_env: dict[str, str] = {}
         self.pool: subprocess.Popen | None = None
         self.evaluators: str | None = None
-        # The desktop runtime ("pyxis" or "enroot") and why it was chosen.
+        # The desktop runtime ("enroot" or "pyxis") and why it was chosen.
         self.runtime: str | None = None
         self.runtime_reason: str | None = None
         if prepare:
             self.evaluators = cua_lite.check_evaluators(cfg)
             self.runtime, self.runtime_reason = cua_lite.resolve_runtime(cfg.runtime)
+            if self.runtime == "pyxis":
+                logger.warning(
+                    "Desktop runtime pyxis: every desktop shares this node's network, "
+                    "so the desktops are not isolated from each other (a command run "
+                    "in one episode can reach another episode's desktop ports)"
+                )
             log = (log_dir or cfg.work_root) / "prepare_node.log"
             self.runtime_env = cua_lite.prepare_node(cfg, log, self.runtime)
         # Pool rootfs mode unpacks desktop root filesystems in the background.
@@ -321,8 +327,15 @@ class CuaLiteRunner:
         if self.pool is not None:
             # Every desktop of the first wave starts from an unpacked rootfs;
             # afterwards half the concurrency stays ready (node-local disk).
-            pool_fill = cua_lite.fill_pool(self.runtime_env, request.concurrency, 1800)
+            pool_fill = cua_lite.fill_pool(
+                self.runtime_env,
+                request.concurrency,
+                1800,
+                cancelled=cancel_token.is_cancelled,
+            )
             _write_json(run_dir / "pool_fill.json", pool_fill)
+            if cancel_token.is_cancelled():
+                raise RunCancelled("cancelled")
             cua_lite.set_pool_target(
                 self.runtime_env,
                 max(2, (request.concurrency + 1) // 2),

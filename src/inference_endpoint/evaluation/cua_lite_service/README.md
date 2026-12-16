@@ -99,18 +99,21 @@ container in one of two runtimes (`runtime/README.md`). Neither needs a Docker
 daemon or privileges; the env, the evaluators and the scores are the same in
 both.
 
-| `--runtime` | Desktops                                                                                                                          | Needs on the node                                            |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| `pyxis`     | Each desktop is an `srun --container-image` step of the service's own Slurm job, on the node's network (ports moved per desktop)  | Slurm with the pyxis plugin, `srun`, `unsquashfs`, `nsenter` |
-| `enroot`    | Each desktop is `enroot start`ed on this host, in its own network namespace (`slirp4netns`); works with or without Slurm          | `enroot`, `nsenter`, `mksquashfs`, `slirp4netns`             |
-| `auto`      | `pyxis` when the service runs inside a Slurm job (`SLURM_JOB_ID` and `SLURMD_NODENAME` set) whose `srun` has pyxis, else `enroot` | What the runtime it picks needs                              |
+| `--runtime`        | Desktops                                                                                                                         | Needs on the node                                            |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `enroot` (default) | Each desktop is `enroot start`ed on this host, in its own network namespace (`slirp4netns`); works with or without Slurm         | `enroot`, `nsenter`, `mksquashfs`, `slirp4netns`             |
+| `pyxis`            | Each desktop is an `srun --container-image` step of the service's own Slurm job, on the node's network (ports moved per desktop) | Slurm with the pyxis plugin, `srun`, `unsquashfs`, `nsenter` |
 
 `--runtime` overrides the `CUALITE_RUNTIME` environment variable, which
-overrides the default, `auto`. On a Slurm cluster with pyxis, run the service
-inside the CPU node's job and `auto` picks `pyxis`, the cluster's supported
-container path; `pyxis` outside a Slurm job is refused at startup. The chosen
-runtime and why are in `/health` (`runtime`, `runtime_reason`), in each run's
-`preflight.json`, `server_record.json` and results (`runtime`).
+overrides the default, `enroot`. `pyxis` is an explicit opt-in for nodes where
+pyxis is the only container path: its desktops share the node's network, and
+moving their fixed ports apart does not stop a command in one episode from
+reaching another episode's desktop (its command server, DevTools or VNC port),
+so the desktops are not isolated from each other. The service logs a warning
+when it starts with `pyxis`. It refuses `pyxis` at startup outside a Slurm job,
+or when the node's `srun` has no pyxis plugin. The chosen runtime and why are in
+`/health` (`runtime`, `runtime_reason`), in each run's `preflight.json`,
+`server_record.json` and results (`runtime`).
 
 In the `pyxis` runtime, the service extracts and patches the image's few files
 that need it and bind-mounts them over the image in every desktop
@@ -197,10 +200,9 @@ uv run --project src/inference_endpoint/evaluation/cua_lite_service \
   --work-root /local/cua-lite-desktops
 ```
 
-The desktop runtime is `auto` here: run inside a Slurm job whose `srun` has
-pyxis, the desktops are `srun` steps of that job; anywhere else they are
-`enroot start`ed on the host. Add `--runtime pyxis` or `--runtime enroot` to fix
-it ("Desktop runtimes" above).
+The desktops run in the default `enroot` runtime here, each in its own network
+namespace. Add `--runtime pyxis` to start them as `srun` steps of the service's
+Slurm job instead, on the node's network ("Desktop runtimes" above).
 
 Then point the benchmark config's `cua_lite_service_url` at
 `http://<cpu node>:18091` and run

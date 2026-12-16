@@ -61,11 +61,13 @@ _POST_ACTION_DELAY = re.compile(r"^(\s*post_action_delay:\s*)(\S+)(.*)$", re.MUL
 #: service's environment or ``extra_env``.
 SHIM_RUN_TIMEOUT_S = 180
 
-#: Desktop runtimes (``--runtime``, else ``CUALITE_RUNTIME``; runtime/README.md).
-#: ``pyxis``: each desktop is an ``srun --container-image`` step of the service's
-#: Slurm job. ``enroot``: ``enroot start`` on this host, with or without Slurm.
-#: ``auto``: pyxis inside a Slurm job whose ``srun`` has pyxis, else enroot.
-RUNTIMES = ("auto", "pyxis", "enroot")
+#: Desktop runtimes (``--runtime``, else ``CUALITE_RUNTIME``, else enroot;
+#: runtime/README.md). ``enroot``: ``enroot start`` on this host, with or without
+#: Slurm, each desktop in its own network namespace. ``pyxis`` (explicit opt-in):
+#: each desktop is an ``srun --container-image`` step of the service's Slurm job
+#: on the node's network, so the desktops are not isolated from each other.
+RUNTIMES = ("enroot", "pyxis")
+DEFAULT_RUNTIME = "enroot"
 DOCKER_RUN_SLACK_S = 30
 
 _DROP_ENV = (
@@ -201,36 +203,36 @@ def resolve_runtime(
     environ: Mapping[str, str] | None = None,
     has_pyxis: Callable[[], bool] = srun_has_pyxis,
 ) -> tuple[str, str]:
-    """The desktop runtime this service uses, and why: ``("pyxis" | "enroot", reason)``.
+    """The desktop runtime this service uses, and why: ``("enroot" | "pyxis", reason)``.
 
-    ``auto`` picks pyxis inside a Slurm job (``SLURM_JOB_ID`` and ``SLURMD_NODENAME``
-    set) whose ``srun`` has pyxis, else enroot. ``pyxis`` outside a Slurm job is
-    refused: its desktops are steps of the service's own job.
+    ``pyxis`` is refused outside a Slurm job (``SLURM_JOB_ID`` and
+    ``SLURMD_NODENAME`` set), since its desktops are steps of the service's own
+    job, and when this node's ``srun`` has no pyxis plugin, so that a missing
+    plugin stops the service at startup rather than at the first desktop.
     """
     env = os.environ if environ is None else environ
     if requested not in RUNTIMES:
         raise RunnerError(
             f"unknown desktop runtime {requested!r}; choose one of {', '.join(RUNTIMES)}"
         )
-    job = env.get("SLURM_JOB_ID") if env.get("SLURMD_NODENAME") else None
     if requested == "enroot":
-        return "enroot", "requested"
-    if requested == "pyxis":
-        if not job:
-            raise RunnerError(
-                "the pyxis runtime starts each desktop as an srun step of the service's "
-                "Slurm job: run the service inside a job (SLURM_JOB_ID and SLURMD_NODENAME "
-                "are unset here), or use --runtime enroot"
-            )
-        return "pyxis", "requested"
+        return "enroot", "each desktop in its own network namespace"
+    job = env.get("SLURM_JOB_ID") if env.get("SLURMD_NODENAME") else None
     if not job:
-        return "enroot", "auto: not inside a Slurm job"
-    if not has_pyxis():
-        return (
-            "enroot",
-            f"auto: Slurm job {job}, but srun has no pyxis (--container-image)",
+        raise RunnerError(
+            "the pyxis runtime starts each desktop as an srun step of the service's "
+            "Slurm job: run the service inside a job (SLURM_JOB_ID and SLURMD_NODENAME "
+            "are unset here), or use --runtime enroot"
         )
-    return "pyxis", f"auto: Slurm job {job} with pyxis"
+    if not has_pyxis():
+        raise RunnerError(
+            "the pyxis runtime needs srun's pyxis plugin, but this node's srun has "
+            "no --container-image option: use --runtime enroot"
+        )
+    return "pyxis", (
+        f"requested, Slurm job {job}; desktops share the node's network and are "
+        "not isolated from each other"
+    )
 
 
 def prepare_node(cfg: CuaLiteConfig, log: Path, runtime: str) -> dict[str, str]:
@@ -296,17 +298,20 @@ def start_pool(
 
 
 def fill_pool(
-    runtime_env: dict[str, str], ready: int, timeout_s: float
+    runtime_env: dict[str, str],
+    ready: int,
+    timeout_s: float,
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any]:
     """Pool mode: raise the pool's target to ``ready`` and wait (at most
-    ``timeout_s``) until that many rootfs are unpacked, so a run's first wave of
-    desktops all start from the pool."""
+    ``timeout_s``, and only until ``cancelled()``) until that many rootfs are
+    unpacked, so a run's first wave of desktops all start from the pool."""
     pdir = Path(runtime_env["ARMGP_BASE"]) / "pool" / "desktop"
     pdir.mkdir(parents=True, exist_ok=True)
     set_pool_target(runtime_env, ready)
     t0 = time.monotonic()
     count = 0
-    while time.monotonic() - t0 < timeout_s:
+    while time.monotonic() - t0 < timeout_s and not cancelled():
         count = sum(1 for m in pdir.iterdir() if m.name.endswith(".ready"))
         if count >= ready:
             break
@@ -357,6 +362,9 @@ def reap(runtime_env: dict[str, str]) -> str:
 # the env and the sampling of any other split; an eval row keeps the
 # registered task as it is. Episodes are written under <log root>/eval/.
 PROMPT_SPLIT = "eval"
+# A task's one episode: CUA-Lite writes sample_<i> for i < --group-size, which
+# the service sets to 1; a retry (--max-attempts) rewrites the same directory.
+SAMPLE_DIR = "sample_00"
 
 
 def write_prompt_data(cfg: CuaLiteConfig, task_ids: list[str], path: Path) -> None:
@@ -515,7 +523,7 @@ def rollout_env(
 def read_episodes(log_root: Path) -> list[dict[str, Any]]:
     """Every resolved episode under a rollout's log root (``eval/<id>/sample_00/summary.json``)."""
     out = []
-    for path in sorted(log_root.glob(f"{PROMPT_SPLIT}/*/sample_*/summary.json")):
+    for path in sorted(log_root.glob(f"{PROMPT_SPLIT}/*/{SAMPLE_DIR}/summary.json")):
         try:
             data = json.loads(path.read_text())
         except (OSError, ValueError):
@@ -531,9 +539,7 @@ def read_episodes(log_root: Path) -> list[dict[str, Any]]:
                 "reward": None
                 if error is not None
                 else (float(reward) if isinstance(reward, int | float) else None),
-                "error": None
-                if error is None
-                else str(error).strip().splitlines()[-1][:300],
+                "error": None if error is None else _last_line(error),
                 "turns": data.get("n_turns"),
                 "terminated": data.get("terminated"),
                 "truncated": data.get("truncated"),
@@ -551,6 +557,12 @@ def read_episodes(log_root: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _last_line(error: Any) -> str:
+    """The error's last line (a traceback's exception), or a placeholder if blank."""
+    lines = str(error).strip().splitlines()
+    return lines[-1][:300] if lines else "error without a message"
+
+
 def _timing(summary: dict[str, Any], *keys: str) -> float | None:
     timing = summary.get("timing")
     if not isinstance(timing, dict):
@@ -566,5 +578,5 @@ def _timing(summary: dict[str, Any], *keys: str) -> float | None:
 
 def finished_episodes(run_dir: Path) -> int:
     return sum(
-        1 for _ in run_dir.glob(f"shards/*/{PROMPT_SPLIT}/*/sample_*/summary.json")
+        1 for _ in run_dir.glob(f"shards/*/{PROMPT_SPLIT}/*/{SAMPLE_DIR}/summary.json")
     )

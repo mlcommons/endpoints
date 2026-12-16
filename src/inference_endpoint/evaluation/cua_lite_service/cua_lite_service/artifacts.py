@@ -35,7 +35,11 @@ _SECRET_TEXT_PATTERNS = (
     re.compile(r"(?i)(authorization:\s*(?:bearer|basic)\s+)[^\s,;]+"),
     re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|token|password)=)[^&\s]+"),
 )
-_SECRET_KEY_RE = re.compile(r"(?i)(api[_-]?key|token|secret|password|authorization)")
+# A key whose whole name, or its last ``_``/``-`` part, names a secret
+# (``endpoint_api_key``, ``auth_token``, ``password``); not ``max_tokens``.
+_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:.*[_-])?(?:api[_-]?key|token|secret|password|authorization)"
+)
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -62,7 +66,7 @@ def redact_secrets(value: Any, secret_values: set[str]) -> Any:
         return {
             k: (
                 "<redacted>"
-                if _SECRET_KEY_RE.search(str(k)) and v is not None
+                if _SECRET_KEY_RE.fullmatch(str(k)) and v is not None
                 else redact_secrets(v, secret_values)
             )
             for k, v in value.items()

@@ -293,9 +293,6 @@ class TestRunnerChecks:
             return {"ARMGP_BASE": str(tmp_path / "armgp")}
 
         monkeypatch.setattr(cua_lite, "prepare_node", fake_prepare)
-        # Outside a Slurm job, "auto" picks the enroot runtime.
-        monkeypatch.delenv("SLURM_JOB_ID", raising=False)
-        monkeypatch.delenv("SLURMD_NODENAME", raising=False)
         # This interpreter has no OSWorld evaluators (desktop_env).
         with pytest.raises(RunnerError, match="desktop_env"):
             CuaLiteRunner(cfg, pinned_commit=commit, log_dir=tmp_path)
@@ -307,9 +304,10 @@ class TestRunnerChecks:
         runner = CuaLiteRunner(cfg, pinned_commit=commit, log_dir=tmp_path)
         assert logs == [(tmp_path / "prepare_node.log", "enroot")]
         assert runner.runtime_env == {"ARMGP_BASE": str(tmp_path / "armgp")}
+        # The default runtime is enroot.
         assert (runner.runtime, runner.runtime_reason) == (
             "enroot",
-            "auto: not inside a Slurm job",
+            "each desktop in its own network namespace",
         )
         assert runner.health()["runtime"] == "enroot"
         assert runner.evaluators == "unknown"
@@ -376,6 +374,11 @@ class TestRolloutCommand:
         bad = tmp_path / "eval" / "c-3" / "sample_00"
         bad.mkdir(parents=True)
         (bad / "summary.json").write_text("{not json")
+        # The service runs one sample per task (--group-size 1): only sample_00
+        # is its episode.
+        other = tmp_path / "eval" / "a-1" / "sample_01"
+        other.mkdir(parents=True)
+        (other / "summary.json").write_text(json.dumps({"episode_return": 0}))
 
         episodes = cua_lite.read_episodes(tmp_path)
 
@@ -697,6 +700,46 @@ class TestRun:
         second.mkdir()
         assert runner.run(_request(fake_vllm.url), second, CancellationToken(), print)
 
+    def test_a_cancel_during_the_pool_fill_ends_the_run(
+        self, lite_cfg, fake_vllm, tmp_path, monkeypatch
+    ):
+        cfg, commit = lite_cfg
+        monkeypatch.setattr(cua_lite, "reap", lambda runtime_env: "reaped")
+        runner = _runner(cfg, commit)
+        base = tmp_path / "armgp"
+        runner.runtime_env = {"ARMGP_BASE": str(base), "CUALITE_ROOTFS_MODE": "pool"}
+        # A pool that is running but never unpacks a rootfs.
+        runner.pool = object()
+        token = CancellationToken()
+        outcome: dict = {}
+
+        def run() -> None:
+            try:
+                runner.run(_request(fake_vllm.url), _run_dir(tmp_path), token, print)
+            except BaseException as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        target = base / "pool" / "desktop" / "TARGET"
+        deadline = time.monotonic() + 30
+        while not target.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert target.read_text() == "2\n"
+
+        token.cancel()
+        thread.join(10)
+
+        assert not thread.is_alive()
+        assert isinstance(outcome.get("error"), RunCancelled)
+        # No rollout started.
+        assert not (tmp_path / "run_args.json").exists()
+
+    def test_fill_pool_stops_waiting_when_cancelled(self, tmp_path):
+        env = {"ARMGP_BASE": str(tmp_path)}
+        filled = cua_lite.fill_pool(env, 4, 1800, cancelled=lambda: True)
+        assert filled["ready"] == 0 and filled["waited_s"] < 5
+
 
 def _sharded(cfg, cap: int):
     return dataclasses.replace(cfg, max_desktops_per_process=cap)
@@ -847,9 +890,15 @@ def test_an_errored_episode_is_unscored_not_zero(tmp_path):
     ok = tmp_path / "eval" / "t2" / "sample_00"
     ok.mkdir(parents=True)
     (ok / "summary.json").write_text('{"n_turns": 3, "episode_return": 1.0}')
+    blank = tmp_path / "eval" / "t3" / "sample_00"
+    blank.mkdir(parents=True)
+    (blank / "summary.json").write_text('{"n_turns": 0, "error": " \\n "}')
     eps = {e["task_id"]: e for e in cua_lite.read_episodes(tmp_path)}
     assert eps["t1"]["reward"] is None and "EnvDepsMissingError" in eps["t1"]["error"]
     assert eps["t2"]["reward"] == 1.0 and eps["t2"]["error"] is None
+    # A blank error is still an error, not a failed read of the whole run.
+    assert eps["t3"]["reward"] is None
+    assert eps["t3"]["error"] == "error without a message"
 
 
 class TestHuggingFaceToken:
@@ -892,45 +941,38 @@ def _no_srun_call():
 
 @pytest.mark.unit
 class TestResolveRuntime:
-    def test_auto_picks_pyxis_inside_a_slurm_job_with_pyxis(self):
-        assert cua_lite.resolve_runtime("auto", JOB, lambda: True) == (
-            "pyxis",
-            "auto: Slurm job 4242 with pyxis",
-        )
-
-    def test_auto_picks_enroot_without_pyxis(self):
-        runtime, reason = cua_lite.resolve_runtime("auto", JOB, lambda: False)
-        assert runtime == "enroot"
-        assert "no pyxis" in reason
-
-    def test_auto_picks_enroot_outside_a_slurm_job(self):
-        assert cua_lite.resolve_runtime("auto", {}, _no_srun_call) == (
-            "enroot",
-            "auto: not inside a Slurm job",
-        )
-        # An salloc shell on a login node has a job id but no node name.
-        login = {"SLURM_JOB_ID": "4242"}
-        assert cua_lite.resolve_runtime("auto", login, _no_srun_call)[0] == "enroot"
-
-    def test_enroot_can_be_forced_inside_a_slurm_job(self):
+    def test_enroot_is_the_default_even_inside_a_slurm_job_with_pyxis(self):
+        assert cua_lite.DEFAULT_RUNTIME == "enroot"
+        assert CuaLiteConfig.runtime == "enroot"
         assert cua_lite.resolve_runtime("enroot", JOB, _no_srun_call) == (
             "enroot",
-            "requested",
+            "each desktop in its own network namespace",
         )
 
-    def test_pyxis_can_be_forced(self):
-        assert cua_lite.resolve_runtime("pyxis", JOB, _no_srun_call) == (
-            "pyxis",
-            "requested",
-        )
+    def test_pyxis_is_an_explicit_opt_in_that_says_desktops_share_the_network(
+        self,
+    ):
+        runtime, reason = cua_lite.resolve_runtime("pyxis", JOB, lambda: True)
+        assert runtime == "pyxis"
+        assert "Slurm job 4242" in reason
+        assert "not isolated from each other" in reason
+
+    def test_pyxis_without_the_srun_plugin_is_refused_at_startup(self):
+        with pytest.raises(RunnerError, match="no --container-image option"):
+            cua_lite.resolve_runtime("pyxis", JOB, lambda: False)
 
     def test_pyxis_outside_a_slurm_job_is_refused(self):
         with pytest.raises(RunnerError, match="srun step of the service's"):
             cua_lite.resolve_runtime("pyxis", {}, _no_srun_call)
+        # An salloc shell on a login node has a job id but no node name.
+        login = {"SLURM_JOB_ID": "4242"}
+        with pytest.raises(RunnerError, match="srun step of the service's"):
+            cua_lite.resolve_runtime("pyxis", login, _no_srun_call)
 
-    def test_unknown_runtime_is_refused(self):
-        with pytest.raises(RunnerError, match="unknown desktop runtime 'docker'"):
-            cua_lite.resolve_runtime("docker", JOB, _no_srun_call)
+    @pytest.mark.parametrize("requested", ["docker", "auto"])
+    def test_unknown_runtime_is_refused(self, requested):
+        with pytest.raises(RunnerError, match=f"unknown desktop runtime '{requested}'"):
+            cua_lite.resolve_runtime(requested, JOB, _no_srun_call)
 
     def test_srun_has_pyxis_reads_srun_help(self, tmp_path, monkeypatch):
         monkeypatch.setenv("PATH", str(tmp_path))

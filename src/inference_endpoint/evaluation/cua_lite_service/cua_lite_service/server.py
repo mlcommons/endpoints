@@ -70,6 +70,24 @@ class RunManager:
             if any(r.status in {"queued", "running"} for r in self.runs.values()):
                 raise web.HTTPTooManyRequests(text="a CUA-Lite run is already active")
             run_id = uuid.uuid4().hex
+            secrets = {
+                s for s in (request.endpoint_api_key, self.config.auth_token) if s
+            }
+            # The run directory and its request.json come first: if either
+            # fails, no run is registered, so the next submit is not refused.
+            run_dir = self.run_dir(run_id)
+            run_dir.mkdir(parents=True)
+            try:
+                atomic_write_bytes(
+                    run_dir / "request.json",
+                    msgspec.json.encode(
+                        redact_secrets(request.model_dump(mode="json"), secrets)
+                    ),
+                )
+            except OSError:
+                logger.exception("Could not write the request of run %s", run_id)
+                shutil.rmtree(run_dir, ignore_errors=True)
+                raise
             now = time.time()
             status = RunStatus(
                 run_id=run_id,
@@ -81,17 +99,7 @@ class RunManager:
             )
             self.runs[run_id] = status
             self._tokens[run_id] = CancellationToken()
-            self._secrets[run_id] = {
-                s for s in (request.endpoint_api_key, self.config.auth_token) if s
-            }
-        run_dir = self.run_dir(run_id)
-        run_dir.mkdir(parents=True)
-        atomic_write_bytes(
-            run_dir / "request.json",
-            msgspec.json.encode(
-                redact_secrets(request.model_dump(mode="json"), self._secrets[run_id])
-            ),
-        )
+            self._secrets[run_id] = secrets
         self._persist(status)
         self._tasks[run_id] = asyncio.create_task(self._execute(run_id, request))
         return status
@@ -167,18 +175,28 @@ class RunManager:
             )
             self._persist(self.runs[run_id])
             self._tasks.pop(run_id, None)
-            await asyncio.to_thread(self._prune)
+            await self._prune()
 
-    def _prune(self) -> None:
+    async def _prune(self) -> None:
+        """Forget the oldest finished runs beyond ``max_stored_runs``. The run
+        tables change on the event loop, which the handlers share; only the
+        directory removal runs in a thread."""
         finished = sorted(
             (r for r in self.runs.values() if r.status in _TERMINAL),
             key=lambda r: r.finished_at or 0,
         )
-        for run in finished[: max(0, len(finished) - self.config.max_stored_runs)]:
-            self.runs.pop(run.run_id, None)
-            self._tokens.pop(run.run_id, None)
-            self._secrets.pop(run.run_id, None)
-            shutil.rmtree(self.run_dir(run.run_id), ignore_errors=True)
+        stale = [
+            run.run_id
+            for run in finished[: max(0, len(finished) - self.config.max_stored_runs)]
+        ]
+        for run_id in stale:
+            self.runs.pop(run_id, None)
+            self._tokens.pop(run_id, None)
+            self._secrets.pop(run_id, None)
+        for run_id in stale:
+            await asyncio.to_thread(
+                shutil.rmtree, self.run_dir(run_id), ignore_errors=True
+            )
 
     async def get(self, run_id: str) -> RunStatus:
         status = self.runs.get(run_id)
