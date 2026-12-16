@@ -86,7 +86,7 @@ if os.environ.get("FAKE_BLOCK"):
 for t in tasks:
     if t == os.environ.get("FAKE_SKIP_TASK"):
         continue
-    d = Path(opt("--log-root")) / "task" / t / "sample_00"
+    d = Path(opt("--log-root")) / "eval" / t / "sample_00"
     d.mkdir(parents=True)
     d.joinpath("summary.json").write_text(json.dumps({
         "episode_return": 1.0 if t.startswith("osworld_libreoffice_calc") else 0.0,
@@ -357,17 +357,17 @@ class TestRolloutCommand:
         cua_lite.write_prompt_data(cfg, TASKS, path)
         rows = list(pd.read_parquet(path)["metadata"])
         assert [r["env_key"] for r in rows] == [f"lite.osworld@{t}" for t in TASKS]
-        assert {r["split"] for r in rows} == {"task"}
+        assert {r["split"] for r in rows} == {"eval"}
 
     def test_read_episodes(self, tmp_path):
         for task, summary in [
             ("a-1", {"episode_return": 1, "n_turns": 5, "duration_seconds": 3.5}),
             ("b-2", {"episode_return": None}),
         ]:
-            d = tmp_path / "task" / task / "sample_00"
+            d = tmp_path / "eval" / task / "sample_00"
             d.mkdir(parents=True)
             (d / "summary.json").write_text(json.dumps(summary))
-        bad = tmp_path / "task" / "c-3" / "sample_00"
+        bad = tmp_path / "eval" / "c-3" / "sample_00"
         bad.mkdir(parents=True)
         (bad / "summary.json").write_text("{not json")
 
@@ -833,12 +833,12 @@ class TestShards:
 @pytest.mark.unit
 def test_an_errored_episode_is_unscored_not_zero(tmp_path):
     """A terminal env error leaves a summary with ``error``: no reward."""
-    sample = tmp_path / "task" / "t1" / "sample_00"
+    sample = tmp_path / "eval" / "t1" / "sample_00"
     sample.mkdir(parents=True)
     (sample / "summary.json").write_text(
         '{"n_turns": 0, "episode_return": 0.0, "error": "Traceback...\\nEnvDepsMissingError: cache"}'
     )
-    ok = tmp_path / "task" / "t2" / "sample_00"
+    ok = tmp_path / "eval" / "t2" / "sample_00"
     ok.mkdir(parents=True)
     (ok / "summary.json").write_text('{"n_turns": 3, "episode_return": 1.0}')
     eps = {e["task_id"]: e for e in cua_lite.read_episodes(tmp_path)}

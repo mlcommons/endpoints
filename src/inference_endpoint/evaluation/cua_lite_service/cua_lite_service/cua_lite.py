@@ -352,9 +352,16 @@ def reap(runtime_env: dict[str, str]) -> str:
     return (proc.stdout + proc.stderr).strip()
 
 
+# The split of every prompt-data row: "eval", as in CUA-Lite's own
+# data/eval_216.prompt_data.parquet. CUA-Lite injects a per-task seed into
+# the env and the sampling of any other split; an eval row keeps the
+# registered task as it is. Episodes are written under <log root>/eval/.
+PROMPT_SPLIT = "eval"
+
+
 def write_prompt_data(cfg: CuaLiteConfig, task_ids: list[str], path: Path) -> None:
     """The rollout's ``--prompt-data``: one row per task, ``env_key lite.osworld@<id>``."""
-    rows = [{"env_key": f"{ENV_ID}@{t}", "split": "task"} for t in task_ids]
+    rows = [{"env_key": f"{ENV_ID}@{t}", "split": PROMPT_SPLIT} for t in task_ids]
     subprocess.run(
         [
             str(cfg.python),
@@ -506,9 +513,9 @@ def rollout_env(
 
 
 def read_episodes(log_root: Path) -> list[dict[str, Any]]:
-    """Every resolved episode under a rollout's log root (``task/<id>/sample_00/summary.json``)."""
+    """Every resolved episode under a rollout's log root (``eval/<id>/sample_00/summary.json``)."""
     out = []
-    for path in sorted(log_root.glob("task/*/sample_*/summary.json")):
+    for path in sorted(log_root.glob(f"{PROMPT_SPLIT}/*/sample_*/summary.json")):
         try:
             data = json.loads(path.read_text())
         except (OSError, ValueError):
@@ -558,4 +565,6 @@ def _timing(summary: dict[str, Any], *keys: str) -> float | None:
 
 
 def finished_episodes(run_dir: Path) -> int:
-    return sum(1 for _ in run_dir.glob("shards/*/task/*/sample_*/summary.json"))
+    return sum(
+        1 for _ in run_dir.glob(f"shards/*/{PROMPT_SPLIT}/*/sample_*/summary.json")
+    )
