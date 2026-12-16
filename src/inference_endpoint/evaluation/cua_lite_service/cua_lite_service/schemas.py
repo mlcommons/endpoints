@@ -96,6 +96,20 @@ class RunRequest(BaseModel):
         return self.endpoint_urls[0]
 
 
+class EndpointCheckRequest(BaseModel):
+    """``POST /v1/preflight``: can the service reach this endpoint with this key?"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint_url: str = Field(min_length=1)
+    endpoint_api_key: str | None = None
+
+    @field_validator("endpoint_url")
+    @classmethod
+    def _validate_endpoint_url(cls, url: str) -> str:
+        return RunRequest._validate_endpoint_urls([url])[0]
+
+
 class ArtifactInfo(BaseModel):
     name: str
     url: str

@@ -24,8 +24,9 @@ This subproject commits its own `uv.lock`.
 - **After the performance phase, back to back.** The scorer calls the service
   from benchmark finalization, once the performance phase has finished, so
   desktops never run while performance is measured. Before the benchmark starts,
-  the scorer only calls `GET /health`, which checks the endpoint with
-  `GET /v1/models` and starts nothing.
+  the scorer only calls `GET /health` (public, contacts nothing) and the
+  authenticated `POST /v1/preflight`, which checks the endpoint with
+  `GET /v1/models` and the endpoint's API key, and starts nothing.
 - **Desktops per node.** 16 is the scorer's default; at most 16 per rollout
   process (`--max-desktops-per-process`), so 32 desktops would run as two
   processes. With `squashfuse`, every desktop starts straight from one squashfs
@@ -239,7 +240,8 @@ has the config and the commands for both, server included.
 
 | Route                                | Purpose                                                                                                                 |
 | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| `GET /health[?endpoint=URL]`         | Version, capabilities, platform, pins, known tasks; with `endpoint`, whether it answers.                                |
+| `GET /health`                        | Version, capabilities, platform, pins, known tasks. Public; contacts nothing.                                           |
+| `POST /v1/preflight`                 | Whether the endpoint answers `GET /v1/models` with its key (body: `endpoint_url`, `endpoint_api_key`); starts nothing.  |
 | `POST /v1/runs`                      | Start a run (one active run per service).                                                                               |
 | `GET /v1/runs/{id}`                  | Status, phase (`preflight`, `trials`), episodes finished so far, result.                                                |
 | `POST /v1/runs/{id}/cancel`          | Stop the run and its desktops.                                                                                          |

@@ -104,7 +104,7 @@ class TestService:
             )
 
     @pytest.mark.asyncio
-    async def test_health_reports_endpoint_without_auth(self, tmp_path):
+    async def test_health_is_public_and_contacts_nothing(self, tmp_path):
         runner = FakeRunner()
         client = await _client(tmp_path, runner)
         try:
@@ -113,11 +113,43 @@ class TestService:
         finally:
             await client.close()
         assert health["api_version"] == "v1"
-        assert {"osworld.run", "osworld.cancel", "artifacts.download"} <= set(
-            health["capabilities"]
-        )
-        assert health["endpoint_reachable"] is True
-        assert runner.health_queries == ["http://gpu:30000"]
+        assert {
+            "osworld.run",
+            "osworld.cancel",
+            "artifacts.download",
+            "endpoint.preflight",
+        } <= set(health["capabilities"])
+        assert "endpoint_reachable" not in health
+        assert runner.endpoint_checks == []
+
+    @pytest.mark.asyncio
+    async def test_preflight_checks_the_endpoint_with_its_key(self, tmp_path):
+        runner = FakeRunner()
+        client = await _client(tmp_path, runner)
+        body = {"endpoint_url": "http://gpu:30000", "endpoint_api_key": "k"}
+        try:
+            refused = await client.post("/v1/preflight", json=body)
+            resp = await client.post("/v1/preflight", json=body, headers=AUTH)
+            check = await resp.json()
+            down = await client.post(
+                "/v1/preflight",
+                json={"endpoint_url": "http://unreachable:1"},
+                headers=AUTH,
+            )
+            down_check = await down.json()
+            bad = await client.post(
+                "/v1/preflight", json={"endpoint_url": "file:///etc"}, headers=AUTH
+            )
+        finally:
+            await client.close()
+        assert refused.status == 401
+        assert check == {"endpoint_reachable": True, "endpoint_error": None}
+        assert down_check["endpoint_reachable"] is False
+        assert bad.status == 400
+        assert runner.endpoint_checks == [
+            ("http://gpu:30000", "k"),
+            ("http://unreachable:1", None),
+        ]
 
     @pytest.mark.asyncio
     async def test_runs_require_the_token(self, tmp_path):

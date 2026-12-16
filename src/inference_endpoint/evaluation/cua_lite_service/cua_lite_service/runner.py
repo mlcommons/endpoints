@@ -52,7 +52,11 @@ class RunnerProtocol(Protocol):
 
     def trials_completed(self, run_dir: Path) -> int: ...
 
-    def health(self, endpoint_url: str | None) -> dict[str, Any]: ...
+    def health(self) -> dict[str, Any]: ...
+
+    def check_endpoint(
+        self, endpoint_url: str, api_key: str | None
+    ) -> dict[str, Any]: ...
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -112,8 +116,9 @@ class CuaLiteRunner:
         if self.pool is not None:
             atexit.register(cua_lite.stop_pool, self.runtime_env, self.pool)
 
-    def health(self, endpoint_url: str | None) -> dict[str, Any]:
-        info: dict[str, Any] = {
+    def health(self) -> dict[str, Any]:
+        """The service's own state; contacts nothing (``/health`` is public)."""
+        return {
             "platform": self.platform,
             "cua_lite_commit": self.commit,
             "image_sqsh_sha256": self.image_sha256,
@@ -127,11 +132,13 @@ class CuaLiteRunner:
             "runtime_reason": self.runtime_reason,
             "rootfs_mode": self.runtime_env.get("CUALITE_ROOTFS_MODE"),
         }
-        if endpoint_url:
-            error = endpoint_reachable(endpoint_url.rstrip("/").removesuffix("/v1"))
-            info["endpoint_reachable"] = error is None
-            info["endpoint_error"] = error
-        return info
+
+    def check_endpoint(self, endpoint_url: str, api_key: str | None) -> dict[str, Any]:
+        """Whether the endpoint answers ``GET /v1/models`` with this key (no generation)."""
+        error = endpoint_reachable(
+            endpoint_url.rstrip("/").removesuffix("/v1"), api_key=api_key
+        )
+        return {"endpoint_reachable": error is None, "endpoint_error": error}
 
     def trials_completed(self, run_dir: Path) -> int:
         return cua_lite.finished_episodes(run_dir)

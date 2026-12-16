@@ -80,16 +80,18 @@ class FakeRunner:
         self.block = block
         self.platform = platform
         self.requests: list[Any] = []
-        self.health_queries: list[str | None] = []
+        self.endpoint_checks: list[tuple[str, str | None]] = []
 
-    def health(self, endpoint_url):
-        self.health_queries.append(endpoint_url)
-        info = {"platform": self.platform, "cua_lite_commit": "abc"}
-        if endpoint_url:
-            reachable = "unreachable" not in endpoint_url
-            info["endpoint_reachable"] = reachable
-            info["endpoint_error"] = None if reachable else "connection refused"
-        return info
+    def health(self):
+        return {"platform": self.platform, "cua_lite_commit": "abc"}
+
+    def check_endpoint(self, endpoint_url, api_key):
+        self.endpoint_checks.append((endpoint_url, api_key))
+        reachable = "unreachable" not in endpoint_url
+        return {
+            "endpoint_reachable": reachable,
+            "endpoint_error": None if reachable else "connection refused",
+        }
 
     def trials_completed(self, run_dir: Path) -> int:
         return 1 if self.block is not None else 0

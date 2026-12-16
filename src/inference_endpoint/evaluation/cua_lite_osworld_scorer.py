@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib import error as urllib_error
 from urllib import request as urllib_request
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
 import msgspec
 from tqdm import tqdm
@@ -84,6 +84,7 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
         "osworld.run",
         "osworld.cancel",
         "artifacts.download",
+        "endpoint.preflight",
     }
     SAFE_ARTIFACT_NAMES: ClassVar[set[str]] = {
         "osworld_results.json",
@@ -344,13 +345,11 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
         cls,
         service_url: str,
         auth_token: str | None,
-        endpoint_url: str | None,
         platform: str | None,
     ) -> dict[str, Any]:
-        url = urljoin(service_url, "health")
-        if endpoint_url:
-            url += "?endpoint=" + quote(endpoint_url, safe="")
-        health = cls._http_json(url, timeout_s=30.0, auth_token=auth_token)
+        health = cls._http_json(
+            urljoin(service_url, "health"), timeout_s=30.0, auth_token=auth_token
+        )
         if health.get("api_version") != cls.SERVICE_API_VERSION:
             raise SetupError(
                 "CUA-Lite service API version mismatch: expected "
@@ -369,12 +368,32 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
                 f"CUA-Lite service runs on {health.get('platform')!r}; the config "
                 f"asks for {platform!r}"
             )
-        if endpoint_url and health.get("endpoint_reachable") is not True:
+        return health
+
+    @classmethod
+    def _check_endpoint(
+        cls,
+        service_url: str,
+        auth_token: str | None,
+        endpoint_url: str,
+        endpoint_api_key: str | None,
+    ) -> None:
+        """The service reaches the endpoint (``GET /v1/models``, with its key)."""
+        check = cls._http_json(
+            urljoin(service_url, "v1/preflight"),
+            method="POST",
+            payload={
+                "endpoint_url": endpoint_url,
+                "endpoint_api_key": endpoint_api_key,
+            },
+            timeout_s=30.0,
+            auth_token=auth_token,
+        )
+        if check.get("endpoint_reachable") is not True:
             raise SetupError(
                 f"CUA-Lite service cannot reach the endpoint {endpoint_url}: "
-                f"{health.get('endpoint_error') or 'no answer'}"
+                f"{check.get('endpoint_error') or 'no answer'}"
             )
-        return health
 
     @classmethod
     def preflight(
@@ -382,19 +401,21 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
     ) -> None:
         """Before the benchmark starts: the service is up and reaches the endpoint.
 
-        Only ``GET /health`` is sent; the service checks the endpoint with
-        ``GET /v1/models`` and starts no desktop.
+        ``GET /health`` (public, contacts nothing), then the authenticated
+        ``POST /v1/preflight``: the service checks the endpoint with
+        ``GET /v1/models`` and the endpoint's API key, and starts no desktop.
         """
         options = cls._resolve_options(extras)
-        endpoint_url = None
+        service_url = options["cua_lite_service_url"]
+        auth_token = options["cua_lite_service_auth_token"]
+        cls._check_health(service_url, auth_token, options["platform"])
         if endpoint_config is not None and len(endpoint_config.endpoints) == 1:
-            endpoint_url = endpoint_config.endpoints[0]
-        cls._check_health(
-            options["cua_lite_service_url"],
-            options["cua_lite_service_auth_token"],
-            endpoint_url,
-            options["platform"],
-        )
+            cls._check_endpoint(
+                service_url,
+                auth_token,
+                endpoint_config.endpoints[0],
+                endpoint_config.api_key,
+            )
 
     @staticmethod
     def _validate_run_id(value: Any) -> str:

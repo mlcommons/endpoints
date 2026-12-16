@@ -311,22 +311,28 @@ class TestRunnerChecks:
             "enroot",
             "auto: not inside a Slurm job",
         )
-        assert runner.health(None)["runtime"] == "enroot"
+        assert runner.health()["runtime"] == "enroot"
         assert runner.evaluators == "unknown"
 
-    def test_health_checks_the_endpoint_without_generating(self, lite_cfg, fake_vllm):
+    def test_health_contacts_nothing(self, lite_cfg, fake_vllm):
         cfg, commit = lite_cfg
         runner = _runner(cfg, commit)
-        health = runner.health(fake_vllm.url + "/v1")
-        assert health["endpoint_reachable"] is True
+        health = runner.health()
         assert health["cua_lite_commit"] == commit
         assert health["tasks_known"] == 5
         assert health["tasks_scored"] == 4
         assert health["env_id"] == "lite.osworld"
         assert health["models"] == sorted(pins.MODELS)
-        down = runner.health("http://127.0.0.1:9")
+        assert "endpoint_reachable" not in health
+        assert fake_vllm.chat_requests == []
+
+    def test_check_endpoint_without_generating(self, lite_cfg, fake_vllm):
+        cfg, commit = lite_cfg
+        runner = _runner(cfg, commit)
+        up = runner.check_endpoint(fake_vllm.url + "/v1", None)
+        assert up == {"endpoint_reachable": True, "endpoint_error": None}
+        down = runner.check_endpoint("http://127.0.0.1:9", None)
         assert down["endpoint_reachable"] is False and down["endpoint_error"]
-        assert "endpoint_reachable" not in runner.health(None)
         assert fake_vllm.chat_requests == []
 
 

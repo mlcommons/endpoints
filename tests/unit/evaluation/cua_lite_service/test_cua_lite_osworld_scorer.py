@@ -118,7 +118,7 @@ class TestPreflight:
             {"cua_lite_service_url": service.url, "platform": "x86_64"},
             endpoint_config=EndpointConfig(endpoints=["http://gpu-node:30000"]),
         )
-        assert runner.health_queries == ["http://gpu-node:30000"]
+        assert runner.endpoint_checks == [("http://gpu-node:30000", None)]
         assert runner.requests == []
 
     def test_unreachable_endpoint_fails_before_the_benchmark(self, service_factory):

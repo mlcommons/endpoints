@@ -21,4 +21,6 @@ CAPABILITIES = [
     "osworld.cancel",
     "osworld.progress",
     "artifacts.download",
+    # POST /v1/preflight: the authenticated endpoint check (/health contacts nothing).
+    "endpoint.preflight",
 ]

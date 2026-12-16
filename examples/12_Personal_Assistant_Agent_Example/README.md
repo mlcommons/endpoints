@@ -345,7 +345,10 @@ done
 
 # Check that the service can reach the model server
 export ENDPOINT_URL=http://<gpu node>:8000
-curl -s "$CUA_LITE_SERVICE_URL/health?endpoint=$ENDPOINT_URL"
+curl -s "$CUA_LITE_SERVICE_URL/v1/preflight" \
+  -H "Authorization: Bearer $CUA_LITE_SERVICE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"endpoint_url\": \"$ENDPOINT_URL\"}"
 echo
 ```
 

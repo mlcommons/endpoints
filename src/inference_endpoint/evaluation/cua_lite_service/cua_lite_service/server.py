@@ -41,7 +41,7 @@ from .artifacts import (
 from .config import ServiceConfig
 from .process import CancellationToken, RunCancelled
 from .runner import RunnerProtocol
-from .schemas import ArtifactInfo, RunRequest, RunStatus
+from .schemas import ArtifactInfo, EndpointCheckRequest, RunRequest, RunStatus
 
 logger = logging.getLogger(__name__)
 _TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
@@ -241,8 +241,8 @@ def create_app(config: ServiceConfig, runner: RunnerProtocol) -> web.Application
     app.on_shutdown.append(on_shutdown)
 
     async def health(request: web.Request) -> web.Response:
-        endpoint = request.query.get("endpoint")
-        info = await asyncio.to_thread(runner.health, endpoint)
+        # Public and passive: reports the service's own state, contacts nothing.
+        info = await asyncio.to_thread(runner.health)
         return web.json_response(
             {
                 "api_version": API_VERSION,
@@ -254,6 +254,18 @@ def create_app(config: ServiceConfig, runner: RunnerProtocol) -> web.Application
                 **info,
             }
         )
+
+    async def post_preflight(request: web.Request) -> web.Response:
+        # Authenticated: the service probes the endpoint (GET /v1/models, with
+        # the endpoint's key), as a run's own preflight will. Nothing starts.
+        try:
+            check = EndpointCheckRequest.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            raise web.HTTPBadRequest(text=f"invalid preflight request: {exc}") from exc
+        result = await asyncio.to_thread(
+            runner.check_endpoint, check.endpoint_url, check.endpoint_api_key
+        )
+        return web.json_response(result)
 
     async def post_run(request: web.Request) -> web.Response:
         try:
@@ -281,6 +293,7 @@ def create_app(config: ServiceConfig, runner: RunnerProtocol) -> web.Application
         return web.FileResponse(path)
 
     app.router.add_get("/health", health)
+    app.router.add_post("/v1/preflight", post_preflight)
     app.router.add_post("/v1/runs", post_run)
     app.router.add_get("/v1/runs/{run_id}", get_run)
     app.router.add_post("/v1/runs/{run_id}/cancel", cancel_run)
