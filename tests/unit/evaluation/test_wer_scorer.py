@@ -143,6 +143,7 @@ class TestScore:
             100.0 / breakdown["reference_words"]
         )
         assert score == pytest.approx(100.0 - breakdown["wer_percent"])
+        assert breakdown["total_samples"] == len(REFERENCES)
 
     def test_empty_transcription_counts_every_word_as_an_error(
         self, tmp_path: Path, dataset
@@ -270,7 +271,11 @@ class TestPartialRuns:
         assert score is None
         assert n_repeats == 1
         breakdown = scorer.score_breakdown()
-        assert breakdown == {"wer_percent": None, "missing_samples": 0}
+        assert breakdown == {
+            "wer_percent": None,
+            "total_samples": 2,
+            "missing_samples": 0,
+        }
 
     def test_nothing_issued_yields_no_score(self, tmp_path: Path, dataset):
         report_dir = tmp_path / "r"

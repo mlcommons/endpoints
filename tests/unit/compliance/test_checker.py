@@ -144,7 +144,7 @@ def test_accuracy_gate_fails_below_threshold():
 @pytest.mark.unit
 def test_accuracy_gate_fails_when_no_metric_applies():
     # A score is present but the golden/factor tables carry no key that
-    # intersects _ACCURACY_METRIC_KEYS: the loop appends zero accuracy checks,
+    # intersects _GATE_METRIC_KEYS: the loop appends zero accuracy checks,
     # so without the explicit guard the gate would silently PASS. It must FAIL.
     checks = check_accuracy(_accuracy_results(86.23, 87.96, 995), {}, {}, None)
     applicable = next(c for c in checks if c.name == "accuracy_metric_applicable")
@@ -254,6 +254,56 @@ def test_accuracy_gate_reports_missing_when_no_overall_anywhere():
     overall = next(c for c in checks if c.name == "accuracy:overall_accuracy")
     assert not overall.passed
     assert "missing" in overall.detail
+
+
+def _wer_results(score: float, total: int) -> dict:
+    """A WER-shaped entry (the keys the gate reads): corpus-level block with no
+    ``subset_scores`` and no overall, headline on the entry's scalar score."""
+    return {
+        "accuracy_scores": [
+            {
+                "dataset_name": "whisper_librispeech",
+                "score": score,
+                "breakdown": {
+                    "wer_percent": 100.0 - score,
+                    "total_samples": total,
+                },
+            }
+        ]
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "score, expect_pass",
+    [
+        (97.9329, True),  # at the reference
+        (96.9536, True),  # just above 0.99 x 97.9329 = 96.953571
+        (96.9535, False),  # just below it
+    ],
+)
+def test_accuracy_gate_evaluates_the_wer_metric(score, expect_pass):
+    """Whisper's golden metric is ``accuracy``; the gate must compare it through
+    the entry-score fallback rather than report that no metric applied."""
+    _, golden = models.Whisper_large_v3.golden_accuracy
+    factors = models.Whisper_large_v3.accuracy_target_settings[0]
+    checks = check_accuracy(_wer_results(score, 1633), golden, factors, 1633)
+
+    overall = next(c for c in checks if c.name == "accuracy:overall_accuracy")
+    assert overall.passed is expect_pass
+    assert not any(c.name == "accuracy_metric_applicable" for c in checks)
+
+
+@pytest.mark.unit
+def test_accuracy_gate_reads_min_samples_from_the_wer_breakdown():
+    _, golden = models.Whisper_large_v3.golden_accuracy
+    factors = models.Whisper_large_v3.accuracy_target_settings[0]
+
+    passing = check_accuracy(_wer_results(97.9329, 1633), golden, factors, 1633)
+    assert next(c for c in passing if c.name == "min_sample_count").passed
+
+    short = check_accuracy(_wer_results(97.9329, 1632), golden, factors, 1633)
+    assert not next(c for c in short if c.name == "min_sample_count").passed
 
 
 @pytest.mark.unit

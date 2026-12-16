@@ -678,12 +678,19 @@ class WERScorer(Scorer, scorer_id="wer"):
 
         self.complete = missing == 0
         if words == 0:
-            self._breakdown = {"wer_percent": None, "missing_samples": missing}
+            self._breakdown = {
+                "wer_percent": None,
+                "total_samples": issued,
+                "missing_samples": missing,
+            }
             return None, n_repeats
 
         wer = distance / words
+        # ``total_samples`` is the issued count, the denominator the compliance
+        # gate's min_sample_count check reads out of the block.
         self._breakdown = {
             "wer_percent": wer * 100.0,
+            "total_samples": issued,
             "edit_distance": distance,
             "reference_words": words,
             "empty_responses": empty,

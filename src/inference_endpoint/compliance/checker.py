@@ -44,6 +44,9 @@ from ..config.ruleset_base import BenchmarkSuiteRuleset
 from ..config.ruleset_registry import get_ruleset
 from ..config.schema import BenchmarkConfig
 from ..evaluation.accuracy_results import (
+    GATE_METRIC_KEYS as _GATE_METRIC_KEYS,
+)
+from ..evaluation.accuracy_results import (
     find_accuracy_breakdown as _find_accuracy_score,
 )
 from ..evaluation.accuracy_results import (
@@ -51,9 +54,6 @@ from ..evaluation.accuracy_results import (
 )
 from ..evaluation.accuracy_results import (
     to_float as _to_float,
-)
-from ..evaluation.bfcl_v4_metrics import (
-    ACCURACY_METRIC_KEYS as _ACCURACY_METRIC_KEYS,
 )
 
 
@@ -188,7 +188,7 @@ def check_accuracy(
         return [Check("accuracy_results_present", False, "no accuracy score found")]
 
     applicable_metrics = 0
-    for golden_key, result_key in _ACCURACY_METRIC_KEYS.items():
+    for golden_key, result_key in _GATE_METRIC_KEYS.items():
         if golden_key not in golden or golden_key not in factors:
             continue
         applicable_metrics += 1
@@ -196,9 +196,10 @@ def check_accuracy(
         if measured is None and result_key == _OVERALL_ACCURACY_KEY:
             # The headline accuracy lives on the entry's scalar ``score``; only
             # BFCL also duplicates it into the breakdown block. Fall back to the
-            # entry score (parity with the plot path) so a DeepSeek-R1 submission
-            # — which omits ``overall_accuracy`` from the block — is still gated.
-            # The block metrics and the deepseek/bfcl headline are percentages in
+            # entry score (parity with the plot path) so a DeepSeek-R1 or Whisper
+            # submission — which omits ``overall_accuracy`` from the block — is
+            # still gated. The block metrics and the deepseek/bfcl headline and
+            # WER's ``100 - WER%`` are percentages in
             # [0, 100]; gpt-oss's fraction scorers aren't gate targets (they'd
             # need the scale homogenization tracked separately).
             measured = _to_float(entry.get("score"))

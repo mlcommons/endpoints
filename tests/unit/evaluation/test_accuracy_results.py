@@ -94,6 +94,23 @@ class TestFindAccuracyBreakdown:
         assert find_accuracy_entry(results) is entry
         assert find_accuracy_breakdown(results) is entry["breakdown"]
 
+    def test_recognized_without_subset_scores(self):
+        """A WER-shaped breakdown is corpus level, so it has no ``subset_scores``;
+        it is still found, and the entry carries the headline score."""
+        entry = {
+            "dataset_name": "whisper_librispeech",
+            "score": 97.9,
+            "breakdown": {"wer_percent": 2.1, "total_samples": 1633},
+        }
+        results = {"accuracy_scores": [entry]}
+        assert find_accuracy_entry(results) is entry
+        assert find_accuracy_breakdown(results) is entry["breakdown"]
+
+    def test_empty_breakdown_is_ignored(self):
+        results = {"accuracy_scores": [{"dataset_name": "x", "breakdown": {}}]}
+        assert find_accuracy_breakdown(results) is None
+        assert find_accuracy_entry(results) is None
+
     def test_no_breakdown_key_is_ignored(self):
         results = {"accuracy_scores": [{"dataset_name": "x", "score": 0.5}]}
         assert find_accuracy_breakdown(results) is None
