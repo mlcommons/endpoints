@@ -93,15 +93,24 @@ class CuaLiteRunner:
             self.runtime, self.runtime_reason = cua_lite.resolve_runtime(cfg.runtime)
             log = (log_dir or cfg.work_root) / "prepare_node.log"
             self.runtime_env = cua_lite.prepare_node(cfg, log, self.runtime)
-            self.pool = cua_lite.start_pool(
-                self.runtime_env,
-                (log_dir or cfg.work_root) / "rootfs_pool.log",
-                target=cfg.max_desktops_per_process,
-                par=4,
-            )
-            if self.pool is not None:
-                atexit.register(cua_lite.stop_pool, self.runtime_env, self.pool)
+        # Pool rootfs mode unpacks desktop root filesystems in the background.
+        # It starts with the first run, not here: the service is started before
+        # the benchmark's performance phase, which it must not slow down.
+        self._pool_log = (log_dir or cfg.work_root) / "rootfs_pool.log"
         self._lock = threading.Lock()
+
+    def _ensure_pool(self) -> None:
+        """Start the rootfs pool (pool rootfs mode only) if it is not running yet."""
+        if self.pool is not None or not self.runtime_env:
+            return
+        self.pool = cua_lite.start_pool(
+            self.runtime_env,
+            self._pool_log,
+            target=self.cfg.max_desktops_per_process,
+            par=4,
+        )
+        if self.pool is not None:
+            atexit.register(cua_lite.stop_pool, self.runtime_env, self.pool)
 
     def health(self, endpoint_url: str | None) -> dict[str, Any]:
         info: dict[str, Any] = {
@@ -301,6 +310,7 @@ class CuaLiteRunner:
 
         started = time.time()
         pool_fill = None
+        self._ensure_pool()
         if self.pool is not None:
             # Every desktop of the first wave starts from an unpacked rootfs;
             # afterwards half the concurrency stays ready (node-local disk).

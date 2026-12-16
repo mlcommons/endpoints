@@ -122,9 +122,11 @@ overlayfs over it with its own small upper layer, mounted without privileges in
 a user and mount namespace (`rootfs_mode: overlay`, `runtime/ovl_exec.py`;
 kernel 5.11 or later). Only if that mount is refused does each desktop get its
 own full rootfs unpacked by `enroot create`, kept ready ahead of use by
-`runtime/capool.py` (`rootfs_mode: pool`). `CUALITE_ROOTFS_MODE` forces a mode;
-`CUALITE_ROOTFS_DIR` puts the base rootfs and the upper layers (or the pool) on
-a faster filesystem such as `/dev/shm`.
+`runtime/capool.py` (`rootfs_mode: pool`). The pool starts with the first run,
+not at service startup, so it never competes with the performance phase for the
+node. `CUALITE_ROOTFS_MODE` forces a mode; `CUALITE_ROOTFS_DIR` puts the base
+rootfs and the upper layers (or the pool) on a faster filesystem such as
+`/dev/shm`.
 
 The OSWorld evaluators grade every episode on the host, in the checkout's venv
 (the pinned `osworld` package, `desktop_env`); the service refuses to start
