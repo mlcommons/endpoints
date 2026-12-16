@@ -51,7 +51,8 @@ class DataLoaderFactory:
             **kwargs: Additional keyword arguments to use for predefined datasets. Passed to
                 Dataset.get_dataloader()
         """
-        dataset_path = config.path
+        # An empty path (e.g. an unset ``${VAR:-}`` in a YAML config) is no path.
+        dataset_path = config.path or None
         file_format = config.format
         remap = config.parser
         name = config.name

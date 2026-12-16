@@ -4,7 +4,8 @@
 # its MiniMax-M3.1 agent and the OSWorld evaluators; see README.md).
 #
 # Environment overrides (defaults in brackets):
-#   PERF_DATASET     h_cua_perf converted by convert_h_cua_perf.py (required):
+#   PERF_DATASET     h_cua_perf converted by convert_h_cua_perf.py (required
+#                    with --mode perf or both; --mode acc does not read it):
 #                    every request is sent verbatim, in recorded order per
 #                    session, after its recorded think time; the model
 #                    answers until EOS, up to max_new_tokens below
@@ -49,7 +50,7 @@ model_params:
 datasets:
   - name: h_cua_perf
     type: performance
-    path: "${PERF_DATASET}"
+    path: "${PERF_DATASET:-}"
     # Inline accuracy, scored after the run from events.jsonl: the first tool
     # call of each reply against the recorded reply's (README, inline accuracy).
     accuracy_config:
