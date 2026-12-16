@@ -14,29 +14,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Per-container agent for the single-node sandbox-capacity test (local variant of the parity audit's armgp_agent.py),
-with a copy-on-write root filesystem instead of a full `enroot create` copy per container:
+"""Per-container agent: the docker shim (`docker`) starts one per `docker run -d` on THIS node: capagent2.py run SPEC.json
+
+Enroot runtime (CUALITE_RUNTIME=enroot); CAP_ROOTFS picks the desktop's root filesystem:
   CAP_ROOTFS=image   `enroot start` runs the pre-patched squashfs $CAP_IMAGE_PATH directly (Enroot mounts it with squashfuse
                      plus fuse-overlayfs inside the container's own namespaces, upper layer in memory); nothing to delete.
   CAP_ROOTFS=overlay kernel overlayfs over the node's one pre-patched base rootfs $CAP_OVL_LOWER (read-only), with this
                      desktop's upper/work dirs under $CAP_OVL_DIR, mounted by ovl_exec.py in an unprivileged user + mount
-                     namespace that then execs `enroot start` (cua-harbor's per-trial overlay); the upper dir is deleted at
-                     stop. (An earlier fuse-overlayfs variant mounted outside Enroot's namespace did not work: Enroot cannot
-                     create its bind-mount targets in a FUSE mount owned outside its user namespace.)
-Without CAP_ROOTFS it behaves exactly like capagent.py.
-
-The docker shim (capshim/docker) starts one agent per `docker run -d` on THIS node:  capagent.py run SPEC.json
-  1. claims a pre-created pristine rootfs from the node pool (capool.py), or `enroot create`s one,
+                     namespace that then execs `enroot start`; the upper dir is deleted at stop. The overlay is a kernel
+                     overlayfs mounted in that namespace, not fuse-overlayfs mounted outside it: Enroot cannot create its
+                     bind-mount targets in a FUSE mount owned outside its user namespace.
+  unset (pool)       a private full rootfs per desktop, claimed from the node pool (capool.py) or `enroot create`d.
+The agent:
+  1. prepares the rootfs as above,
   2. `enroot start --root --rw` it with armgp_launcher.py as the init (namespaces, mounts, uid 1000, image CMD as PID 1),
   3. attaches slirp4netns to the container's network namespace (outbound NAT, like docker's bridge),
   4. prints `STARTED <id>` and serves `docker exec` requests on <ctl>/exec.sock (the client passes its stdio fds,
      SCM_RIGHTS; the command runs inside the container namespaces as uid 1000),
-  5. on {"op": "stop"} / SIGTERM: kills the container and slirp4netns and moves the rootfs to the pool's trash
-     ($ENROOT_DATA_PATH/.trash.*), which capool.py deletes in the background, so `docker rm` does not wait for it.
-Differences from armgp_agent.py: no Slurm step per container, so no per-container CPU / memory cap (all containers share
-the node, as Docker containers without --cpus/--memory would); asynchronous rootfs delete; slirp4netns path and library
-dir from $ARMGP_SLIRP / $ARMGP_SLIRP_LD; start/stop timings appended to $CAP_J/events.jsonl (else $ARMGP_BASE/events.jsonl).
-Stdlib only (host python3).
+  5. on {"op": "stop"} / SIGTERM: kills the container and slirp4netns and releases the rootfs (pool mode moves it to the
+     pool's trash, $ENROOT_DATA_PATH/.trash.*, which capool.py deletes in the background, so `docker rm` does not wait).
+Pyxis runtime (CUALITE_RUNTIME=pyxis): the desktop is an `srun --container-image` step of this job with pyxis_init.py as
+PID 1 instead (start_pyxis); steps 4 and 5 are the same, without slirp4netns or a rootfs to release.
+No per-container CPU / memory cap: all containers share the node, as Docker containers without --cpus/--memory would.
+slirp4netns path and library dir from $ARMGP_SLIRP / $ARMGP_SLIRP_LD; start/stop timings appended to $CAP_J/events.jsonl
+(else $ARMGP_BASE/events.jsonl). Stdlib only (host python3).
 """
 import array, hashlib, json, os, shutil, signal, socket, subprocess, sys, threading, time, uuid
 
@@ -89,12 +90,12 @@ def drop_overlay(name):
             try:
                 os.chmod(os.path.join(root, d), 0o700)
             except OSError:
-                pass
+                pass                                    # best effort: rmtree below reports what stays
     shutil.rmtree(up, ignore_errors=True)
     try:
         os.rmdir(mnt)
     except OSError:
-        pass
+        pass                                            # already gone, or still busy: an empty dir left behind is harmless
     return 'overlay dropped' + (' (upper left)' if os.path.exists(up) else '')
 
 
@@ -117,7 +118,7 @@ def find_pyxis_init(tag):
                 if state not in ('Z', 'X') and len(nspid) >= 2 and nspid[-1] == '1':
                     return int(kid)
         except OSError:
-            continue
+            continue                                   # the process exited while we read it
     return None
 
 
@@ -228,7 +229,7 @@ class Container:
             try:
                 txt = open(lf).read()
             except OSError:
-                txt = ''
+                txt = ''                               # the launcher has not written its log yet: keep waiting
             if 'setup done' in txt:
                 break
             if 'LAUNCH FAILED' in txt or self.enroot.poll() is not None:
@@ -294,7 +295,7 @@ class Container:
             try:
                 txt = open(lf).read()
             except OSError:
-                txt = ''
+                txt = ''                               # pyxis_init.py has not written its log yet: keep waiting
             if 'setup done' in txt:
                 break
             if 'LAUNCH FAILED' in txt or self.enroot.poll() is not None:
@@ -317,7 +318,7 @@ class Container:
                 try:
                     same = os.stat(path).st_ino == os.stat('/proc/self/ns/' + path.rsplit('/', 1)[1]).st_ino
                 except OSError:
-                    same = False
+                    same = False                       # cannot compare: join it explicitly (nsenter reports a real error)
                 if not same:
                     outer.append('%s=%s' % (flag, path))
             outer += ['--root=/proc/%d/root' % self.init_pid, '--wd=/proc/%d/cwd' % self.init_pid]
@@ -349,13 +350,13 @@ class Container:
             try:
                 os.kill(self.init_pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                pass                                    # the desktop's PID 1 already exited
         for proc in (self.enroot, self.slirp):
             if proc and proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
-                    pass
+                    pass                                # the process group already exited; wait() reaps it
                 try:
                     proc.wait(timeout=20)
                 except subprocess.TimeoutExpired:
@@ -426,13 +427,13 @@ def serve(ctr):
             try:
                 conn.sendall(('EXIT 125 %r\n' % (e,)).encode())
             except OSError:
-                pass
+                pass                # the client hung up: nobody left to tell
         finally:
             for fd in fds:          # the client's stdio: holding them would keep its pipes open
                 try:
                     os.close(fd)
                 except OSError:
-                    pass
+                    pass            # already closed
             conn.close()
 
     def watch():                     # container died on its own -> keep serving errors, record it
@@ -448,7 +449,7 @@ def serve(ctr):
         try:
             c, _ = srv.accept()
         except socket.timeout:
-            continue
+            continue                 # no client this second: check `done` again
         threading.Thread(target=handle, args=(c,), daemon=True).start()
     srv.close()
 
@@ -467,13 +468,13 @@ def keep_logs(ctr):
                         fi.seek(max(0, os.path.getsize(p) - 65536))
                         fo.write(fi.read())
         except OSError:
-            pass
+            pass                    # best effort: the copy is evidence only, and the ctl dir (its own log) goes next
     shutil.rmtree(ctr.ctl, ignore_errors=True)
 
 
 def main():
     if len(sys.argv) != 3 or sys.argv[1] != 'run':
-        sys.exit('usage: capagent.py run SPEC.json')
+        sys.exit('usage: capagent2.py run SPEC.json')
     ctr = Container(sys.argv[2])
 
     def on_signal(signum, _frame):

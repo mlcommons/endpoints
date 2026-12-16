@@ -35,6 +35,7 @@ PATCH = '''
 # Applied by the CUA-Lite Endpoints service's prepare_node.sh (runtime/fast_screenshot_patch.py): the X request through
 # libX11 instead of python-xlib's pure-Python reply parsing; same pixels, same cursor composite, PNG level 1.
 import ctypes as _ctypes
+import io as _io
 
 _lite_python_xlib_grab = _grab_xlib
 _LIBX11 = None
@@ -74,8 +75,8 @@ def _libx11():
 
 
 def _grab_libx11():
-    import io
-
+    # Imported here, as the server's own _grab_xlib does: the server module is also loaded where Pillow is absent
+    # (CUA-Lite's host tests import it), and a missing Pillow must fail only this capture, which then falls back.
     from PIL import Image
 
     x, dpy, root = _libx11()
@@ -103,7 +104,7 @@ def _grab_libx11():
         p = [_ctypes.c_ulong(), _ctypes.c_ulong()] + [_ctypes.c_int() for _ in range(4)] + [_ctypes.c_uint()]
         if x.XQueryPointer(dpy, root, *(_ctypes.byref(v) for v in p)):
             img = composite_cursor(img, sprite, p[2].value, p[3].value)
-    buf = io.BytesIO()
+    buf = _io.BytesIO()
     img.save(buf, "PNG", compress_level=1)
     return buf.getvalue()
 

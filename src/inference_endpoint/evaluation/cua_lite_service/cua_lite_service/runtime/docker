@@ -1,20 +1,35 @@
 #!/usr/bin/env python3
-"""`docker` CLI shim for the single-node sandbox-capacity test (local variant of the parity audit's ARM shim).
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-The unmodified CUA-Lite env code drives containers only through these docker commands; here they map onto Enroot
-containers on THIS node, one capagent.py per container (no ssh, no slots):
-  run -d --name N [--hostname H] [--memory M] [--cpus C] [-e K=V]... IMAGE    -> capagent.py run SPEC (detached)
+"""`docker` CLI shim: the docker commands the unmodified CUA-Lite env code uses, mapped onto unprivileged containers on
+THIS node, one container agent per container (no ssh, no slots):
+  run -d --name N [--hostname H] [--memory M] [--cpus C] [-e K=V]... IMAGE    -> $CAPSHIM_AGENT run SPEC (detached)
   exec [-i] [-u U] [-w D] N CMD...                                            -> armgp_relay.py (fd passing to the agent)
-  rm [-f] [-v] N                                                              -> agent stop (rootfs to the pool's trash)
+  rm [-f] [-v] N                                                              -> agent stop
   cp N:PATH DEST, image inspect, inspect, ps, version
 --memory / --cpus are recorded but not enforced (no per-container cgroup under unprivileged Enroot).
-Config: $CAPSHIM_CONF (JSON: images {tag: {image, id, config, tags, size, architecture}}, agent_dir, netns).
-Agent:  $CAPSHIM_AGENT (default capagent.py; capagent2.py adds the copy-on-write root filesystem, CAP_ROOTFS=overlay).
+Config: $CAPSHIM_CONF (JSON: images {tag: {image, id, config, tags, size, architecture}}, agent_dir, netns, runtime).
+Agent:  $CAPSHIM_AGENT in agent_dir (default capagent2.py).
 Node:   $ARMGP_BASE (ctl dirs, pool, images), $ENROOT_DATA_PATH.  State: $ARMGP_SHIM_STATE (one JSON per container).
 run:    waits up to $CAPSHIM_RUN_TIMEOUT s (default 180) for the desktop to start; on that limit, or on SIGTERM/SIGINT,
         it stops the agent, so a desktop nobody waits for any more does not come up later.
+cp:     the container's tar stream is untrusted (the model runs commands in the desktop), so it is unpacked with
+        tarfile's "data" filter: no absolute or `..` paths, no links out of the destination, no device files.
 """
-import fcntl, hashlib, json, os, re, signal, subprocess, sys, time, uuid
+import fcntl, hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time, uuid
 
 CONF = json.load(open(os.environ['CAPSHIM_CONF']))
 BASE = os.environ['ARMGP_BASE']
@@ -56,7 +71,7 @@ def claim_slot(ctl):
             try:
                 owner = open(p).read().strip()
             except OSError:
-                owner = None
+                owner = None             # never claimed: the slot is free
             if owner and os.path.isdir(owner):
                 continue
             with open(p, 'w') as f:
@@ -116,7 +131,7 @@ def cmd_run(a):
     json.dump(spec, open(sp, 'w'), indent=1)
     outp = os.path.join(ctl, 'agent.out')
     t0 = time.time()
-    p = subprocess.Popen([HOSTPY, '-I', os.path.join(AGENT_DIR, os.environ.get('CAPSHIM_AGENT', 'capagent.py')), 'run', sp], stdin=subprocess.DEVNULL,
+    p = subprocess.Popen([HOSTPY, '-I', os.path.join(AGENT_DIR, os.environ.get('CAPSHIM_AGENT', 'capagent2.py')), 'run', sp], stdin=subprocess.DEVNULL,
                          stdout=open(outp, 'ab'), stderr=subprocess.STDOUT, start_new_session=True)
 
     def stopped(signum, _frame):
@@ -125,7 +140,7 @@ def cmd_run(a):
         try:
             os.kill(p.pid, signal.SIGTERM)       # the agent stops whatever it started
         except ProcessLookupError:
-            pass
+            pass                                 # the agent already exited: nothing to stop
         err('docker run %s stopped by signal %d (capshim, %.1fs)' % (name, signum, time.time() - t0), 125)
 
     signal.signal(signal.SIGTERM, stopped)
@@ -136,7 +151,7 @@ def cmd_run(a):
         try:
             out = open(outp).read()
         except OSError:
-            out = ''
+            out = ''                     # the agent has not created its output yet: keep waiting
         if 'STARTED' in out or 'FAILED' in out or p.poll() is not None:
             break
         time.sleep(0.1)
@@ -149,7 +164,7 @@ def cmd_run(a):
     try:
         os.kill(p.pid, signal.SIGTERM)       # the agent stops whatever it started
     except ProcessLookupError:
-        pass
+        pass                                 # the agent already exited: nothing to stop
     err('docker run %s failed (capshim, %.1fs): %s' % (name, time.time() - t0, (out.strip() or 'no start within %ds' % timeout)[-400:]), 125)
 
 
@@ -178,15 +193,15 @@ def cmd_rm(a):
             continue
         try:
             subprocess.run(RELAY + [st['sock'], '--stop'], stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired:    # the agent did not answer the stop in time: signal it instead
             try:
                 os.kill(st['agent_pid'], signal.SIGTERM)
             except ProcessLookupError:
-                pass
+                pass                     # the agent already exited: nothing to stop
         try:
             os.unlink(os.path.join(STATE, name + '.json'))
         except OSError:
-            pass
+            pass                         # already removed (a concurrent `docker rm`): the container is gone either way
         print(name)
     return 0
 
@@ -259,7 +274,7 @@ def cmd_ps(a):
         try:
             st = json.load(open(os.path.join(STATE, f)))
         except (OSError, ValueError):
-            continue
+            continue                     # removed or half-written by a concurrent run/rm: not a listed container
         if rx and not any(re.search(r, st['name']) for r in rx):
             continue
         if fmt:
@@ -272,7 +287,9 @@ def cmd_ps(a):
 
 def cmd_cp(a):
     """`docker cp NAME:PATH DEST` (container -> host only), through `tar` in the container."""
-    import io, shutil, tarfile, tempfile
+    if not hasattr(tarfile, 'data_filter'):
+        err('capshim: docker cp needs a Python whose tarfile has extraction filters (PEP 706), not %s'
+            % sys.version.split()[0])
     src, dest = [x for x in a if not x.startswith('-')][:2]
     name, _, path = src.partition(':')
     st = state_of(name)
@@ -283,8 +300,11 @@ def cmd_cp(a):
     if r.returncode != 0:
         err('Error response from daemon: Could not find the file %s in container %s' % (path, name))
     with tempfile.TemporaryDirectory(dir=STATE) as tmp:
-        with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tf:
-            tf.extractall(tmp)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tf:
+                tf.extractall(tmp, filter='data')
+        except tarfile.TarError as e:    # a member outside the extraction dir, a device file, or a corrupt stream
+            err('Error response from daemon: refusing to copy %s from container %s: %s' % (path, name, e))
         got = os.path.join(tmp, b)
         target = os.path.join(dest, b) if os.path.isdir(dest) else dest
         if os.path.isdir(got) and not os.path.islink(got):

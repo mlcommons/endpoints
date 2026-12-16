@@ -19,7 +19,7 @@
 usage: capool.py BASE --image NAME [--image NAME ...] [--target K] [--par M] [--trash-par T] --stop FILE
 Keeps K ready rootfs per image in $ENROOT_DATA_PATH (`enroot create` of BASE/images/NAME.sqsh, then armgp_unpriv_patch.py,
 then BASE/pool/NAME.patch.sh if present), creating up to M at once; the target can be changed while running by writing a
-number to BASE/pool/NAME/TARGET. Rootfs that capagent.py moved aside ($ENROOT_DATA_PATH/.trash.*) are deleted with up to
+number to BASE/pool/NAME/TARGET. Rootfs that capagent2.py moved aside ($ENROOT_DATA_PATH/.trash.*) are deleted with up to
 T `rm -rf` at once (nice 19, idle I/O class). Events: $CAP_J (else BASE)/pool_events.jsonl; a status line every 10 s on stdout.
 """
 import argparse, json, os, shutil, subprocess, sys, threading, time, uuid
@@ -47,7 +47,7 @@ def target(img):
     try:
         return int(open(os.path.join(BASE, 'pool', img, 'TARGET')).read().strip())
     except (OSError, ValueError):
-        return a.target
+        return a.target                    # no (valid) per-image TARGET file: the command-line target
 
 
 def create(img):

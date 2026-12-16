@@ -80,8 +80,8 @@ def restore_etc(ctl):
             if not os.path.lexists(ref) and not os.path.ismount(cur):
                 try:
                     os.unlink(cur); removed.append(cur)
-                except OSError:
-                    pass
+                except OSError as e:
+                    log(ctl, 'remove failed %s: %s' % (cur, e))
     for d, dirs, files in os.walk(pr):
         rel = os.path.relpath(d, pr)
         for f in files + [x for x in dirs if os.path.islink(os.path.join(d, x))]:

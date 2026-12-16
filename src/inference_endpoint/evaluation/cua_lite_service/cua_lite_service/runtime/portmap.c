@@ -110,24 +110,27 @@ static socklen_t remap(const struct sockaddr *addr, socklen_t len, struct sockad
     return 0;
 }
 
-static void unmap(struct sockaddr *addr, socklen_t *len) {
+/* Map addr back to the standard port / abstract name in place. cap is the caller's buffer size (*len before the call):
+ * when the kernel truncated the address, *len is the full length, so only the first min(cap, *len) bytes are there. */
+static void unmap(struct sockaddr *addr, socklen_t cap, socklen_t *len) {
     if (!addr || !len || slot() < 0) return;
+    size_t have = *len < cap ? *len : cap;
+    if (have < sizeof addr->sa_family) return;
     if (addr->sa_family == AF_UNIX) {
         struct sockaddr_un *u = (struct sockaddr_un *)addr;
         size_t off = offsetof(struct sockaddr_un, sun_path);
         char pre[16];
         int pn = snprintf(pre, sizeof pre, "lite%d", slot());
-        if (*len > off + 1 + (size_t)pn && u->sun_path[0] == '\0' && memcmp(u->sun_path + 1, pre, (size_t)pn) == 0) {
-            size_t n = *len - off - 1 - (size_t)pn;
-            memmove(u->sun_path + 1, u->sun_path + 1 + pn, n);
-            *len = (socklen_t)(off + 1 + n);
+        if (have > off + 1 + (size_t)pn && u->sun_path[0] == '\0' && memcmp(u->sun_path + 1, pre, (size_t)pn) == 0) {
+            memmove(u->sun_path + 1, u->sun_path + 1 + pn, have - off - 1 - (size_t)pn);
+            *len -= (socklen_t)pn;     /* the full unmapped length, as the kernel reports a truncated one */
         }
         return;
     }
-    if (addr->sa_family == AF_INET && *len >= sizeof(struct sockaddr_in)) {
+    if (addr->sa_family == AF_INET && have >= offsetof(struct sockaddr_in, sin_port) + sizeof(in_port_t)) {
         int p = rev(ntohs(((struct sockaddr_in *)addr)->sin_port));
         if (p >= 0) ((struct sockaddr_in *)addr)->sin_port = htons((unsigned short)p);
-    } else if (addr->sa_family == AF_INET6 && *len >= sizeof(struct sockaddr_in6)) {
+    } else if (addr->sa_family == AF_INET6 && have >= offsetof(struct sockaddr_in6, sin6_port) + sizeof(in_port_t)) {
         int p = rev(ntohs(((struct sockaddr_in6 *)addr)->sin6_port));
         if (p >= 0) ((struct sockaddr_in6 *)addr)->sin6_port = htons((unsigned short)p);
     }
@@ -152,16 +155,18 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len) {
 int getsockname(int fd, struct sockaddr *addr, socklen_t *len) {
     static int (*real)(int, struct sockaddr *, socklen_t *);
     if (!real) real = (int (*)(int, struct sockaddr *, socklen_t *))dlsym(RTLD_NEXT, "getsockname");
+    socklen_t cap = len ? *len : 0;
     int rc = real(fd, addr, len);
-    if (rc == 0) unmap(addr, len);
+    if (rc == 0) unmap(addr, cap, len);
     return rc;
 }
 
 int getpeername(int fd, struct sockaddr *addr, socklen_t *len) {
     static int (*real)(int, struct sockaddr *, socklen_t *);
     if (!real) real = (int (*)(int, struct sockaddr *, socklen_t *))dlsym(RTLD_NEXT, "getpeername");
+    socklen_t cap = len ? *len : 0;
     int rc = real(fd, addr, len);
-    if (rc == 0) unmap(addr, len);
+    if (rc == 0) unmap(addr, cap, len);
     return rc;
 }
 
