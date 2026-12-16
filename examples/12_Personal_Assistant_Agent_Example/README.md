@@ -47,7 +47,7 @@ same set as `lite/gym/envs/lite/osworld/data/eval_216.prompt_data.parquet`.
 
   - **`pyxis`**, chosen when the service runs inside a Slurm job whose `srun`
     has the pyxis plugin: each desktop is an `srun --container-image` step of
-    that job. The node needs `srun`, `unsquashfs` and `nsenter`.
+    that job.[^pyxis-gpus] The node needs `srun`, `unsquashfs` and `nsenter`.
   - **`enroot`**, chosen everywhere else, with or without Slurm: each desktop is
     `enroot start`ed on the host. The node needs `enroot`, `nsenter`,
     `mksquashfs` and `slirp4netns` (or its static release binary, see below),
@@ -596,3 +596,12 @@ Results land in `REPORT_DIR`:
 
 A pass of the 216 tasks at 100 steps with the default 16 desktops normally takes
 around 40 to 60 minutes.
+
+[^pyxis-gpus]:
+    If vLLM runs as another step of the same Slurm job, start it before the
+    desktops and wait until its step is running. On many Slurm setups a step
+    that requests no GRES gets all of the job's GPUs that no other step holds,
+    so a desktop step still running when vLLM starts, for example from an
+    earlier check, leaves vLLM fewer GPUs than its tensor parallel size and it
+    exits at startup ("World size ... is larger than the number of available
+    GPUs").
