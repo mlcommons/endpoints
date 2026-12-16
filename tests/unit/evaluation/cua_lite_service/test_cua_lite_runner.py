@@ -24,6 +24,7 @@ from inference_endpoint.evaluation.cua_lite_service.cua_lite_service import (
 )
 from inference_endpoint.evaluation.cua_lite_service.cua_lite_service import (
     cua_lite,
+    image_digest,
     pins,
 )
 from inference_endpoint.evaluation.cua_lite_service.cua_lite_service.config import (
@@ -53,6 +54,17 @@ MORE_APPS = ["libreoffice_calc", "vlc"]
 EXCLUDED = {"osworld_multi_apps_2c1ebcd7": "upstream_generated_eval_bug"}
 API_KEY = "endpoint-secret"
 IMAGE_ID = "sha256:fake-image-id"
+# A fake squashfs is b"<file tree>|<import>": its rootfs digest covers the tree
+# only, so two imports of one tree differ in sha256 but not in rootfs digest.
+SQUASHFS = b"desktop|import 1"
+
+
+def _fake_squashfs_digest(image_sqsh, scratch_dir):
+    tree = image_sqsh.read_bytes().split(b"|")[0]
+    return "rootfs-v1:" + hashlib.sha256(tree).hexdigest()
+
+
+ROOTFS_DIGEST = "rootfs-v1:" + hashlib.sha256(b"desktop").hexdigest()
 
 # scripts/rollout.py: one summary.json per task of --prompt-data (reward 1 for
 # calc tasks, 0 otherwise); FAKE_* variables make it record, fail or block.
@@ -176,14 +188,15 @@ def lite_cfg(tmp_path, monkeypatch):
     hf_home.mkdir()
 
     image = tmp_path / "lite.osworld.sqsh"
-    image.write_bytes(b"squashfs")
+    image.write_bytes(SQUASHFS)
     image_json = tmp_path / "lite.osworld.json"
     image_json.write_text(json.dumps([{"Id": IMAGE_ID}]))
     monkeypatch.setitem(
         pins.IMAGES,
         cua_lite.host_platform(),
-        pins.ImagePin(docker_image_id=IMAGE_ID),
+        pins.ImagePin(docker_image_id=IMAGE_ID, rootfs_digest=ROOTFS_DIGEST),
     )
+    monkeypatch.setattr(image_digest, "squashfs_digest", _fake_squashfs_digest)
     work_root = tmp_path / "work"
     work_root.mkdir()
     cfg = CuaLiteConfig(
@@ -234,7 +247,7 @@ class TestRunnerChecks:
         runner = _runner(cfg, commit)
         assert runner.commit == commit
         assert runner.tasks == {t: None for t in TASKS + MORE_TASKS} | EXCLUDED
-        assert runner.image_sha256 == hashlib.sha256(b"squashfs").hexdigest()
+        assert runner.image_sha256 == hashlib.sha256(SQUASHFS).hexdigest()
         assert runner.runtime_env == {}
 
     def test_refuses_a_checkout_off_the_pin(self, lite_cfg):
@@ -257,9 +270,43 @@ class TestRunnerChecks:
     def test_accepts_another_import_of_the_image_and_records_it(self, lite_cfg):
         # Each `enroot import` of the pinned image has other bytes (import times).
         cfg, commit = lite_cfg
-        cfg.image_sqsh.write_bytes(b"another import")
+        cfg.image_sqsh.write_bytes(b"desktop|import 2")
         runner = _runner(cfg, commit)
-        assert runner.image_sha256 == hashlib.sha256(b"another import").hexdigest()
+        assert runner.image_sha256 == hashlib.sha256(b"desktop|import 2").hexdigest()
+
+    def test_refuses_another_file_tree(self, lite_cfg):
+        cfg, commit = lite_cfg
+        cfg.image_sqsh.write_bytes(b"modified desktop|import 1")
+        with pytest.raises(RunnerError, match="has rootfs digest rootfs-v1:"):
+            _runner(cfg, commit)
+
+    def test_rootfs_digest_is_cached_by_squashfs_sha256(self, lite_cfg, monkeypatch):
+        cfg, commit = lite_cfg
+        calls = []
+
+        def counting(image_sqsh, scratch_dir):
+            calls.append(scratch_dir)
+            return _fake_squashfs_digest(image_sqsh, scratch_dir)
+
+        monkeypatch.setattr(image_digest, "squashfs_digest", counting)
+        _runner(cfg, commit)
+        _runner(cfg, commit)
+        assert calls == [cfg.work_root]
+        cfg.image_sqsh.write_bytes(b"desktop|import 2")
+        _runner(cfg, commit)
+        assert len(calls) == 2
+        cache = json.loads((cfg.work_root / cua_lite.IMAGE_DIGEST_CACHE).read_text())
+        assert set(cache.values()) == {ROOTFS_DIGEST}
+
+    def test_refuses_an_image_without_a_rootfs_pin(self, lite_cfg, monkeypatch):
+        cfg, commit = lite_cfg
+        monkeypatch.setitem(
+            pins.IMAGES,
+            cua_lite.host_platform(),
+            pins.ImagePin(docker_image_id=IMAGE_ID, rootfs_digest=None),
+        )
+        with pytest.raises(RunnerError, match="no rootfs digest"):
+            _runner(cfg, commit)
 
     def test_refuses_another_docker_image_id(self, lite_cfg):
         cfg, commit = lite_cfg

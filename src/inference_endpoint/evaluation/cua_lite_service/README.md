@@ -73,13 +73,13 @@ does not work in them; a task that needs it (`osworld_os_5812b315`; not in
 
 ## What it needs on the node
 
-| Flag             | What                                                                                                                                                     |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--cua-lite-dir` | A CUA-Lite checkout at `pins.CUA_LITE_COMMIT` with its `.venv` and its provisioned `lite.osworld` env (below). Tracked files must be unmodified.         |
-| `--image-sqsh`   | The `lite.osworld` desktop image as an Enroot squashfs, on local disk ([`docker/README.md`](docker/README.md)); its sha256 goes into each run's records. |
-| `--image-json`   | Its `docker image inspect` record: [`docker/images/`](docker/images/)`osworld_<x86\|arm64>.image.json`.                                                  |
-| `--hf-home`      | An `HF_HOME` for the rollouts (read offline; `lite.osworld` keeps its task assets in the checkout).                                                      |
-| `--work-root`    | A node-local directory for the desktops' runtime.                                                                                                        |
+| Flag             | What                                                                                                                                                                                                         |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--cua-lite-dir` | A CUA-Lite checkout at `pins.CUA_LITE_COMMIT` with its `.venv` and its provisioned `lite.osworld` env (below). Tracked files must be unmodified.                                                             |
+| `--image-sqsh`   | The `lite.osworld` desktop image as an Enroot squashfs, on local disk ([`docker/README.md`](docker/README.md)); its rootfs digest must be the one in `pins.py`, and its sha256 goes into each run's records. |
+| `--image-json`   | Its `docker image inspect` record: [`docker/images/`](docker/images/)`osworld_<x86\|arm64>.image.json`.                                                                                                      |
+| `--hf-home`      | An `HF_HOME` for the rollouts (read offline; `lite.osworld` keeps its task assets in the checkout).                                                                                                          |
+| `--work-root`    | A node-local directory for the desktops' runtime.                                                                                                                                                            |
 
 Optional: a Hugging Face token for OSWorld's task files. Graders and task setup
 download them from Hugging Face, anonymously unless a token is given, and with
@@ -144,10 +144,13 @@ filesystem (not a small home directory), for example `UV_CACHE_DIR`,
 `XDG_CACHE_HOME` and `TMPDIR` under the work directory:
 
 ```bash
-# The pinned commit has the minimax_m3 agent and the 216-task split
-git clone -b minimax-m3.1-osworld https://github.com/CentML/cua-lite
+# The commit pins.CUA_LITE_COMMIT, with the minimax_m3 agent and the 216-task
+# split (fetched by its sha, so a moved branch does not change it)
+CUA_LITE_COMMIT=<pins.CUA_LITE_COMMIT>
+git clone https://github.com/CentML/cua-lite
 cd cua-lite
-git checkout <pins.CUA_LITE_COMMIT>
+git fetch origin "$CUA_LITE_COMMIT"
+git checkout "$CUA_LITE_COMMIT"
 
 # .venv with Python 3.12 (no torch or sglang)
 uv sync --extra gym --extra data

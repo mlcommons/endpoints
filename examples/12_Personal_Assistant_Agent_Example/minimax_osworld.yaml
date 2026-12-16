@@ -9,6 +9,8 @@
 #                    every request is sent verbatim, in recorded order per
 #                    session, after its recorded think time; the model
 #                    answers until EOS, up to max_new_tokens below
+#   PERF_DATASET_SHA256  sha256 of PERF_DATASET [that of the dataset built as
+#                    in README.md; a development subset passes its own]
 #   CONCURRENCY      concurrently replayed sessions [32]
 #   NUM_TRAJECTORIES sessions started; a whole multiple of 477 [477, one pass]
 #   ENABLE_SALT      salt each session's system prompt [true; false only for the
@@ -51,6 +53,8 @@ datasets:
   - name: h_cua_perf
     type: performance
     path: "${PERF_DATASET:-}"
+    # The benchmark refuses a file with another sha256.
+    sha256: "${PERF_DATASET_SHA256:-da274a8389fd634b18114779c537b8cf284504ab7f55c9bab26fcc7a7c99ade6}"
     # Inline accuracy, scored after the run from events.jsonl: the first tool
     # call of each reply against the recorded reply's (README, inline accuracy).
     accuracy_config:

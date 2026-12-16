@@ -94,10 +94,11 @@ grep ' slirp4netns-x86_64$' SHA256SUMS | sha256sum -c -
 mv slirp4netns-x86_64 slirp4netns
 chmod +x slirp4netns
 
-# This checkout and its venv
+# This repository at the release tag you submit with, and its venv
+ENDPOINTS_TAG=<release tag>
 ENDPOINTS_DIR=$WORK_DIR/endpoints
 SERVICE_DIR=$ENDPOINTS_DIR/src/inference_endpoint/evaluation/cua_lite_service
-git clone -b feat/cua-lite-osworld-eval https://github.com/CentML/mlperf-endpoints "$ENDPOINTS_DIR"
+git clone --branch "$ENDPOINTS_TAG" https://github.com/mlcommons/endpoints "$ENDPOINTS_DIR"
 python3.12 -m venv "$ENDPOINTS_DIR/.venv"
 "$ENDPOINTS_DIR/.venv/bin/pip" install -e "$ENDPOINTS_DIR"
 
@@ -108,8 +109,9 @@ uv sync --frozen
 # CUA-Lite at the commit the service pins, with the lite.osworld env provisioned
 # (x86_64; for aarch64 see the service README, "Node setup")
 CUA_LITE_COMMIT=$(sed -n 's/^CUA_LITE_COMMIT = "\(.*\)"/\1/p' "$SERVICE_DIR/cua_lite_service/pins.py")
-git clone -b minimax-m3.1-osworld https://github.com/CentML/cua-lite "$WORK_DIR/cua-lite"
+git clone https://github.com/CentML/cua-lite "$WORK_DIR/cua-lite"
 cd "$WORK_DIR/cua-lite"
+git fetch origin "$CUA_LITE_COMMIT"
 git checkout "$CUA_LITE_COMMIT"
 uv sync --extra gym --extra data
 uv run --no-sync bash lite/gym/envs/lite/osworld/scripts/install.sh provision
@@ -130,9 +132,12 @@ How the image is checked:
 
 - The service checks the image record (`--image-json`, from `docker/images/`)
   against the Docker image id in `pins.py`.
-- The squashfs file itself is not pinned. `enroot import` stamps the import time
-  on the entries it writes, so every import has other bytes, with the same
-  files. The service records the squashfs's sha256 in each run's records.
+- It checks the squashfs's content against the rootfs digest in `pins.py`: a
+  sha256 over the unpacked file tree (paths, permission bits, file contents,
+  link targets), without the timestamps and the few files that `enroot import`
+  writes. The squashfs's own sha256 is not pinned: `enroot import` stamps the
+  import time on the entries it writes, so every import has other bytes, with
+  the same files. The service records it in each run's records.
 - CUA-Lite refuses an image whose `lite.src_hash` label differs from the
   env-source hash of the pinned CUA-Lite checkout.
 
@@ -157,24 +162,33 @@ is replayed as is (`messages` unchanged, one client turn per record), not
 rebuilt from a conversation.
 
 > **Do not modify the performance dataset.** Every submitter builds it with the
-> three steps below, exactly as written: the same download, the dataset's
-> `trace_processor.py` with `--n-screenshots 3`, and `convert_h_cua_perf.py` as
-> it is in this repository, with no other options. That way every submission
-> replays the same 18,224 requests. Do not edit `convert_h_cua_perf.py`, filter
-> or reorder the trace, or pass `--max-sessions`, `--session-ids` or
-> `--ignore-eos` for a submission. Those options are for development checks only
-> (the payload check below). A dataset built any other way is a different
-> benchmark, and its results are not comparable. Changes to the dataset go
-> through the benchmark's maintainers.
+> steps below, exactly as written: the same download (the dataset at a pinned
+> revision), the dataset's `trace_processor.py` with `--n-screenshots 3`, and
+> `convert_h_cua_perf.py` as it is in this repository, with no other options.
+> That way every submission replays the same 18,224 requests: the result has the
+> sha256 in `minimax_osworld.yaml` (`sha256` of the `h_cua_perf` dataset), and
+> the benchmark refuses to load a file with another one. Do not edit
+> `convert_h_cua_perf.py`, filter or reorder the trace, or pass
+> `--max-sessions`, `--session-ids` or `--ignore-eos` for a submission. Those
+> options are for development checks only (the payload check below). A dataset
+> built any other way is a different benchmark, and its results are not
+> comparable. Changes to the dataset go through the benchmark's maintainers.
 
 ```bash
 mkdir -p "$WORK_DIR/perf"
 cd "$WORK_DIR/perf"
 
-# 1. Download the dataset (2.5 GB). Compare the sha256 with the one in
-#    h_cua_perf/h_cua.meta.json.
-hf download Hcompany/h_cua_perf --repo-type dataset --local-dir h_cua_perf
-sha256sum h_cua_perf/h_cua.jsonl.zst
+# 1. Download the dataset (2.5 GB) at its pinned revision
+H_CUA_PERF_REVISION=c13201944c7b9769e86357adcfd9bc8d991d46de
+hf download Hcompany/h_cua_perf \
+  --repo-type dataset \
+  --revision "$H_CUA_PERF_REVISION" \
+  --local-dir h_cua_perf
+
+# Check the trace and the dataset's tool (step 2 runs it) against their sha256
+# at that revision. Stop here if the check fails.
+echo "ae7b9ae1feea442751df57f83af4cae9494a13d4da2be20a0e870d06cd19d521  h_cua_perf/h_cua.jsonl.zst" | sha256sum -c -
+echo "84a12096eeaca40d84485c7c0ef2e38db79fac67e3b9d84febc549b40ad90d90  h_cua_perf/trace_processor.py" | sha256sum -c -
 
 # 2. Keep the 3 latest screenshots in each request, with the dataset's own tool
 #    (the recorded requests keep 1; older ones are placeholders).
@@ -188,6 +202,10 @@ uv run --no-project --with tyro --with zstandard --with pydantic \
 python3 "$ENDPOINTS_DIR/examples/12_Personal_Assistant_Agent_Example/convert_h_cua_perf.py" \
   --input h_cua.win3.trace.jsonl.zst \
   --output h_cua_perf.win3.endpoints.jsonl
+
+# 4. Check the result (18.4 GB) against the sha256 in minimax_osworld.yaml,
+#    which the benchmark checks again when it loads the file
+echo "da274a8389fd634b18114779c537b8cf284504ab7f55c9bab26fcc7a7c99ade6  h_cua_perf.win3.endpoints.jsonl" | sha256sum -c -
 ```
 
 | Trace field         | Converted row                              |
@@ -206,7 +224,8 @@ the agent that recorded the trace, so a cap at the recorded length would cut
 many replies off before their tool call. For development checks only, not for a
 submission: `--max-sessions N` or `--session-ids ...` converts a subset for a
 shorter run, and `--ignore-eos` makes the server generate exactly the recorded
-length instead.
+length instead. Such a file is not the pinned dataset: pass its own sha256 in
+`PERF_DATASET_SHA256`, as the payload check below does.
 
 **Payload check (optional).** To confirm the client sends exactly what was
 recorded, replay a small subset against a stub server that logs every request,
@@ -240,8 +259,10 @@ python3 "$EXAMPLE_DIR/recording_echo_server.py" \
   --port 12345 \
   --out check.captured.jsonl &
 
-# Replay the subset against the stub, with salting off
+# Replay the subset against the stub, with salting off. The subset is not the
+# pinned dataset, so it passes its own sha256.
 PERF_DATASET=$WORK_DIR/perf/check.endpoints.jsonl \
+PERF_DATASET_SHA256=$(sha256sum check.endpoints.jsonl | cut -d ' ' -f 1) \
 ENDPOINT_URL=http://127.0.0.1:12345 \
 TOKENIZER=$ENDPOINTS_DIR/tests/assets/tokenizers/char_chat \
 REPORT_DIR=$WORK_DIR/perf/check \

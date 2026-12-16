@@ -18,6 +18,7 @@
 TODO: Very simple factory for now. Will be expanded to support multiple formats and datasets.
 """
 
+import hashlib
 import logging
 from pathlib import Path
 
@@ -66,6 +67,10 @@ class DataLoaderFactory:
             preset = parts[1]
 
         if name in Dataset.PREDEFINED:
+            if config.sha256 is not None:
+                raise ValueError(
+                    f"Dataset {name} is predefined; sha256 applies only to a dataset file"
+                )
             ds_cls = Dataset.PREDEFINED[name]
             preset_transforms = None
 
@@ -120,6 +125,8 @@ class DataLoaderFactory:
             transforms.append(MakeAdapterCompatible())
 
         assert dataset_path is not None
+        if config.sha256 is not None:
+            verify_sha256(Path(dataset_path), config.sha256)
         dataloader = Dataset.load_from_file(
             Path(dataset_path),
             transforms=transforms,
@@ -128,3 +135,17 @@ class DataLoaderFactory:
             num_repeats=num_repeats,
         )
         return dataloader
+
+
+def verify_sha256(path: Path, expected: str) -> None:
+    """Refuse a dataset file whose sha256 is not ``expected`` (lowercase hex)."""
+    if not path.is_file():
+        raise ValueError(
+            f"{path}: a sha256 is configured, so the dataset must be a file"
+        )
+    with path.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    if digest != expected:
+        raise ValueError(
+            f"{path} has sha256 {digest}; the dataset config expects {expected}"
+        )

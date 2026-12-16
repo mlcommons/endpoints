@@ -10,7 +10,7 @@
 #           mksquashfs, slirp4netns).
 #
 # usage: prepare_node.sh IMAGE_SQSH IMAGE_JSON WORK_ROOT
-#   IMAGE_SQSH  the lite.osworld desktop image as an Enroot squashfs (pinned by sha256 in pins.py)
+#   IMAGE_SQSH  the lite.osworld desktop image as an Enroot squashfs (the service checks its rootfs digest against pins.py)
 #   IMAGE_JSON  its `docker image inspect` record (Config: Env, Cmd, Labels incl. lite.src_hash)
 #   WORK_ROOT   node-local directory (fast disk); everything below it belongs to this service
 #

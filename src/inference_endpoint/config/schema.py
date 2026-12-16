@@ -456,6 +456,11 @@ class Dataset(BaseModel):
         str | None, cyclopts.Parameter(alias="--dataset", help="Dataset file path")
     ] = None
     format: str | None = Field(None, description="Dataset format (auto-detected)")
+    sha256: str | None = Field(
+        None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="Expected sha256 of the dataset file (lowercase hex); loading refuses a file with another hash",
+    )
     samples: int | None = Field(None, gt=0, description="Number of samples to use")
     eval_method: EvalMethod | None = Field(
         None, description="Accuracy evaluation method"

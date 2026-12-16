@@ -36,7 +36,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from . import pins
+from . import image_digest, pins
 from .config import CuaLiteConfig
 from .preflight import sha256_file
 from .process import RunnerError
@@ -120,17 +120,60 @@ def verify_checkout(cfg: CuaLiteConfig, pinned_commit: str) -> str:
     return head
 
 
+#: Rootfs digests already computed on this node, by the squashfs's sha256
+#: (under ``work_root``): unpacking the image for its digest takes far longer
+#: than hashing the squashfs.
+IMAGE_DIGEST_CACHE = "image_digests.json"
+
+
+def _rootfs_digest(cfg: CuaLiteConfig, sqsh_sha256: str) -> str:
+    """The squashfs's rootfs digest (``image_digest``), cached under its sha256."""
+    cache_path = cfg.work_root / IMAGE_DIGEST_CACHE
+    try:
+        cache = json.loads(cache_path.read_text())
+    except (OSError, ValueError):
+        # No cache yet, or an unreadable one: compute the digest and rewrite it.
+        cache = {}
+    key = f"{image_digest.DIGEST_VERSION}:{sqsh_sha256}"
+    if key not in cache:
+        try:
+            cache[key] = image_digest.squashfs_digest(cfg.image_sqsh, cfg.work_root)
+        except (OSError, RuntimeError) as exc:
+            raise RunnerError(
+                f"cannot compute the rootfs digest of {cfg.image_sqsh}: {exc}"
+            ) from exc
+        cfg.work_root.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(cache, indent=1))
+    return cache[key]
+
+
 def verify_image(cfg: CuaLiteConfig, machine: str) -> str:
-    """Refuse an image record that is not the pinned docker image; return the
-    squashfs's sha256 for the run's records (the squashfs is not pinned, see
-    ``pins.ImagePin``)."""
-    digest = sha256_file(cfg.image_sqsh)
+    """Refuse an image that is not the pinned one; return the squashfs's sha256 for the run's records.
+
+    The image record (``--image-json``) must carry the pinned docker image id and
+    the squashfs (``--image-sqsh``) the pinned rootfs digest, which every
+    ``enroot import`` of that image has (``image_digest``). The squashfs's own
+    sha256 differs from import to import, so it is recorded, not pinned.
+    """
+    pin = pins.IMAGES[machine]
     record = json.loads(cfg.image_json.read_text())
     record = record[0] if isinstance(record, list) else record
-    if record.get("Id") != pins.IMAGES[machine].docker_image_id:
+    if record.get("Id") != pin.docker_image_id:
         raise RunnerError(
             f"{cfg.image_json} describes image {record.get('Id')}; the pin for "
-            f"{machine} is {pins.IMAGES[machine].docker_image_id}"
+            f"{machine} is {pin.docker_image_id}"
+        )
+    if pin.rootfs_digest is None:
+        raise RunnerError(
+            f"pins.py has no rootfs digest for {machine}: compute it from the pinned "
+            f"image with `python -m cua_lite_service.image_digest {cfg.image_sqsh}`"
+        )
+    digest = sha256_file(cfg.image_sqsh)
+    rootfs = _rootfs_digest(cfg, digest)
+    if rootfs != pin.rootfs_digest:
+        raise RunnerError(
+            f"{cfg.image_sqsh} has rootfs digest {rootfs}; the pin for {machine} is "
+            f"{pin.rootfs_digest} (another image, or a modified one)"
         )
     return digest
 

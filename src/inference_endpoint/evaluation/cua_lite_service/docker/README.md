@@ -1,22 +1,50 @@
 # OSWorld desktop image
 
 The service runs CUA-Lite's `lite.osworld` desktop image as an Enroot squashfs,
-one per CPU architecture, pinned by docker image id in
-[`../cua_lite_service/pins.py`](../cua_lite_service/pins.py). The squashfs file
-is not pinned: `enroot import` stamps the import time on the entries it writes,
-so each import of the same image has other bytes; the service records the
-squashfs's sha256 in every run's records. Both images carry CUA-Lite's
-env-source hash of `lite.osworld` as their `lite.src_hash` label
+one per CPU architecture, pinned in
+[`../cua_lite_service/pins.py`](../cua_lite_service/pins.py) by two values that
+the service checks at startup:
+
+- the docker image id, which the image record (`--image-json`, from
+  [`images/`](images/), the image's `docker image inspect` record) must carry;
+- the rootfs digest, a sha256 over the squashfs's unpacked file tree: every
+  directory, file and symlink with its permission bits, size, content and link
+  target, without timestamps, owners or the four files `enroot import` writes
+  from the image config (`/etc/rc`, `/etc/rc.local`, `/etc/fstab`,
+  `/etc/environment`;
+  [`../cua_lite_service/image_digest.py`](../cua_lite_service/image_digest.py)).
+
+The squashfs file's own sha256 is not pinned: `enroot import` stamps the import
+time on the entries it writes, and the bytes also depend on the enroot and
+squashfs-tools versions and on `ENROOT_SQUASH_OPTIONS`, so each import of the
+same image has other bytes. Each import has the same file tree, so the same
+rootfs digest. The service unpacks the squashfs under `--work-root` with
+`unsquashfs` (squashfs-tools) to compute it (from half a minute to a few
+minutes, by disk), caches it there by the squashfs's sha256, and records the
+squashfs's sha256 in every run's records. To compute a digest by hand:
+
+```bash
+SERVICE_DIR=<this repository>/src/inference_endpoint/evaluation/cua_lite_service
+IMAGE_SQSH=/shared/fs/cua-lite-images/images/osworld_x86.sqsh
+
+# Prints rootfs-v1:<sha256>; unpacks the image into a temporary directory under
+# the current directory (about 6 GB) and removes it after
+uv run --project "$SERVICE_DIR" python -m cua_lite_service.image_digest "$IMAGE_SQSH"
+```
+
+Both images carry CUA-Lite's env-source hash of `lite.osworld` as their
+`lite.src_hash` label
 (`9689cb5c6d55cf9c4d66e79eba41744ba90342d0da6226d70e18ee4f578e8988`), which the
 pinned CUA-Lite checkout reproduces: the pinned commit adds the MiniMax agent
 and the 216-task prompt-data file on top of CUA-Lite main `2af6926`, outside the
-files that hash covers. [`images/`](images/) holds each image's
-`docker image inspect` record (the service's `--image-json`).
+files that hash covers.
 
-| Arch      | Image                                                       | Docker image id      |
-| --------- | ----------------------------------------------------------- | -------------------- |
-| `x86_64`  | published: `ghcr.io/cua-lite/lite.osworld@sha256:2d51f…`    | `sha256:e183a3cece…` |
-| `aarch64` | built from CUA-Lite `2af6926` with the x86 image's packages | `sha256:6eb22820f2…` |
+| Arch      | Image                                                       | Docker image id      | Rootfs digest           |
+| --------- | ----------------------------------------------------------- | -------------------- | ----------------------- |
+| `x86_64`  | published: `ghcr.io/cua-lite/lite.osworld@sha256:2d51f…`    | `sha256:e183a3cece…` | `rootfs-v1:2a2e62e4a2…` |
+| `aarch64` | built from CUA-Lite `2af6926` with the x86 image's packages | `sha256:daaadca9f2…` | `rootfs-v1:faaa7c6ef2…` |
+
+The service refuses an image whose rootfs digest is not pinned yet.
 
 ## x86_64: import the published image
 
@@ -82,7 +110,8 @@ OUT=/shared/fs/cua-lite-images \
   without it Chrome does not start. The service adds it at node preparation
   (`runtime/prepare_node.sh`).
 - About 1.5 to 2 h of builds, most of it apt downloads; a rebuild gives the same
-  packages but a new image id and squashfs hash (timestamps), to pin anew.
+  packages but a new image id and rootfs digest (timestamps in files the build
+  writes), to pin anew.
 
 ## Node-side patches
 

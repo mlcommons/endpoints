@@ -24,6 +24,7 @@ datasets:  # Dataset configs
   type: performance  # Dataset purpose: performance or accuracy | options: performance, accuracy
   path: '<DATASET_PATH eg: tests/assets/datasets/dummy_1k.jsonl>'  # Dataset file path
   format: null  # Dataset format (auto-detected)
+  sha256: null  # Expected sha256 of the dataset file (lowercase hex); loading refuses a file with another hash
   samples: null  # Number of samples to use
   eval_method: null  # Accuracy evaluation method | options: exact_match, contains, judge
   parser:  # Column remapping: {prompt: <col>, system: <col>}
@@ -36,6 +37,7 @@ datasets:  # Dataset configs
   type: accuracy  # Dataset purpose: performance or accuracy | options: performance, accuracy
   path: '<DATASET_PATH eg: tests/assets/datasets/ds_samples.jsonl>'  # Dataset file path
   format: null  # Dataset format (auto-detected)
+  sha256: null  # Expected sha256 of the dataset file (lowercase hex); loading refuses a file with another hash
   samples: null  # Number of samples to use
   eval_method: exact_match  # Accuracy evaluation method | options: exact_match, contains, judge
   parser:  # Column remapping: {prompt: <col>, system: <col>}
