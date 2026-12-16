@@ -83,7 +83,7 @@ class FakeRunner:
         self.endpoint_checks: list[tuple[str, str | None]] = []
 
     def health(self):
-        return {"platform": self.platform, "cua_lite_commit": "abc"}
+        return {"platform": self.platform, "cua_lite_commit": "abc", "models": [MODEL]}
 
     def check_endpoint(self, endpoint_url, api_key):
         self.endpoint_checks.append((endpoint_url, api_key))

@@ -566,7 +566,10 @@ class SWEBenchScorer(Scorer, scorer_id="swe_bench_scorer"):
 
     @classmethod
     def preflight(
-        cls, extras: dict[str, Any], endpoint_config: EndpointConfig | None = None
+        cls,
+        extras: dict[str, Any],
+        endpoint_config: EndpointConfig | None = None,
+        model_params: ModelParams | None = None,
     ) -> None:
         """Check the SWE-bench service before the benchmark starts."""
         try:

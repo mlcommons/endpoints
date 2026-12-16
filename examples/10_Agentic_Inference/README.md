@@ -138,7 +138,9 @@ described below.
 When `agentic_inference.enable_salt: true`, the strategy adds a short
 deterministic `[salt: ...]` marker before the system prompt for the trajectory
 repeat and another after the system prompt for the conversation. Each salt is
-four hex characters. This restricts kv-cache reuse to:
+four hex characters. When the system message's content is a list of content
+parts, the markers go around its first text part. This restricts kv-cache reuse
+to:
 
 1. Fully allowed within a trajectory.
 2. System prompt allowed within same iteration of the dataset.

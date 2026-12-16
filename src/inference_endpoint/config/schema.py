@@ -551,10 +551,15 @@ class Dataset(BaseModel):
         scalar invalidity — a sparse nested override whose merged result
         passes default-validation will not raise (callers that need stricter
         nested validation should set ``base`` to an explicit instance).
+
+        The result keeps ``base``'s record of which fields the config set (plus
+        the overridden ones), so a consumer can tell a set value from a default.
         """
         if not self.generation_config_override:
             return base
-        merged = _deep_merge(base.model_dump(), self.generation_config_override)
+        merged = _deep_merge(
+            base.model_dump(exclude_unset=True), self.generation_config_override
+        )
         return ModelParams.model_validate(merged)
 
 

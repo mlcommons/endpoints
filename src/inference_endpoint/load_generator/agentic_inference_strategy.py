@@ -47,6 +47,34 @@ ActiveConversationState = tuple[str, ConversationTurns, int, int]
 ConversationInstance = tuple[str, str, ConversationTurns, int]
 
 
+def system_salt_target(messages: list[dict]) -> tuple[int, int | None] | None:
+    """Where salt goes in ``messages``: ``(message index, content part index)``.
+
+    The target is the first system message whose content is a string (part index
+    ``None``) or a list of content parts with a text part (the first one); ``None``
+    when there is no such message.
+
+    Example:
+        ``[{"role": "system", "content": [{"type": "text", "text": "Be brief"}]},
+        {"role": "user", "content": "hi"}]`` gives ``(0, 0)``.
+    """
+    for index, message in enumerate(messages):
+        if message.get("role") != "system":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            return index, None
+        if isinstance(content, list | tuple):
+            for part_index, part in enumerate(content):
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                ):
+                    return index, part_index
+    return None
+
+
 def expected_agentic_sample_count(
     dataset_metadata: ConversationMetadata,
     num_trajectories_to_issue: int | None,
@@ -460,26 +488,32 @@ class AgenticInferenceStrategy:
         repeat_id: int,
         conversation_id: str,
     ) -> list[dict]:
+        target = system_salt_target(messages)
+        if target is None:
+            raise InputValidationError(
+                "agentic_inference.enable_salt requires a system prompt with text "
+                f"for every conversation; conversation {conversation_id!r} has no "
+                "system prompt"
+            )
+        repeat_salt = hashlib.blake2b(
+            str(repeat_id).encode("utf-8"), digest_size=2
+        ).hexdigest()
+        conv_salt = hashlib.blake2b(
+            conversation_id.encode("utf-8"), digest_size=2
+        ).hexdigest()
+        prefix, suffix = f"[salt: {repeat_salt}]\n\n", f"\n\n[salt: {conv_salt}]"
+        index, part_index = target
         salted_messages = [dict(message) for message in messages]
-        for message in salted_messages:
-            if message.get("role") != "system":
-                continue
-            content = message.get("content")
-            if isinstance(content, str):
-                repeat_salt = hashlib.blake2b(
-                    str(repeat_id).encode("utf-8"), digest_size=2
-                ).hexdigest()
-                conv_salt = hashlib.blake2b(
-                    conversation_id.encode("utf-8"), digest_size=2
-                ).hexdigest()
-                message["content"] = (
-                    f"[salt: {repeat_salt}]\n\n{content}\n\n[salt: {conv_salt}]"
-                )
-                return salted_messages
-        raise InputValidationError(
-            "agentic_inference.enable_salt requires a system prompt for every "
-            f"conversation; conversation {conversation_id!r} has no system prompt"
-        )
+        message = salted_messages[index]
+        if part_index is None:
+            message["content"] = prefix + message["content"] + suffix
+        else:
+            parts = list(message["content"])
+            part = dict(parts[part_index])
+            part["text"] = prefix + part["text"] + suffix
+            parts[part_index] = part
+            message["content"] = parts
+        return salted_messages
 
     def _validate_salt_system_prompts(self) -> None:
         """Fail before issuing if salting cannot be applied to every turn."""
@@ -490,13 +524,11 @@ class AgenticInferenceStrategy:
                 messages = self._dataset_metadata.pre_built_messages_by_key.get(
                     (source_id, turn)
                 )
-                if not messages or not any(
-                    message.get("role") == "system" for message in messages
-                ):
+                if not messages or system_salt_target(messages) is None:
                     raise InputValidationError(
-                        "agentic_inference.enable_salt requires a system prompt for every "
-                        f"conversation; conversation {source_id!r} turn {turn} "
-                        "has no system prompt"
+                        "agentic_inference.enable_salt requires a system prompt with "
+                        f"text for every conversation; conversation {source_id!r} "
+                        f"turn {turn} has no system prompt with text"
                     )
 
     def _fill_slot(self) -> None:

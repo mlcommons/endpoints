@@ -162,7 +162,7 @@ class _ExternalCountScorer(Scorer, scorer_id="_test_external_sample_count"):
 
 class _FailingPreflightScorer(Scorer, scorer_id="_test_failing_preflight"):
     @classmethod
-    def preflight(cls, extras):
+    def preflight(cls, extras, endpoint_config=None, model_params=None):
         raise SetupError("mock preflight failure")
 
     def score_single_sample(self, value, ground_truth):
@@ -1442,10 +1442,43 @@ class TestAccuracyOnlyDataset:
             _, eval_configs = _load_datasets(config, tmp_path, test_mode)
 
         mock_preflight.assert_called_once_with(
-            {}, endpoint_config=config.endpoint_config
+            {},
+            endpoint_config=config.endpoint_config,
+            model_params=config.model_params,
         )
         assert len(eval_configs) == 1
         assert eval_configs[0].scorer is SWEBenchScorer
+
+    @pytest.mark.unit
+    def test_performance_dataset_scorer_preflight_gets_the_endpoint(self, tmp_path):
+        """A performance dataset's accuracy_config preflight sees the endpoint too."""
+        dummy_jsonl = tmp_path / "dummy.jsonl"
+        dummy_jsonl.write_text('{"text_input": "hello"}\n')
+        config = OfflineConfig(
+            endpoint_config={"endpoints": ["http://test:8000"]},
+            model_params={"name": "test-model"},
+            datasets=[
+                {
+                    "type": "performance",
+                    "path": str(dummy_jsonl),
+                    "parser": {"prompt": "text_input"},
+                    "accuracy_config": {
+                        "eval_method": "swe_bench_scorer",
+                        "extras": {"num_instances": 1},
+                    },
+                },
+            ],
+        )
+
+        with patch.object(SWEBenchScorer, "preflight") as mock_preflight:
+            _, eval_configs = _load_datasets(config, tmp_path, TestMode.BOTH)
+
+        mock_preflight.assert_called_once_with(
+            {"num_instances": 1},
+            endpoint_config=config.endpoint_config,
+            model_params=config.model_params,
+        )
+        assert [ec.dataset_type for ec in eval_configs] == [DatasetType.PERFORMANCE]
 
     @pytest.mark.unit
     def test_swe_bench_loader_validates_subset_and_split(self, tmp_path):

@@ -30,6 +30,7 @@ from inference_endpoint.dataset_manager.agentic_inference_dataset import (
 from inference_endpoint.evaluation.scoring import Scorer
 from inference_endpoint.evaluation.tool_call_match_scorer import (
     AgenticToolCallInlineScorer,
+    continues_history,
     first_call_label,
     shell_command_category,
 )
@@ -218,6 +219,77 @@ def test_scores_first_call_label_against_the_recorded_reply(tmp_path):
     }
     assert scores["labels"]["recorded"] == {"shell:gui_input": 1, "update_plan": 1}
     assert scores["labels"]["model"] == {"shell:gui_observe": 1, "update_plan": 1}
+
+
+_SCREENSHOT = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+_PLACEHOLDER = {"type": "text", "text": "[Image omitted by context cleaning]"}
+
+
+def test_continues_history():
+    system = {"role": "system", "content": "sys"}
+    user = {"role": "user", "content": [{"type": "text", "text": "task"}, _SCREENSHOT]}
+    cleaned = {**user, "content": [user["content"][0], _PLACEHOLDER]}
+    reply = {"role": "assistant", "content": None, "tool_calls": [_shell("ls")]}
+    tool = {"role": "tool", "content": "ok", "tool_call_id": "c"}
+
+    # A screenshot replaced by a placeholder in an earlier message still continues.
+    assert continues_history([system, user], [system, cleaned, reply, tool])
+    assert not continues_history([system, user], [system, user])
+    # A reset: a different system prompt, or another earlier reply.
+    assert not continues_history(
+        [system, user], [{"role": "system", "content": "summary"}, user, reply, tool]
+    )
+    other = {**reply, "tool_calls": [_call("update_plan")]}
+    assert not continues_history(
+        [system, user, reply, tool], [system, user, other, tool, reply]
+    )
+    assert not continues_history([system, user], [system, reply, reply])
+
+
+def test_a_longer_request_after_a_context_reset_has_no_recorded_reply(tmp_path):
+    rows = _rows("a", [{"calls": [_shell("click 1 2")]}])
+    # Turn 3 starts over from a compacted history that happens to be longer than
+    # turn 2's request; its assistant message at turn 2's length is not turn 2's reply.
+    compacted = [
+        {"role": "system", "content": "sys, with a summary of the session"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": None, "tool_calls": [_call("update_plan")]},
+        {"role": "tool", "content": "ok", "tool_call_id": "c"},
+        {"role": "assistant", "content": None, "tool_calls": [_call("answer")]},
+        {"role": "tool", "content": "ok", "tool_call_id": "d"},
+    ]
+    assert len(compacted) > len(rows[1]["messages"])
+    rows.append({**rows[1], "turn": 3, "messages": compacted})
+    dataset = AgenticInferenceDataset(pd.DataFrame(rows))
+    report_dir = tmp_path / "report"
+    _write_report(
+        report_dir,
+        {("a", 1): [_shell("click 3 4")], ("a", 2): [_call("answer")]},
+    )
+
+    score, _ = AgenticToolCallInlineScorer("performance", dataset, report_dir).score()
+
+    assert score == 1.0
+    scores = json.loads((report_dir / "scores.json").read_text())
+    assert scores["turns"]["recorded_replies"] == 1
+    assert scores["turns"]["scored"] == 1
+
+
+def test_a_cleaned_screenshot_keeps_the_recorded_reply(tmp_path):
+    rows = _rows("a", [{"calls": [_shell("click 1 2")]}])
+    task = {"type": "text", "text": "task"}
+    # Turn 1 sends a screenshot; turn 2 repeats that message with a placeholder.
+    rows[0]["messages"][1] = {"role": "user", "content": [task, _SCREENSHOT]}
+    rows[1]["messages"][1] = {"role": "user", "content": [task, _PLACEHOLDER]}
+    dataset = AgenticInferenceDataset(pd.DataFrame(rows))
+    report_dir = tmp_path / "report"
+    _write_report(report_dir, {("a", 1): [_shell("click 3 4")]})
+
+    score, _ = AgenticToolCallInlineScorer("performance", dataset, report_dir).score()
+
+    assert score == 1.0
+    scores = json.loads((report_dir / "scores.json").read_text())
+    assert scores["turns"]["recorded_replies"] == 1
 
 
 def test_issued_turn_without_output_scores_zero(tmp_path):

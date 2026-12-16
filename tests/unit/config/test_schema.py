@@ -235,6 +235,16 @@ class TestDataset:
         assert merged.top_p == 0.9
 
     @pytest.mark.unit
+    def test_effective_generation_config_keeps_which_fields_are_set(self):
+        base = ModelParams(name="m", temperature=0.5)
+        ds = Dataset(
+            name="x", path="x.jsonl", generation_config_override={"top_p": 0.9}
+        )
+        merged = ds.effective_generation_config(base)
+        assert merged.model_fields_set == {"name", "temperature", "top_p"}
+        assert merged.max_new_tokens == 1024  # the default, still unset
+
+    @pytest.mark.unit
     def test_effective_generation_config_validates_value(self):
         """ModelParams.model_validate is invoked on the merged dict, so a
         type-invalid override is rejected (e.g. non-numeric temperature)."""

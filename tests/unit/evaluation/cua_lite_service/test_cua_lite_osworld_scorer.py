@@ -1,16 +1,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import http.client
 import json
 import threading
 from collections import Counter
+from pathlib import Path
 
 import msgspec.json
 import pytest
-from inference_endpoint.config.schema import APIType, EndpointConfig, ModelParams
+from inference_endpoint.config.schema import (
+    APIType,
+    BenchmarkConfig,
+    EndpointConfig,
+    ModelParams,
+)
 from inference_endpoint.dataset_manager import CuaLiteOSWorld
+from inference_endpoint.evaluation import cua_lite_osworld_scorer
 from inference_endpoint.evaluation.cua_lite_osworld_scorer import (
+    SERVICE_MAX_CONCURRENCY,
+    SERVICE_MAX_POST_ACTION_DELAY_S,
+    SERVICE_MAX_TURNS,
     CuaLiteOSWorldScorer,
+)
+from inference_endpoint.evaluation.cua_lite_service.cua_lite_service.schemas import (
+    RunRequest,
 )
 from inference_endpoint.evaluation.cua_lite_service.cua_lite_service.server import (
     MANAGER_KEY,
@@ -22,6 +36,12 @@ from tests.unit.evaluation.cua_lite_service.fakes import MODEL, FakeRunner
 
 pytestmark = pytest.mark.unit
 
+EXAMPLE_CONFIG = (
+    Path(__file__).parents[4]
+    / "examples"
+    / "12_Personal_Assistant_Agent_Example"
+    / "minimax_osworld.yaml"
+)
 PERF_PARAMS = ModelParams(name=MODEL, temperature=1.0, top_p=0.95, max_new_tokens=32768)
 
 
@@ -35,6 +55,31 @@ def dataset():
 def _tasks(dataset) -> list[tuple[str, str]]:
     df = dataset.dataframe
     return list(zip(df["task_id"], df["app"], strict=True))
+
+
+class _FlakyOpener:
+    """Wraps the scorer's opener: the first ``failures`` polls of a run raise ``error``."""
+
+    def __init__(self, real, failures: int, error: Exception):
+        self.real = real
+        self.failures = failures
+        self.error = error
+        self.polls_failed = 0
+
+    def open(self, req, timeout=None):
+        is_poll = req.get_method() == "GET" and "/v1/runs/" in req.full_url
+        if is_poll and "/artifacts/" not in req.full_url:
+            if self.polls_failed < self.failures:
+                self.polls_failed += 1
+                raise self.error
+        return self.real.open(req, timeout=timeout)
+
+
+def _service_limit(field: str) -> float:
+    (bound,) = (
+        m.le for m in RunRequest.model_fields[field].metadata if hasattr(m, "le")
+    )
+    return bound
 
 
 def _scorer(tmp_path, dataset, service, **extras):
@@ -59,6 +104,31 @@ class TestOptions:
         assert cls is CuaLiteOSWorldScorer
         assert cls.SKIP_ENDPOINT_PHASE and cls.NEEDS_ENDPOINT
         assert not cls.REQUIRES_EXTRACTOR
+
+    def test_unset_sampling_fields_are_not_sent(self):
+        # max_new_tokens has a schema default; unset, the agent's own cap applies.
+        params = ModelParams(name="m", temperature=1.0, top_p=0.95)
+        assert params.max_new_tokens == 1024
+        assert CuaLiteOSWorldScorer.generation_params(params) == {
+            "temperature": 1.0,
+            "top_p": 0.95,
+        }
+
+    def test_example_config_sends_its_output_cap(self, monkeypatch):
+        monkeypatch.setenv("CUA_LITE_SERVICE_URL", "http://svc:1")
+        config = BenchmarkConfig.from_yaml_file(EXAMPLE_CONFIG)
+        osworld = next(d for d in config.datasets if d.name == "cua_lite_osworld")
+        params = osworld.effective_generation_config(config.model_params)
+        assert CuaLiteOSWorldScorer.generation_params(params) == {
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "max_tokens": 32768,
+        }
+
+    def test_limits_match_the_service_schema(self):
+        assert _service_limit("max_turns") == SERVICE_MAX_TURNS
+        assert _service_limit("concurrency") == SERVICE_MAX_CONCURRENCY
+        assert _service_limit("post_action_delay_s") == SERVICE_MAX_POST_ACTION_DELAY_S
 
     def test_sends_only_the_agents_sampling_fields(self):
         params = ModelParams(
@@ -85,6 +155,8 @@ class TestOptions:
             ({"cua_lite_service_url": "http://svc:1/path"}, "service root URL"),
             ({"cua_lite_service_url": "http://svc:1", "num_tasks": 0}, ">= 1"),
             ({"cua_lite_service_url": "http://svc:1", "max_turns": "x"}, "integer"),
+            ({"cua_lite_service_url": "http://svc:1", "max_turns": 501}, "<= 500"),
+            ({"cua_lite_service_url": "http://svc:1", "concurrency": 257}, "<= 256"),
             ({"cua_lite_service_url": "http://svc:1", "platform": "ppc"}, "platform"),
             ({"cua_lite_service_url": "http://svc:1", "task_set": "x"}, "task set"),
             (
@@ -128,6 +200,23 @@ class TestPreflight:
                 {"cua_lite_service_url": service.url},
                 endpoint_config=EndpointConfig(endpoints=["http://unreachable:1"]),
             )
+
+    def test_unknown_model_fails_before_the_benchmark(self, service_factory):
+        runner = FakeRunner()
+        service = service_factory(runner)
+        with pytest.raises(SetupError, match="no agent for model 'other/model'"):
+            CuaLiteOSWorldScorer.preflight(
+                {"cua_lite_service_url": service.url},
+                endpoint_config=EndpointConfig(endpoints=["http://gpu-node:30000"]),
+                model_params=ModelParams(name="other/model"),
+            )
+        assert runner.endpoint_checks == []
+
+    def test_served_model_passes(self, service_factory):
+        service = service_factory(FakeRunner())
+        CuaLiteOSWorldScorer.preflight(
+            {"cua_lite_service_url": service.url}, model_params=PERF_PARAMS
+        )
 
     def test_platform_mismatch(self, service_factory):
         service = service_factory(FakeRunner(platform="aarch64"))
@@ -283,6 +372,69 @@ class TestScore:
         )
         try:
             with pytest.raises(KeyboardInterrupt):
+                scorer.score()
+        finally:
+            block.set()
+        manager = service.app[MANAGER_KEY]
+        assert [r.status for r in manager.runs.values()] == ["cancelled"]
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            http.client.IncompleteRead(b"{"),
+            ConnectionResetError("connection reset"),
+            TimeoutError("timed out"),
+        ],
+    )
+    def test_poll_errors_are_retried(
+        self, tmp_path, dataset, service_factory, monkeypatch, error
+    ):
+        first = _tasks(dataset)[0][0]
+        runner = FakeRunner({first: 1.0})
+        scorer = _scorer(tmp_path, dataset, service_factory(runner), num_tasks=1)
+        flaky = _FlakyOpener(cua_lite_osworld_scorer._NO_REDIRECT_OPENER, 3, error)
+        monkeypatch.setattr(cua_lite_osworld_scorer, "_NO_REDIRECT_OPENER", flaky)
+
+        score, _ = scorer.score()
+
+        assert flaky.polls_failed == 3
+        assert score == 1.0 and scorer.complete
+
+    def test_a_service_that_stops_answering_cancels_the_run(
+        self, tmp_path, dataset, service_factory, monkeypatch
+    ):
+        block = threading.Event()
+        service = service_factory(FakeRunner(block=block))
+        scorer = _scorer(tmp_path, dataset, service, num_tasks=2)
+        flaky = _FlakyOpener(
+            cua_lite_osworld_scorer._NO_REDIRECT_OPENER,
+            10**6,
+            http.client.IncompleteRead(b""),
+        )
+        monkeypatch.setattr(cua_lite_osworld_scorer, "_NO_REDIRECT_OPENER", flaky)
+        monkeypatch.setattr(CuaLiteOSWorldScorer, "POLL_ERROR_WINDOW_S", 0.1)
+        try:
+            assert scorer.score() == (None, 1)
+        finally:
+            block.set()
+        assert flaky.polls_failed > 1
+        assert not scorer.complete
+        manager = service.app[MANAGER_KEY]
+        assert [r.status for r in manager.runs.values()] == ["cancelled"]
+
+    def test_an_unexpected_error_cancels_the_run_and_propagates(
+        self, tmp_path, dataset, service_factory, monkeypatch
+    ):
+        block = threading.Event()
+        service = service_factory(FakeRunner(block=block))
+        scorer = _scorer(tmp_path, dataset, service, num_tasks=2)
+
+        def broken_poll(run_id, deadline):
+            raise ValueError("unexpected")
+
+        monkeypatch.setattr(scorer, "_poll", broken_poll)
+        try:
+            with pytest.raises(ValueError, match="unexpected"):
                 scorer.score()
         finally:
             block.set()

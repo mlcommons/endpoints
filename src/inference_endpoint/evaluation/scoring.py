@@ -207,11 +207,15 @@ class Scorer(ABC):
 
     @classmethod
     def preflight(
-        cls, extras: dict[str, Any], endpoint_config: Any | None = None
+        cls,
+        extras: dict[str, Any],
+        endpoint_config: Any | None = None,
+        model_params: Any | None = None,
     ) -> None:
         """Validate scorer dependencies before benchmark execution begins.
 
-        ``endpoint_config`` is passed to scorers that declare ``NEEDS_ENDPOINT``.
+        Every call passes the benchmark's ``endpoint_config`` and the dataset's
+        effective ``model_params``; a scorer that does not need them ignores them.
         """
         return None
 

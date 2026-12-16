@@ -536,7 +536,7 @@ call of each:
 The score is the share of matching turns. A turn is not scored when its recorded
 reply cannot be read off the trace (the last turn of each session, and a turn
 whose next turn starts over after a context reset) or calls a tool outside the
-10: 17,662 of the 18,224 turns of a pass are scored. An official run must score
+10: 17,661 of the 18,224 turns of a pass are scored. An official run must score
 at least 99% of the reference mean:
 
 | Metric                         | Requirement (reference) |

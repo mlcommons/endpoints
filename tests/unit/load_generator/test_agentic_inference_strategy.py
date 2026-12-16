@@ -410,6 +410,66 @@ def test_enable_salt_requires_system_prompt():
 
 
 @pytest.mark.unit
+def test_salt_goes_around_the_first_text_part_of_a_content_part_system_prompt():
+    """A system message with content parts is salted in its first text part."""
+    strategy = AgenticInferenceStrategy(
+        ConversationManager(),
+        _make_dataset_metadata({"conv1": [1]}),
+        agentic_inference_config=AgenticInferenceConfig(enable_salt=True),
+    )
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+    messages = [
+        {
+            "role": "system",
+            "content": [image, {"type": "text", "text": "Be helpful"}],
+        },
+        {"role": "user", "content": "hello"},
+    ]
+
+    salted = strategy._messages_with_trajectory_salt(
+        messages, repeat_id=1, conversation_id="conv1"
+    )
+
+    repeat_salt = hashlib.blake2b(b"1", digest_size=2).hexdigest()
+    conversation_salt = hashlib.blake2b(b"conv1", digest_size=2).hexdigest()
+    assert salted[0]["content"] == [
+        image,
+        {
+            "type": "text",
+            "text": f"[salt: {repeat_salt}]\n\nBe helpful\n\n[salt: {conversation_salt}]",
+        },
+    ]
+    assert salted[1] == messages[1]
+    assert messages[0]["content"][1]["text"] == "Be helpful"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_enable_salt_rejects_a_system_prompt_without_text_before_issuing():
+    """Validation applies the salting rule: a system prompt with no text part fails."""
+    metadata = _make_dataset_metadata({"conv1": [1]})
+    metadata.pre_built_messages_by_key = {
+        ("conv1", 1): [
+            {
+                "role": "system",
+                "content": [{"type": "image_url", "image_url": {"url": "x"}}],
+            },
+            {"role": "user", "content": "hello"},
+        ]
+    }
+    strategy = AgenticInferenceStrategy(
+        ConversationManager(),
+        metadata,
+        agentic_inference_config=AgenticInferenceConfig(enable_salt=True),
+    )
+    issuer = RecordingPhaseIssuer()
+
+    with pytest.raises(InputValidationError, match="no system prompt with text"):
+        await asyncio.wait_for(strategy.execute(issuer), timeout=1.0)
+    assert issuer.records == []
+
+
+@pytest.mark.unit
 def test_enable_salt_requires_pre_built_messages():
     """Salting is invalid when metadata has no pre-built messages for a turn."""
     conv_manager = ConversationManager()

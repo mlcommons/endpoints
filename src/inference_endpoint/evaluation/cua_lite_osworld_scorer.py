@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import http.client
 import logging
 import os
 import re
@@ -64,6 +65,19 @@ GENERATION_PARAM_MAP: dict[str, str] = {
     "max_new_tokens": "max_tokens",
 }
 
+# The service's own limits on a run request (``RunRequest`` in the service's
+# ``schemas.py``), checked here so a bad value fails in preflight, before the
+# performance phase. The service is a separate uv project left out of this
+# package, so its schemas cannot be imported here; a unit test keeps these
+# equal to the schema's bounds.
+SERVICE_MAX_TURNS = 500
+SERVICE_MAX_CONCURRENCY = 256
+SERVICE_MAX_POST_ACTION_DELAY_S = 10.0
+
+
+class _ServiceUnavailable(SetupError):
+    """The service did not answer (connection error, timeout, HTTP 5xx); worth a retry."""
+
 
 class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
     """Run OSWorld tasks through the CUA-Lite service against the benchmark endpoint.
@@ -109,6 +123,12 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
         # at 32 desktops on its 256-task sample, score within run-to-run noise).
         "post_action_delay_s": 0.5,
     }
+    # A poll the service does not answer (connection error, timeout, HTTP 5xx)
+    # is retried, the wait doubling from poll_interval_s up to
+    # POLL_RETRY_MAX_WAIT_S, until the run's deadline or until the service has
+    # not answered for POLL_ERROR_WINDOW_S; then the run is cancelled.
+    POLL_RETRY_MAX_WAIT_S: ClassVar[float] = 60.0
+    POLL_ERROR_WINDOW_S: ClassVar[float] = 15 * 60.0
 
     def __init__(
         self,
@@ -199,7 +219,9 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
         return parsed._replace(path="/").geturl()
 
     @staticmethod
-    def _positive_int(extras: dict[str, Any], key: str, default: Any) -> int | None:
+    def _positive_int(
+        extras: dict[str, Any], key: str, default: Any, maximum: int | None = None
+    ) -> int | None:
         value = extras.get(key)
         if value is None or value == "":
             value = default
@@ -215,6 +237,11 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
             ) from exc
         if parsed < 1:
             raise SetupError(f"accuracy_config.extras.{key} must be >= 1; got {parsed}")
+        if maximum is not None and parsed > maximum:
+            raise SetupError(
+                f"accuracy_config.extras.{key} must be <= {maximum} (the CUA-Lite "
+                f"service's limit); got {parsed}"
+            )
         return parsed
 
     @classmethod
@@ -235,8 +262,12 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
             raise SetupError(str(exc)) from exc
         options["task_set"] = task_set
         options["num_tasks"] = cls._positive_int(extras, "num_tasks", None)
-        for key in ("max_turns", "concurrency", "service_timeout_s"):
-            options[key] = cls._positive_int(extras, key, cls.DEFAULTS[key])
+        for key, maximum in (
+            ("max_turns", SERVICE_MAX_TURNS),
+            ("concurrency", SERVICE_MAX_CONCURRENCY),
+            ("service_timeout_s", None),
+        ):
+            options[key] = cls._positive_int(extras, key, cls.DEFAULTS[key], maximum)
         poll = extras.get("poll_interval_s")
         poll = cls.DEFAULTS["poll_interval_s"] if poll is None else poll
         try:
@@ -269,10 +300,10 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
                 "accuracy_config.extras.post_action_delay_s must be numeric; "
                 f"got {value!r}"
             ) from exc
-        if not 0 <= delay <= 10:
+        if not 0 <= delay <= SERVICE_MAX_POST_ACTION_DELAY_S:
             raise SetupError(
-                "accuracy_config.extras.post_action_delay_s must be in [0, 10]; "
-                f"got {delay}"
+                "accuracy_config.extras.post_action_delay_s must be in "
+                f"[0, {SERVICE_MAX_POST_ACTION_DELAY_S:g}]; got {delay}"
             )
         return delay
 
@@ -292,8 +323,12 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
 
     @staticmethod
     def generation_params(model_params: ModelParams) -> dict[str, Any]:
-        """The sampling fields of ``model_params`` the agent sends each turn."""
-        dumped = model_params.model_dump(exclude_none=True)
+        """The sampling fields the config sets in ``model_params``, sent each agent turn.
+
+        A field the config leaves unset is not sent, so the agent's own setting
+        applies (``max_new_tokens`` has a schema default that is not sent).
+        """
+        dumped = model_params.model_dump(exclude_unset=True, exclude_none=True)
         return {
             wire: dumped[field]
             for field, wire in GENERATION_PARAM_MAP.items()
@@ -323,14 +358,18 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
             with _NO_REDIRECT_OPENER.open(req, timeout=timeout_s) as resp:
                 body = resp.read()
         except urllib_error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise SetupError(
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")
+            except (OSError, http.client.HTTPException):
+                detail = "(error body unreadable)"  # the status code is reported
+            error_cls = _ServiceUnavailable if exc.code >= 500 else SetupError
+            raise error_cls(
                 f"CUA-Lite service request failed: {url} returned HTTP "
                 f"{exc.code}: {detail}"
             ) from exc
-        except (urllib_error.URLError, OSError) as exc:
+        except (urllib_error.URLError, OSError, http.client.HTTPException) as exc:
             reason = getattr(exc, "reason", exc)
-            raise SetupError(
+            raise _ServiceUnavailable(
                 f"CUA-Lite service is unreachable at {url}: {reason}"
             ) from exc
         try:
@@ -346,6 +385,7 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
         service_url: str,
         auth_token: str | None,
         platform: str | None,
+        model_name: str | None = None,
     ) -> dict[str, Any]:
         health = cls._http_json(
             urljoin(service_url, "health"), timeout_s=30.0, auth_token=auth_token
@@ -367,6 +407,12 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
             raise SetupError(
                 f"CUA-Lite service runs on {health.get('platform')!r}; the config "
                 f"asks for {platform!r}"
+            )
+        models = health.get("models")
+        if model_name and isinstance(models, list) and model_name not in models:
+            raise SetupError(
+                f"CUA-Lite service has no agent for model {model_name!r}; it "
+                f"serves {models}"
             )
         return health
 
@@ -397,18 +443,29 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
 
     @classmethod
     def preflight(
-        cls, extras: dict[str, Any], endpoint_config: EndpointConfig | None = None
+        cls,
+        extras: dict[str, Any],
+        endpoint_config: EndpointConfig | None = None,
+        model_params: ModelParams | None = None,
     ) -> None:
-        """Before the benchmark starts: the service is up and reaches the endpoint.
+        """Before the benchmark starts: the run request is one the service accepts.
 
-        ``GET /health`` (public, contacts nothing), then the authenticated
-        ``POST /v1/preflight``: the service checks the endpoint with
-        ``GET /v1/models`` and the endpoint's API key, and starts no desktop.
+        The extras are within the service's limits (``max_turns``,
+        ``concurrency``, ``post_action_delay_s``). ``GET /health`` (public,
+        contacts nothing) gives the service's platform and the models it has an
+        agent for. The authenticated ``POST /v1/preflight`` then has the service
+        check the endpoint with ``GET /v1/models`` and the endpoint's API key; it
+        starts no desktop.
         """
         options = cls._resolve_options(extras)
         service_url = options["cua_lite_service_url"]
         auth_token = options["cua_lite_service_auth_token"]
-        cls._check_health(service_url, auth_token, options["platform"])
+        cls._check_health(
+            service_url,
+            auth_token,
+            options["platform"],
+            model_params.name if model_params is not None else None,
+        )
         if endpoint_config is not None and len(endpoint_config.endpoints) == 1:
             cls._check_endpoint(
                 service_url,
@@ -462,7 +519,7 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
                 ):
                     shutil.copyfileobj(resp, out, length=1024 * 1024)
                 os.replace(tmp, target)
-            except (urllib_error.URLError, OSError):
+            except (urllib_error.URLError, OSError, http.client.HTTPException):
                 logger.warning("Could not download CUA-Lite service artifact %s", name)
             finally:
                 tmp.unlink(missing_ok=True)
@@ -513,6 +570,38 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
             "post_action_delay_s": self.post_action_delay_s,
         }
 
+    def _poll(self, run_id: str, deadline: float) -> dict[str, Any]:
+        """``GET /v1/runs/<run_id>``, retried while the service does not answer."""
+        url = urljoin(self.service_url, f"v1/runs/{run_id}")
+        wait = self.poll_interval_s
+        failing_since: float | None = None
+        attempt = 0
+        while True:
+            try:
+                return self._http_json(url, timeout_s=60.0, auth_token=self.auth_token)
+            except _ServiceUnavailable as exc:
+                now = time.monotonic()
+                if failing_since is None:
+                    failing_since = now
+                attempt += 1
+                if (
+                    now + wait >= deadline
+                    or now + wait - failing_since > self.POLL_ERROR_WINDOW_S
+                ):
+                    raise SetupError(
+                        f"CUA-Lite service did not answer polls of run {run_id} "
+                        f"({attempt} attempts over {now - failing_since:.0f} s): {exc}"
+                    ) from exc
+                logger.warning(
+                    "Poll %d of CUA-Lite run %s failed; retrying in %.1f s: %s",
+                    attempt,
+                    run_id,
+                    wait,
+                    exc,
+                )
+                time.sleep(wait)
+                wait = min(wait * 2, self.POLL_RETRY_MAX_WAIT_S)
+
     def _run_service(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         run_id = ""
         bar = tqdm(total=len(payload["task_ids"]), desc="OSWorld tasks", unit="task")
@@ -530,25 +619,22 @@ class CuaLiteOSWorldScorer(Scorer, scorer_id="cua_lite_osworld"):
                 if time.monotonic() >= deadline:
                     raise SetupError(f"Timed out waiting for CUA-Lite run {run_id}")
                 time.sleep(self.poll_interval_s)
-                status = self._http_json(
-                    urljoin(self.service_url, f"v1/runs/{run_id}"),
-                    timeout_s=60.0,
-                    auth_token=self.auth_token,
-                )
+                status = self._poll(run_id, deadline)
                 if status.get("run_id") != run_id:
                     raise SetupError("CUA-Lite service returned a mismatched run_id")
                 done = status.get("trials_completed")
                 if isinstance(done, int) and done > bar.n:
                     bar.update(min(done, bar.total) - bar.n)
-        except (KeyboardInterrupt, SystemExit):
-            if run_id:
-                self._cancel(run_id)
-            raise
         except SetupError:
             if run_id:
                 self._cancel(run_id)
             logger.error("CUA-Lite service run failed", exc_info=True)
             return None
+        except BaseException:
+            # Interrupts and unexpected errors: stop the service's run, re-raise.
+            if run_id:
+                self._cancel(run_id)
+            raise
         finally:
             bar.close()
 

@@ -17,7 +17,8 @@
 
 Every client turn of a verbatim replay carries the whole recorded request
 (``messages``), so the recorded reply to turn ``k`` is the assistant message that
-turn ``k + 1``'s request appends right after turn ``k``'s messages. The scorer
+turn ``k + 1``'s request appends right after turn ``k``'s messages, when that
+request continues turn ``k``'s history (:func:`continues_history`). The scorer
 compares the first tool call of the model's reply with the first call of that
 recorded reply: the tool name and, for ``shell``, the category of the command
 (:func:`shell_command_category`).
@@ -230,6 +231,36 @@ def _declared_tools(row: dict[str, Any]) -> set[str] | None:
     return {n for n in names if n is not None} or None
 
 
+def continues_history(messages: Any, next_messages: Any) -> bool:
+    """Whether the next request repeats ``messages`` and adds to them (no context reset).
+
+    Each of ``messages`` must reappear at the same position in ``next_messages``
+    with the same role, and system and assistant messages must be equal. User and
+    tool messages may differ, because the recording agent replaces older
+    screenshots in them with a text placeholder as the session goes on.
+
+    Example:
+        ``[system, user(screenshot)]`` followed by ``[system, user(placeholder),
+        assistant, tool]`` continues; followed by ``[other system, user,
+        assistant, tool]`` (a reset whose new history is longer) does not.
+    """
+    if not isinstance(messages, list | tuple) or not isinstance(
+        next_messages, list | tuple
+    ):
+        return False
+    if len(next_messages) <= len(messages):
+        return False
+    for old, new in zip(messages, next_messages, strict=False):
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            return False
+        role = old.get("role")
+        if new.get("role") != role:
+            return False
+        if role not in ("user", "tool") and old != new:
+            return False
+    return True
+
+
 class AgenticToolCallInlineScorer(
     AgenticInferenceInlineScorer, scorer_id="agentic_tool_call_inline"
 ):
@@ -240,7 +271,8 @@ class AgenticToolCallInlineScorer(
     call has the same label as the recorded reply's (:func:`first_call_label`),
     else 0; an issued turn with no model output scores 0. A turn is not scored
     when it is the last of its conversation, when the next turn's request does
-    not extend its messages (a context reset), or when the recorded reply calls
+    not continue its messages (a context reset, :func:`continues_history`), or
+    when the recorded reply calls
     a tool the request does not declare. The score is the mean over scored
     turns; ``scores.json`` also carries the tool-name-only match and the label
     counts.
@@ -269,10 +301,9 @@ class AgenticToolCallInlineScorer(
             rows.sort(key=lambda r: int(r.get("turn") or 0))
             for row, next_row in zip(rows, rows[1:], strict=False):
                 messages, next_messages = row["messages"], next_row["messages"]
-                n = len(messages)
-                if len(next_messages) <= n:
+                if not continues_history(messages, next_messages):
                     continue
-                reply = next_messages[n]
+                reply = next_messages[len(messages)]
                 if not isinstance(reply, dict) or reply.get("role") != "assistant":
                     continue
                 turn = int(row.get("turn") or 0)
