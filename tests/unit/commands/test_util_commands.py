@@ -20,7 +20,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from inference_endpoint import __version__
 from inference_endpoint.commands.info import execute_info
 from inference_endpoint.commands.init import execute_init
 from inference_endpoint.commands.probe import ProbeConfig, _probe_async, execute_probe
@@ -33,6 +32,7 @@ from inference_endpoint.exceptions import (
     SetupError,
 )
 from inference_endpoint.main import run
+from inference_endpoint.utils.version import get_version
 
 
 class TestInfoCommand:
@@ -40,7 +40,7 @@ class TestInfoCommand:
     def test_shows_version_and_system_info(self, caplog):
         with caplog.at_level("INFO"):
             execute_info()
-        assert __version__ in caplog.text
+        assert get_version() in caplog.text
         assert "System Information" in caplog.text
         assert "Operating System:" in caplog.text
         assert "CPU:" in caplog.text

@@ -22,9 +22,11 @@ instead of using pytest fixtures with factory patterns.
 
 import hashlib
 import json
+import os
 import random
 import re
 import string
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,38 @@ from inference_endpoint.metrics.token_count_basis import ServerUsage
 # The token-count basis a run uses when none is configured. Basis-dependent tests
 # take it from here instead of pinning a literal.
 DEFAULT_SOURCE = Settings.model_fields["token_count_source"].default
+
+
+def hermetic_git_env() -> dict[str, str]:
+    """Env for git calls that build throwaway repos.
+
+    Drops every ambient ``GIT_*`` variable (a stray ``GIT_DIR`` would redirect
+    commits into a foreign repo) and the user's global/system config (commit
+    signing, hooks, templates), and supplies an identity.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_AUTHOR_NAME="t",
+        GIT_AUTHOR_EMAIL="t@t.co",
+        GIT_COMMITTER_NAME="t",
+        GIT_COMMITTER_EMAIL="t@t.co",
+    )
+    return env
+
+
+def git(*args: str, cwd: Path) -> str:
+    """Run git in ``cwd`` under ``hermetic_git_env`` and return stripped stdout."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env=hermetic_git_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
 
 # One table pins the usable-server-usage rule for every consumer:
 # (id, prompt_tokens, completion_tokens, output, expected classification).

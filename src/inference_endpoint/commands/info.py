@@ -23,7 +23,7 @@ import sys
 
 import psutil
 
-from .. import __version__
+from ..utils.version import get_version
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 def execute_info() -> None:
     """Display system information and tool version."""
     lines = [
-        f"Inference Endpoint Benchmarking Tool v{__version__}",
+        f"Inference Endpoint Benchmarking Tool v{get_version()}",
         "",
         "=== System Information ===",
         "",

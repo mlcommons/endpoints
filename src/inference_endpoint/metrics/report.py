@@ -290,7 +290,7 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
     version: str
     git_sha: str | None
     # Which channel resolved git_sha: "git" (read from the running checkout),
-    # "env" (ENDPOINTS_GIT_SHA, an attestation by the image or launcher), or
+    # "build" (baked into an installed package at build time), "env" (ENDPOINTS_GIT_SHA, an attestation by the image or launcher), or
     # "none". See utils/version.resolve_git_sha.
     git_sha_source: str
     test_started_at: int

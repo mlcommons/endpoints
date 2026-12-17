@@ -1,0 +1,56 @@
+# Runs when a release tag (vYYYY.M.I.F, created by scripts/release_tag.py) is
+# pushed: verifies that the build carries exactly that version and commit and
+# that the tag sits on the right branch, then publishes the tagged GHCR image.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+        with:
+          python-version-file: .python-version
+
+      - name: Build
+        run: uv build
+
+      - name: Check the build against the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python3 scripts/check_release.py "$TAG" dist
+
+      - name: Install from wheel and smoke test
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          uv venv /tmp/smoke
+          uv pip install --python /tmp/smoke/bin/python dist/*.whl
+          test "$(/tmp/smoke/bin/inference-endpoint --version)" = "${TAG#v}"
+
+      - name: Upload dist
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+
+  image:
+    needs: check
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-image.yml
+    with:
+      ref: ${{ github.ref_name }}

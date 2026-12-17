@@ -19,6 +19,7 @@ MLPerf Inference Endpoint Benchmarking System
 A high-performance benchmarking tool for LLM endpoints with 50k QPS capability.
 """
 
+import importlib.metadata as _metadata
 import os as _os
 
 # Suppress transformers "None of PyTorch…" advisory — we only use tokenizers.
@@ -29,7 +30,11 @@ del _os
 # Core imports - public API types
 from .core.types import Query, QueryId, QueryResult  # noqa: E402
 
-__version__ = "0.1.0"
+try:
+    __version__ = _metadata.version("inference-endpoint")
+except _metadata.PackageNotFoundError:
+    __version__ = "0+unknown"
+del _metadata
 __author__ = "MLPerf Inference Endpoint Team"
 __description__ = "High-performance LLM endpoint benchmarking system"
 
