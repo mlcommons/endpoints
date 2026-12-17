@@ -18,8 +18,8 @@
 #
 # AUDIT_ONLY=false runs the endpoints_point_wan22.yaml point first and the
 # audit right after it. That point issues the prompts the audit's reference
-# phase draws from, so a caching server would pass; use it only on a server
-# that does not cache responses.
+# phase draws from, so a caching server would pass: this mode cannot detect
+# caching. Use it for development only, never for a compliance result.
 #
 # Per-point rules this config is shaped for:
 #   - At least 248 generated clips when this point is the elected Offline

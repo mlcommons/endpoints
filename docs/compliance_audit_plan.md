@@ -494,9 +494,9 @@ datasets, then `cli._run` runs the audit — one command, one `report_dir`.
 `audit.only: true` skips the main run entirely (upstream-style standalone TEST04
 against a fresh SUT — no cache-warm caveat). Each piece is optional: drop
 `audit:` for perf+acc, or omit accuracy datasets for perf+audit. The one-command
-flow (`only: false`) is valid only for a SUT that does not cache responses: the
-main run issues the prompts the reference phase draws from, so a caching SUT
-passes.
+flow (`only: false`) cannot detect output caching: the main run issues the
+prompts the reference phase draws from, so a caching SUT passes. Use it for
+development only, never for a compliance result.
 
 The committed example is
 [`examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml`](../examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml),
