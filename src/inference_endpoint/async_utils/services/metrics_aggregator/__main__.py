@@ -92,6 +92,10 @@ def _make_sigterm_handler(
                 MetricCounterKey.LEGACY_LOADGEN_WINDOW_DURATION_NS.value,
                 table.total_loadgen_window_ns,
             )
+            registry.set_counter(
+                MetricCounterKey.ISSUE_SPAN_NS.value,
+                table.total_issue_span_ns,
+            )
             await publisher.publish_final(
                 registry,
                 n_pending_tasks=token_queue.pending if token_queue is not None else 0,

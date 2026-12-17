@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 from inference_endpoint.validation.__main__ import main
+from inference_endpoint.validation.check import Cohort
 from submission_helpers import Run, write_cohort, write_upload
 
 HOLD_CHECK = """
@@ -157,6 +158,31 @@ class TestExitCodes:
             "ruleset: mlperf-inference-v6.1\n", encoding="utf-8"
         )
         assert main([str(cohort), str(_upload(tmp_path))]) == 0
+
+    @pytest.mark.unit
+    def test_cli_uses_library_catalog_selection_with_identity(
+        self, tmp_path, monkeypatch
+    ):
+        root = write_cohort(tmp_path / "2026-10-C1", point=HOLD_CHECK)
+        ruleset_dir = root / "ruleset"
+        ruleset_dir.mkdir()
+        (ruleset_dir / "models.yaml").write_text("{}\n", encoding="utf-8")
+        (ruleset_dir / "datasets.yaml").write_text("{}\n", encoding="utf-8")
+        (root / "cohort.yaml").write_text("ruleset_dir: ruleset\n", encoding="utf-8")
+        original_catalog = Cohort.catalog
+        selected = []
+
+        def select_catalog(cohort):
+            catalog = original_catalog(cohort)
+            selected.append(catalog)
+            return catalog
+
+        monkeypatch.setattr(Cohort, "catalog", select_catalog)
+
+        assert main([str(root), str(_upload(tmp_path))]) == 0
+        assert len(selected) == 1
+        assert selected[0] is not None
+        assert selected[0].initial_cohort == root.resolve().name
 
 
 class TestReportLines:

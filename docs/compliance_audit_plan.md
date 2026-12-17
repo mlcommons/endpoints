@@ -496,7 +496,7 @@ against a fresh SUT — no cache-warm caveat). Each piece is optional: drop
 `audit:` for perf+acc, or omit accuracy datasets for perf+audit.
 
 The committed example is
-[`examples/09_Wan22_VideoGen_Example/offline_wan22_submission.yaml`](../examples/09_Wan22_VideoGen_Example/offline_wan22_submission.yaml)
+[`examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml`](../examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml)
 — one file, run in order: performance run (248-prompt dataset) → VBench accuracy
 scoring → audit (reference + fixed-sample phases).
 
@@ -521,8 +521,8 @@ The first workload to exercise TEST04 is **WAN2.2-T2V-A14B** (MLPerf
 text-to-video), served through the `videogen` adapter (`api_type: videogen`,
 model `wan22`, non-streaming HTTP). Prompts come from the 248-row
 `examples/09_Wan22_VideoGen_Example/wan22_prompts.jsonl`. Two scenarios must be
-covered: **Offline** (`max_throughput`) and **SingleStream** (`concurrency`, one
-request in-flight).
+covered: **Offline** (`max_throughput`, or the elected `C_max` point) and
+**SingleStream** (`concurrency`, one request in-flight).
 
 **MLCommons knobs and how they map to `AuditConfig`:**
 
@@ -530,17 +530,17 @@ request in-flight).
 | ------------------------------------------------- | ----------------------------- | --------------------------------------------------- |
 | `performance_issue_same=1`                        | (implied by TEST04)           | audit phase issues one fixed prompt for every query |
 | `performance_issue_same_index=3`                  | `sample_index: 3`             | which prompt is repeated                            |
-| TEST04 throughput tolerance                       | `threshold: 0.10`             | `0.20` for the low-throughput SingleStream scenario |
+| TEST04 throughput tolerance                       | `threshold: 0.10`             | same value at both points                           |
 | `min_query_count` (reference / audit)             | `samples` / `audit_samples`   | independent per-phase counts (§4)                   |
 | `min_duration` (compliance ≥ 10 min)              | _not yet enforced_ (see note) | counts take priority in current stop logic          |
 
 > **Design decision — equal counts in the shipped examples; independent counts
 > supported.** > `samples` sizes the reference phase and `audit_samples` the
 > fixed-sample phase (`audit_samples=None` falls back to `samples`). The
-> **shipped examples use equal counts** — Offline `samples: 64` /
-> `audit_samples: 64`, SingleStream `samples: 20` — which addresses the
-> maintainer's fairness concern ("comparing QPS of 50 distinct vs 20 repeated …
-> doesn't seem fair", PR #332) by comparing like-for-like.
+> **shipped example uses equal counts** (33 per phase at `C_max`, 20 at
+> concurrency 1), which addresses the maintainer's fairness concern ("comparing
+> QPS of 50 distinct vs 20 repeated … doesn't seem fair", PR #332) by comparing
+> like-for-like.
 >
 > The schema still **supports** independent counts because upstream MLPerf
 > TEST04 itself uses them: the MLCommons `compliance/nvidia/TEST04/audit.config`
@@ -563,16 +563,15 @@ request in-flight).
 > floor with a duration floor ("AND-semantics") is future work. Set `samples`
 > large enough that each phase reaches a stable throughput on its own.
 
-Both scenarios ship as committed configs (see also
+One committed config covers both (see also
 [`compliance/audit_test/README.md`](../src/inference_endpoint/compliance/audit_test/README.md)):
+[`endpoints_point_wan22_audit.yaml`](../examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml),
+`load_pattern.type: concurrency` with the concurrency taken from `CONCURRENCY`.
 
-- **Offline** — `load_pattern.type: max_throughput`, `samples: 64` /
-  `audit_samples: 64`, `threshold: 0.10`:
-  [`offline_wan22_submission.yaml`](../examples/09_Wan22_VideoGen_Example/offline_wan22_submission.yaml).
-- **SingleStream** — `load_pattern.type: concurrency` (`target_concurrency: 1`),
-  `samples: 20` (audit defaults to the same), `threshold: 0.20` (low-throughput
-  tolerance):
-  [`single_stream_wan22_submission.yaml`](../examples/09_Wan22_VideoGen_Example/single_stream_wan22_submission.yaml).
+- **SingleStream**: `CONCURRENCY=1`, `AUDIT_SAMPLES=20`.
+- **Offline**: `CONCURRENCY` at `C_max`, the point elected as Offline
+  (`AUDIT_SAMPLES` defaults to 33); a dedicated Offline run adds
+  `BENCHMARK_MODE=offline LOAD_PATTERN=max_throughput`.
 
 ---
 

@@ -878,3 +878,44 @@ class TestCohortFromDirectory:
         )
         with pytest.raises(ValueError, match="relative path inside"):
             Cohort.from_directory(root)
+
+
+class TestCohortCatalogIdentity:
+    """Catalog selection carries only explicit cohort directory identity."""
+
+    @pytest.mark.unit
+    def test_registered_ruleset_receives_cohort_identity(self, tmp_path):
+        root = write_cohort(tmp_path / "2026-10-C1", point=LITERAL_CHECK)
+        (root / "cohort.yaml").write_text(
+            "ruleset: mlperf-inference-v6.1\n", encoding="utf-8"
+        )
+
+        cohort = Cohort.from_directory(root)
+        catalog = cohort.catalog()
+
+        assert cohort.initial_cohort == root.resolve().name
+        assert catalog is not None
+        assert catalog.initial_cohort == cohort.initial_cohort
+
+    @pytest.mark.unit
+    def test_directory_ruleset_receives_cohort_identity(self, tmp_path):
+        root = write_cohort(tmp_path / "2026-10-C1", point=LITERAL_CHECK)
+        ruleset_dir = root / "ruleset"
+        ruleset_dir.mkdir()
+        (ruleset_dir / "models.yaml").write_text("{}\n", encoding="utf-8")
+        (ruleset_dir / "datasets.yaml").write_text("{}\n", encoding="utf-8")
+        (root / "cohort.yaml").write_text("ruleset_dir: ruleset\n", encoding="utf-8")
+
+        cohort = Cohort.from_directory(root)
+        catalog = cohort.catalog()
+
+        assert cohort.initial_cohort == root.resolve().name
+        assert catalog is not None
+        assert catalog.initial_cohort == cohort.initial_cohort
+
+    @pytest.mark.unit
+    def test_hand_built_cohort_has_no_identity_or_catalog(self):
+        cohort = Cohort(())
+
+        assert cohort.initial_cohort is None
+        assert cohort.catalog() is None

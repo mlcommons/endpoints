@@ -208,10 +208,10 @@ bfcl = [
 inference-endpoint = "inference_endpoint.main:run"
 
 [project.urls]
-Homepage = "https://github.com/mlperf/inference-endpoint"
-Documentation = "https://github.com/mlperf/inference-endpoint#readme"
-Repository = "https://github.com/mlperf/inference-endpoint.git"
-Issues = "https://github.com/mlperf/inference-endpoint/issues"
+Homepage = "https://github.com/mlcommons/endpoints"
+Documentation = "https://github.com/mlcommons/endpoints#readme"
+Repository = "https://github.com/mlcommons/endpoints.git"
+Issues = "https://github.com/mlcommons/endpoints/issues"
 
 [tool.ruff]
 target-version = "py312"
