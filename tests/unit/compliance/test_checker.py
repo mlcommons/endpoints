@@ -120,6 +120,21 @@ def test_config_lock_fails_on_violation(mutate):
 
 
 @pytest.mark.unit
+def test_config_lock_skips_single_stream_for_a_throughput_workload():
+    config = _passing_config()
+    config["settings"]["client"] = {"num_workers": 8, "max_connections": 72}
+    config["settings"]["load_pattern"]["target_concurrency"] = 24
+
+    checks = check_config_lock(config, single_stream=False)
+
+    assert {c.name for c in checks} == {"temperature==0", "seed==42"}
+    assert all(c.passed for c in checks)
+    assert not any(
+        c.passed for c in check_config_lock(config) if c.name == "single_stream"
+    )
+
+
+@pytest.mark.unit
 def test_accuracy_gate_passes_at_reference():
     checks = check_accuracy(_accuracy_results(86.23, 87.96, 995), GOLDEN, FACTORS, 995)
     assert all(c.passed for c in checks)
@@ -341,6 +356,8 @@ def test_check_submission_accuracy_dir(tmp_path):
     names = {c.name for c in report.checks}
     assert "accuracy:overall_accuracy" in names
     assert "min_sample_count" in names
+    # Qwen resolves to EDGE_SINGLE_STREAM, so the single-stream rule still applies.
+    assert "single_stream" in names
 
 
 @pytest.mark.unit
