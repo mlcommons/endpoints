@@ -25,6 +25,7 @@ import json
 import os
 
 import pytest
+from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.operations import Absent, Predicate
 from inference_endpoint.validation.point import Point
 from inference_endpoint.validation.ranges import Interval
@@ -40,6 +41,9 @@ from inference_endpoint.validation.tree import (
     SystemNode,
     _ArtifactBudgetExceeded,
 )
+
+# An accuracy entry whose pass scored every one of the gated set's 4 samples.
+_WHOLE = {"total_samples": 4, "response_counts": {"scored": 4}}
 
 
 def _tree(tmp_path, point_artifacts=None, system_artifacts=None):
@@ -167,6 +171,228 @@ class TestRead:
         assert error is None
         assert value["system_tps"] == 6000.0
         assert value["tps"] == 6000.0 and value["qps"] == 12.5
+
+    def _video_point(self, tmp_path, summary, model="wan-2.2-t2v-a14b"):
+        root = tmp_path / "acme"
+        point_dir = root / "results" / "sys" / model / "r8"
+        point_dir.mkdir(parents=True)
+        (point_dir / "result_summary.json").write_text(json.dumps(summary))
+        (point_dir / "point.yaml").write_text(f"model_name: {model}\nconcurrency: 8\n")
+        (point_dir / "system_desc.json").write_text(
+            json.dumps({"max_supported_concurrency": 64})
+        )
+        catalog = Catalog(
+            {"wan-2.2-t2v-a14b": {"frames_per_sample": 81}, "llm": {}}, {}
+        )
+        node = SubmissionNode.from_directory(root, ruleset=catalog)
+        return node.children[0].children[0].children[0]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "summary, fps, succeeded",
+        [
+            pytest.param(
+                {"qps": 1.0, "n_samples_completed": 4, "n_samples_failed": 0},
+                81.0,
+                4,
+                id="all-clips-generated",
+            ),
+            # qps counts failed samples; only the 3 generated clips give frames.
+            pytest.param(
+                {"qps": 1.0, "n_samples_completed": 4, "n_samples_failed": 1},
+                0.75 * 81,
+                3,
+                id="failed-clips-add-no-frames",
+            ),
+            pytest.param(
+                {"qps": "1.0", "n_samples_completed": "4", "n_samples_failed": "1"},
+                0.75 * 81,
+                3,
+                id="numeric-strings",
+            ),
+            pytest.param(
+                {
+                    "qps": 1.0,
+                    "n_samples_completed": 4,
+                    "n_samples_failed": 4,
+                    "n_samples_succeeded": 4,
+                },
+                0.0,
+                0,
+                id="uploaded-succeeded-count-is-replaced",
+            ),
+            pytest.param(
+                {
+                    "qps": 1.0,
+                    "n_samples_completed": 4,
+                    "n_samples_failed": 0,
+                    "system_fps": 1.0,
+                    "full_run_system_fps": 1.0,
+                    "system_tps": 1.0,
+                    "full_run_system_tps": 1.0,
+                },
+                81.0,
+                4,
+                id="uploaded-throughput-is-replaced",
+            ),
+        ],
+    )
+    def test_a_video_run_reads_its_system_fps(self, tmp_path, summary, fps, succeeded):
+        point = self._video_point(tmp_path, {"tps": None, **summary})
+        value, error = point.read("result_summary.json")
+        assert error is None
+        assert value["system_fps"] == pytest.approx(fps)
+        assert value["full_run_system_fps"] == pytest.approx(fps)
+        assert value["n_samples_succeeded"] == succeeded
+        assert "system_tps" not in value
+        assert "full_run_system_tps" not in value
+        assert value["tps"] is None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "summary, model",
+        [
+            pytest.param(
+                {"qps": None, "n_samples_completed": 4, "n_samples_failed": 0},
+                "wan-2.2-t2v-a14b",
+                id="no-qps",
+            ),
+            pytest.param({"qps": 1.0}, "wan-2.2-t2v-a14b", id="no-sample-counts"),
+            # A token model keeps a null tps unaliased.
+            pytest.param({"qps": 1.0}, "llm", id="token-model"),
+        ],
+    )
+    def test_no_throughput_is_derived(self, tmp_path, summary, model):
+        point = self._video_point(tmp_path, {"tps": None, **summary}, model=model)
+        value, _ = point.read("result_summary.json")
+        assert "system_fps" not in value
+        assert "system_tps" not in value
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "summary, throughput",
+        [
+            ({"qps": 1.0, "n_samples_completed": 4, "n_samples_failed": 1}, 60.75),
+            # No sample counts, so no frame rate; an uploaded system_tps is no
+            # stand-in.
+            ({"tps": 999.0, "system_tps": 999.0}, None),
+        ],
+    )
+    def test_a_video_point_throughput_is_system_fps(
+        self, tmp_path, summary, throughput
+    ):
+        node = self._video_point(tmp_path, {"tps": None, **summary})
+        if throughput is None:
+            with pytest.raises(ValueError, match="system_fps"):
+                Point.from_node(node)
+        else:
+            assert Point.from_node(node).system_tps == pytest.approx(throughput)
+
+    def _gated_point(self, tmp_path, accuracy):
+        root = tmp_path / "acme"
+        point_dir = root / "results" / "sys" / "wan-2.2-t2v-a14b" / "r8"
+        point_dir.mkdir(parents=True)
+        (point_dir / "point.yaml").write_text("model_name: wan-2.2-t2v-a14b\n")
+        (point_dir / "accuracy_results.json").write_text(json.dumps(accuracy))
+        target = {"vbench_score": {"lower": 70.0, "factor": 0.5}}
+        shape = {"unit_samples": 4, "num_repeats": 1, "targets": target}
+        entry = {"accuracy_datasets": {"wan22_vbench": shape}}
+        catalog = Catalog({"wan-2.2-t2v-a14b": entry}, {})
+        node = SubmissionNode.from_directory(root, ruleset=catalog)
+        return node.children[0].children[0].children[0]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "scores, unmet, extra",
+        [
+            ([{"dataset_name": "wan22_vbench", "score": 35.0, **_WHOLE}], [], {}),
+            (
+                [{"dataset_name": "wan22_vbench", "score": 34.9, **_WHOLE}],
+                ["wan22_vbench"],
+                {},
+            ),
+            (
+                [{"dataset_name": "other", "score": 99.0, **_WHOLE}],
+                ["wan22_vbench"],
+                {},
+            ),
+            # An uploaded gate view is replaced.
+            (
+                [{"dataset_name": "wan22_vbench", "score": 1.0, **_WHOLE}],
+                ["wan22_vbench"],
+                {"gates_unmet": []},
+            ),
+        ],
+    )
+    def test_the_catalog_gate_is_judged_per_set(self, tmp_path, scores, unmet, extra):
+        point = self._gated_point(tmp_path, {"accuracy_scores": scores, **extra})
+        value, _ = point.read("accuracy_results.json")
+        assert value["gates"]["wan22_vbench"]["gate"] == 35.0
+        assert value["gates_unmet"] == unmet
+        assert value["gates_checked"] == 1
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            # Failed clips drop out of the VBench mean, not out of the count.
+            {"total_samples": 4, "response_counts": {"scored": 3}},
+            # A shorter prompt file under the gated set's name.
+            {"total_samples": 2, "response_counts": {"scored": 2}},
+            {**_WHOLE, "complete": False},
+            {"total_samples": 4},
+        ],
+    )
+    def test_a_partial_pass_does_not_meet_the_gate(self, tmp_path, shape):
+        scores = [{"dataset_name": "wan22_vbench", "score": 99.0, **shape}]
+        point = self._gated_point(tmp_path, {"accuracy_scores": scores})
+        value, _ = point.read("accuracy_results.json")
+        assert value["gates"]["wan22_vbench"]["required_samples"] == 4
+        assert value["gates_unmet"] == ["wan22_vbench"]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "document, view",
+        [
+            pytest.param(
+                {
+                    "accuracy_scores": [
+                        {"dataset_name": "wan22_vbench", "score": 1.0},
+                        {"dataset_name": "bad", "score": True},
+                        {"score": 2.0},
+                    ]
+                },
+                {"wan22_vbench": 1.0},
+                id="by-dataset-name",
+            ),
+            pytest.param(
+                {
+                    "accuracy_scores": [
+                        {"dataset_name": "wan22_vbench", "score": 70.0},
+                        {"dataset_name": "wan22_vbench", "score": 5.0},
+                        {"dataset_name": "other", "score": 1.0},
+                    ]
+                },
+                {"other": 1.0},
+                id="a-set-scored-twice-is-left-out",
+            ),
+            pytest.param(
+                {
+                    "accuracy_scores": [{"dataset_name": "wan22_vbench", "score": 5.0}],
+                    "score_by_dataset": {"wan22_vbench": 99.0},
+                },
+                None,
+                id="an-uploaded-view-is-never-read",
+            ),
+            pytest.param({"accuracy_scores": "none"}, None, id="unusable-scores"),
+        ],
+    )
+    def test_the_checker_builds_the_score_view(self, tmp_path, document, view):
+        point = self._point(tmp_path, {"accuracy_results.json": document})
+        value, _ = point.read("accuracy_results.json")
+        assert value.get("score_by_dataset") == view
+        if view is None:
+            assert "score_by_dataset" not in value
 
     @pytest.mark.unit
     def test_an_explicit_system_tps_wins_over_the_client_alias(self, tmp_path):

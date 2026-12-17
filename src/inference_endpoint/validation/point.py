@@ -150,7 +150,8 @@ class Point:
             a dedicated Offline run.
         concurrency (int): The run's declared point concurrency (§8.3).
         system_tps (float): §4.1's aggregate metric in the run's
-            `result_summary.json` (§8.1).
+            `result_summary.json` (§8.1): `system_tps` for a token benchmark,
+            `system_fps` (frames/s) for a video one.
         system_desc (Mapping[str, Any]): This run's own `system_desc.json` fields
             (§8.2.1).
         node (Node | None): The run directory's tree node. `None` on a
@@ -201,7 +202,8 @@ class Point:
 
         Per §8.2.1/§8.3 the run carries its own `system_desc.json` and
         `point.yaml`. `system_tps` is §4.1's aggregate metric in the run's
-        `result_summary.json` (§8.1), not a `point.yaml` field.
+        `result_summary.json` (§8.1), not a `point.yaml` field; a video model
+        (the catalog's `frames_per_sample`) reports it as `system_fps`.
 
         Args:
             node (Node): The `r<N>` run directory's tree node.
@@ -227,8 +229,11 @@ class Point:
             f"{node.dir}/system_desc.json",
         )
         summary = _mapping_artifact(node, "result_summary.json")
+        throughput_key = (
+            "system_tps" if node.frames_per_sample() is None else "system_fps"
+        )
         system_tps = _finite_fact(
-            summary, "system_tps", f"{node.dir}/result_summary.json"
+            summary, throughput_key, f"{node.dir}/result_summary.json"
         )
         runtime_settings = config.get("runtime_settings")
         settings = runtime_settings if isinstance(runtime_settings, Mapping) else {}
