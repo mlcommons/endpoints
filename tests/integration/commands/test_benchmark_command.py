@@ -219,14 +219,13 @@ class TestBenchmarkCommandIntegration:
 
         Exercises config block → run_audit orchestrator → AuditResult. Asserts
         both phase subdirs are created, every request of both phases completes,
-        the configured threshold reaches the verdict, and the files on disk
-        match the returned result.
+        the configured threshold reaches the verdict, the verdict agrees with
+        the recorded QPS, and the files on disk match the returned result.
 
-        The PASS/FAIL verdict itself is not asserted: it compares QPS over a few
-        milliseconds of 5 requests, where scheduler noise alone can move the
-        audit/reference ratio past 2x, which no allowed threshold (< 1) accepts.
-        The verdict and its boundary are unit-tested in
-        tests/unit/compliance/test_output_caching.py.
+        PASS is not required: the verdict compares QPS over a few milliseconds
+        of 5 requests, where scheduler noise alone can move the audit/reference
+        ratio past 2x, which no allowed threshold (< 1) accepts. The verdict
+        boundary is unit-tested in tests/unit/compliance/test_output_caching.py.
         """
         config = BenchmarkConfig(
             type=test_type,
@@ -260,6 +259,10 @@ class TestBenchmarkCommandIntegration:
         assert details["audit_requested"] == details["audit_completed"] == 5
         assert details["ref_qps"] > 0
         assert details["audit_qps"] > 0
+        # Either verdict is acceptable, but it must follow from the recorded QPS.
+        assert result.passed == (
+            details["audit_qps"] < details["ref_qps"] * (1 + details["threshold"])
+        )
         # The written record and validator marker mirror the returned result.
         result_path = tmp_path / "audit" / "audit_output_caching_test.json"
         assert json.loads(result_path.read_text()) == {
