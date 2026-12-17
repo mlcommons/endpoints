@@ -13,8 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+
+import inference_endpoint
 import pytest
 from inference_endpoint import metrics
+from inference_endpoint.compliance.checker import _resolve_model
 from inference_endpoint.config.ruleset_registry import (
     get_ruleset,
     list_rulesets,
@@ -38,6 +42,7 @@ from inference_endpoint.config.schema import (
     TestType,
 )
 from inference_endpoint.config.user_config import UserConfig
+from inference_endpoint.validation.catalog import Catalog
 
 
 @pytest.mark.unit
@@ -172,10 +177,18 @@ def test_register_ruleset_rejects_duplicate():
 
 @pytest.mark.unit
 def test_v6_1_latency_targets_match_v5_1():
-    """Only the round seeds rotate; per-model targets are identical."""
+    """The round seeds rotate; v5.1's per-model targets carry over unchanged.
+
+    v6.1 adds the text_to_video model on top (see
+    test_t2v_model_is_in_the_v6_1_round).
+    """
     v5_1 = get_ruleset("mlperf-inference-v5.1")
     v6_1 = get_ruleset("mlperf-inference-v6.1")
-    assert v6_1.benchmark_rulesets == v5_1.benchmark_rulesets
+    carried = {
+        m: r for m, r in v6_1.benchmark_rulesets.items() if m in v5_1.benchmark_rulesets
+    }
+    assert carried == v5_1.benchmark_rulesets
+    assert set(v6_1.benchmark_rulesets) - set(carried) == {models.Wan2_2_T2V_A14B}
     # v6.1 holds an independent copy, not a shared reference to v5.1's dict.
     assert v6_1.benchmark_rulesets is not v5_1.benchmark_rulesets
     # Anchor on a concrete target so the equality above verifies real structure.
@@ -216,6 +229,34 @@ def test_edge_model_accuracy_gate():
 
 
 @pytest.mark.unit
+def test_t2v_model_is_in_the_v6_1_round():
+    ruleset = get_ruleset("mlperf-inference-v6.1")
+    model = _resolve_model(ruleset, "wan-2.2-t2v-a14b")
+    assert model is models.Wan2_2_T2V_A14B
+    assert model.dataset is datasets.Wan22T2VPrompts
+    assert model.dataset.size == 248
+    assert model.dataset.metadata["scorer"] == "vbench"
+    assert model.golden_accuracy[0] == "bf16"
+    rules = ruleset.benchmark_rulesets[model][OptimizationPriority.THROUGHPUT]
+    assert rules.min_sample_count_valid == 50
+
+
+@pytest.mark.unit
+def test_the_checker_catalog_and_the_round_agree_on_the_t2v_gate():
+    # Two copies by necessity (the round's model entry is the client's view of
+    # the model, the cohort catalog the submission checker's); pin them to each
+    # other.
+    cohort = Path(inference_endpoint.__file__).parent / "config" / "cohorts"
+    catalog = Catalog.from_directory(cohort / "2026-10-C1" / "ruleset")
+    _, golden = models.Wan2_2_T2V_A14B.golden_accuracy
+    (settings,) = models.Wan2_2_T2V_A14B.accuracy_target_settings
+    (factor,) = settings["vbench_score"]
+    assert catalog.accuracy_gates("wan-2.2-t2v-a14b") == {
+        "wan22_vbench": pytest.approx(golden["vbench_score"] * factor)
+    }
+
+
+@pytest.mark.unit
 def test_edge_ruleset_model_lookup():
     model = models.Qwen3_6_27B
     assert model in EDGE_CURRENT.benchmark_rulesets
@@ -248,6 +289,12 @@ def test_edge_ruleset_apply_user_config():
 # Verbatim from mlcommons/endpoints_policies seedset.yaml, cohort 2026-10-C1 set A.
 _EP_SCHED_SEED = 10487924139932647040
 _EP_SAMPLE_SEED = 586478644936801402
+# Verbatim from mlcommons/endpoints_policies seedset.yaml, cohort 2026-11-C0 set B.
+_EP_B_SCHED_SEED = 17312635550606430962
+_EP_B_SAMPLE_SEED = 6679150691998295617
+# Verbatim from mlcommons/endpoints_policies seedset.yaml, cohort 2026-12-C0 set C.
+_EP_C_SCHED_SEED = 15102648704164468186
+_EP_C_SAMPLE_SEED = 5702721951642215692
 
 
 @pytest.mark.unit
@@ -263,6 +310,20 @@ def test_endpoints_v1_0_official_seeds():
 
 
 @pytest.mark.unit
+def test_endpoints_v1_0_set_b_official_seeds():
+    ep = get_ruleset("mlperf-endpoints-v1.0-2026-11-C0-B")
+    assert ep.scheduler_rng_seed == _EP_B_SCHED_SEED
+    assert ep.sample_index_rng_seed == _EP_B_SAMPLE_SEED
+
+
+@pytest.mark.unit
+def test_endpoints_v1_0_set_c_official_seeds():
+    ep = get_ruleset("mlperf-endpoints-v1.0-2026-12-C0-C")
+    assert ep.scheduler_rng_seed == _EP_C_SCHED_SEED
+    assert ep.sample_index_rng_seed == _EP_C_SAMPLE_SEED
+
+
+@pytest.mark.unit
 def test_endpoints_ruleset_registered():
     assert get_ruleset("mlperf-endpoints-v1.0-2026-10-C1-A") is ENDPOINTS_CURRENT
     assert get_ruleset("mlperf-endpoints-current") is ENDPOINTS_CURRENT
@@ -274,9 +335,11 @@ def test_endpoints_ruleset_registered():
 def test_endpoints_seeds_differ_from_every_other_registered_ruleset():
     """Endpoints cohorts rotate independently of the other rulesets; a shared
     value would mean one of the two was transcribed from the wrong source."""
-    for other in [*ALL_ROUNDS, EDGE_CURRENT]:
-        assert ENDPOINTS_CURRENT.scheduler_rng_seed != other.scheduler_rng_seed
-        assert ENDPOINTS_CURRENT.sample_index_rng_seed != other.sample_index_rng_seed
+    for ep in ENDPOINTS_ALL:
+        for other in [*ALL_ROUNDS, EDGE_CURRENT, *ENDPOINTS_ALL]:
+            if other is not ep:
+                assert ep.scheduler_rng_seed != other.scheduler_rng_seed
+                assert ep.sample_index_rng_seed != other.sample_index_rng_seed
 
 
 @pytest.mark.unit

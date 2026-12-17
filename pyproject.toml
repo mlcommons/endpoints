@@ -22,12 +22,12 @@ conflicts = [
 # CVE floors for transitive deps we don't declare directly. click is pulled in
 # via transformers -> typer; 8.3.2 carries PYSEC-2026-2132 (fixed in 8.3.3).
 # setuptools is pulled in via pbr/torch; 82.0.1 carries PYSEC-2026-3447 (fixed
-# in 83.0.0).
+# in 83.0.0) and 83.0.0 carries GHSA-xmj3-9gf7-h52w (fixed in 84.1.0).
 # fsspec (datasets) and multidict (aiohttp) require fixes for CVE-2026-104851
 # and CVE-2026-104874, respectively.
 constraint-dependencies = [
     "click>=8.3.3",
-    "setuptools>=83.0.0",
+    "setuptools>=84.1.0",
     "fsspec>=2026.6.0",
     "multidict>=6.9.1",
 ]
@@ -138,12 +138,18 @@ dev = [
     # every resolution fork. Because bfcl conflicts with this extra (see
     # [tool.uv].conflicts), these floors force uv to fork filelock/virtualenv:
     # patched here, pinned only inside the bfcl fork. Closes CVE-2025-68146 /
-    # CVE-2026-22701 (filelock) and CVE-2026-22702 (virtualenv).
-    "filelock>=3.20.3",
-    "virtualenv==21.14.9",
+    # CVE-2026-22701 / CVE-2026-112907 / CVE-2026-112913 / CVE-2026-112940 /
+    # the 30 advisories CVE-2026-144333 through CVE-2026-144405 (fixed in 4.3.0)
+    # (filelock) and CVE-2026-22702 / CVE-2026-113713 / CVE-2026-115586
+    # (virtualenv).
+    "filelock>=4.3.0",
+    "virtualenv==21.14.13",
     # pip is pulled in transitively (pip-audit -> pip-api -> pip); force past
     # PYSEC-2026-3721 (fixed in 26.2), which otherwise fails `uv run pip-audit`.
     "pip==26.2",
+    # msgpack is pulled in transitively (pip-audit -> cachecontrol -> msgpack);
+    # force past CVE-2026-114613 (fixed in 1.2.3).
+    "msgpack==1.2.3",
 ]
 test = [
     # Includes optional dependencies for full test coverage
@@ -180,10 +186,7 @@ rouge = [
     # NOTE: not self-contained at runtime - nltk needs the punkt/punkt_tab
     # corpora and evaluate.load("rouge") fetches its metric script from the HF
     # Hub, so an offline image must prefetch both.
-    # nltk advisory PYSEC-2026-3740 has no fixed release and is ignored in CI's
-    # pip-audit (affected APIs unused); tracked in
-    # https://github.com/mlcommons/endpoints/issues/520
-    "nltk==3.10.3",
+    "nltk==3.10.4",
     "evaluate==0.4.6",
     "rouge-score==0.1.2",
 ]
@@ -204,10 +207,10 @@ bfcl = [
 inference-endpoint = "inference_endpoint.main:run"
 
 [project.urls]
-Homepage = "https://github.com/mlperf/inference-endpoint"
-Documentation = "https://github.com/mlperf/inference-endpoint#readme"
-Repository = "https://github.com/mlperf/inference-endpoint.git"
-Issues = "https://github.com/mlperf/inference-endpoint/issues"
+Homepage = "https://github.com/mlcommons/endpoints"
+Documentation = "https://github.com/mlcommons/endpoints#readme"
+Repository = "https://github.com/mlcommons/endpoints.git"
+Issues = "https://github.com/mlcommons/endpoints/issues"
 
 [tool.ruff]
 target-version = "py312"

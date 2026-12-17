@@ -4,7 +4,7 @@
 # Steps:
 #   1. Download the WAN 2.2 weights from HuggingFace.
 #   2. Launch trtllm-serve in a separate shell.
-#   3. Run the offline benchmark from this script.
+#   3. Run one performance point (concurrency 1 by default) from this script.
 #
 # Prerequisites: Python 3.12, a GPU host with trtllm-serve installed,
 # and HuggingFace credentials (`huggingface-cli login`) — the WAN 2.2
@@ -28,6 +28,6 @@ huggingface-cli download "${MODEL_REPO}" --local-dir "${MODEL_DIR}"
 #      trtllm-serve "${MODEL_DIR}" --host 0.0.0.0 --port 8000 \
 #          --backend pytorch --task text_to_video
 #
-# 3. Run the offline benchmark.
-inference-endpoint benchmark from-config \
-    --config "${SCRIPT_DIR}/offline_wan22.yaml"
+# 3. Run one performance point.
+CONCURRENCY="${CONCURRENCY:-1}" inference-endpoint benchmark from-config \
+    --config "${SCRIPT_DIR}/endpoints_point_wan22_perf.yaml"

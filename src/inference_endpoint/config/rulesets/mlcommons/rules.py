@@ -290,8 +290,19 @@ _v6_1 = RoundRuleset(
     benchmark_rulesets={
         # Keep the model-singleton keys; deep-copy only the per-model rules so
         # v6.1's mutable leaves (e.g. reported_metrics) can't leak into v5.1.
-        model: copy.deepcopy(rules)
-        for model, rules in _v5_1.benchmark_rulesets.items()
+        **{
+            model: copy.deepcopy(rules)
+            for model, rules in _v5_1.benchmark_rulesets.items()
+        },
+        # MLPerf Inference text_to_video: a video model has no token latencies,
+        # so the per-query ruleset carries only the 50-sample performance floor
+        # (the accuracy run still covers all 248 prompts).
+        models.Wan2_2_T2V_A14B: {
+            OptimizationPriority.THROUGHPUT: PerQueryRuleset(
+                min_sample_count_valid=50,
+                reported_metrics=[],
+            )
+        },
     },
 )
 
@@ -367,9 +378,32 @@ _endpoints_v1_0_2026_10_C1_A = RoundRuleset(
     benchmark_rulesets={},
 )
 
+# Set B, cohort 2026-11-C0; `model_seed` unpinned as for set A:
+# https://github.com/mlcommons/endpoints_policies/blob/aa7537c656a514db74b1dc607d1996c323954658/seedset.yaml
+_endpoints_v1_0_2026_11_C0_B = RoundRuleset(
+    version="endpoints-v1.0-2026-11-C0-B",
+    scheduler_rng_seed=17312635550606430962,
+    sample_index_rng_seed=6679150691998295617,
+    benchmark_rulesets={},
+)
+
+# Set C, cohort 2026-12-C0; `model_seed` unpinned as for set A:
+# https://github.com/mlcommons/endpoints_policies/blob/aab7b22af6b969d279506dddf334288fbf8d94c9/seedset.yaml
+_endpoints_v1_0_2026_12_C0_C = RoundRuleset(
+    version="endpoints-v1.0-2026-12-C0-C",
+    scheduler_rng_seed=15102648704164468186,
+    sample_index_rng_seed=5702721951642215692,
+    benchmark_rulesets={},
+)
+
 # Every published cohort stays registered: a submission binds to one set for
 # its full update window, so an older set must keep resolving after a newer
 # one is published. Add new sets here, do not replace.
-ENDPOINTS_ALL = [_endpoints_v1_0_2026_10_C1_A]
+ENDPOINTS_ALL = [
+    _endpoints_v1_0_2026_10_C1_A,
+    _endpoints_v1_0_2026_11_C0_B,
+    _endpoints_v1_0_2026_12_C0_C,
+]
 
+# Stays on set A: advancing it would re-seed runs bound via mlperf-endpoints-current.
 ENDPOINTS_CURRENT = _endpoints_v1_0_2026_10_C1_A

@@ -57,7 +57,10 @@ from inference_endpoint.commands.benchmark.accuracy import (
     write_accuracy_results,
 )
 from inference_endpoint.commands.benchmark.full_run_osl import full_run_osl_for_report
-from inference_endpoint.commands.benchmark.pipeline import MetricsPipeline
+from inference_endpoint.commands.benchmark.pipeline import (
+    MetricsPipeline,
+    resolve_token_count_source,
+)
 from inference_endpoint.commands.benchmark.profiling import (
     ProfileController,
     write_profiling_section,
@@ -80,7 +83,7 @@ from inference_endpoint.config.schema import (
     TestMode,
     TestType,
 )
-from inference_endpoint.core.types import PhaseType, QueryResult
+from inference_endpoint.core.types import PhaseType, QueryResult, TokenCountSource
 from inference_endpoint.dataset_manager.agentic_inference_dataset import (
     AgenticInferenceDataset,
 )
@@ -108,6 +111,9 @@ from inference_endpoint.load_generator.session import (
     SessionResult,
 )
 from inference_endpoint.metrics.report import Report
+from inference_endpoint.openai.types import requests_multiple_choices
+from inference_endpoint.utils.version import get_version_info
+from inference_endpoint.videogen.adapter import VideoGenAdapter
 
 if TYPE_CHECKING:
     from inference_endpoint.async_utils.event_publisher import EventPublisherService
@@ -191,6 +197,7 @@ class BenchmarkContext:
     dataloader: Dataset | None
     rt_settings: RuntimeSettings | None
     total_samples: int
+    token_count_source: TokenCountSource
     eval_configs: list[AccuracyConfiguration] = field(default_factory=list)
     affinity_plan: AffinityPlan | None = None
 
@@ -253,9 +260,6 @@ def _check_tokenizer_exists(model_name: str) -> bool:
         return True
     except Exception as e:
         logger.warning(f"Could not verify tokenizer for {model_name}: {e}")
-        logger.warning(
-            "Continuing without tokenizer (ISL/OSL/TPOT metrics will be unavailable)"
-        )
         return False
 
 
@@ -299,6 +303,88 @@ def _validate_accuracy_config_for_scorer(
             f"Dataset '{dataset_name}' uses scorer '{scorer_cls.SCORER_ID}'; "
             "accuracy_config.num_repeats must be 1 because the scorer runs "
             "externally once per benchmark."
+        )
+
+
+def _issued_datasets(
+    config: BenchmarkConfig,
+    dataloader: Dataset | None,
+    eval_configs: list[AccuracyConfiguration],
+) -> list[tuple[str, Dataset]]:
+    """Each distinct dataset whose rows are sent to the endpoint, with its name."""
+    issued: list[tuple[str, Dataset]] = []
+    if dataloader is not None:
+        perf_name = next(
+            (d.name for d in config.datasets if d.type == DatasetType.PERFORMANCE),
+            "performance",
+        )
+        issued.append((perf_name, dataloader))
+    for ec in eval_configs:
+        # The performance dataset's inline scorer reuses the loader above, and
+        # an external scorer never sends its rows to the endpoint.
+        if ec.dataset is not dataloader and not ec.scorer.SKIP_ENDPOINT_PHASE:
+            issued.append((ec.dataset_name, ec.dataset))
+    return issued
+
+
+def _check_multi_choice_rows(
+    datasets: list[tuple[str, Dataset]], *, token_count_source: TokenCountSource
+) -> None:
+    """Reject (server basis) or count and warn about (client basis) ``n > 1`` rows.
+
+    Server usage sums the tokens of all ``n`` choices, but only ``choices[0]``
+    is measured, so those rows have no usable server counts.
+    """
+    n_rows = 0
+    for name, dataset in datasets:
+        for index, row in enumerate(dataset.data or ()):
+            n = row.get("n")
+            if not requests_multiple_choices(n):
+                continue
+            if token_count_source is TokenCountSource.SERVER:
+                raise SetupError(
+                    f"Dataset '{name}': sample {index} sets n={n}. "
+                    "Server token usage sums all n choices but only choices[0] is "
+                    "measured; remove 'n' or set --token-count-source client "
+                    "(YAML: settings.token_count_source: client)."
+                )
+            n_rows += 1
+    if n_rows:
+        logger.warning(
+            "%d sample(s) set n > 1: server token usage sums all n choices but "
+            "only choices[0] is measured, so they get no server-reported "
+            "(*_server) token counts",
+            n_rows,
+        )
+
+
+def _check_submission_generation(
+    config: BenchmarkConfig, name: str, ds: Dataset
+) -> None:
+    """Refuse a video dataset that overrides reference-fixed settings in a submission run.
+
+    A run bound to a `submission_ref` generates what the reference fixes
+    (frames, steps, size, ...): the checker credits each clip with the
+    catalog's frames per sample, so a prompt row that changes them would be
+    scored for frames it never made. The loaded samples are checked, after the
+    dataset's `parser` remap and transforms, since those are what is sent.
+
+    Raises:
+        InputValidationError: When the dataset sets a locked field.
+    """
+    if config.submission_ref is None:
+        return
+    if config.endpoint_config.api_type != APIType.VIDEOGEN:
+        return
+    fields: set[str] = set()
+    for row in ds.data or ():
+        fields.update(row)
+    overrides = VideoGenAdapter.submission_overrides(fields)
+    if overrides:
+        raise InputValidationError(
+            f"Dataset '{name}' sets {', '.join(overrides)} per prompt; a "
+            "submission run (submission_ref) generates with the reference "
+            "settings, so remove these fields."
         )
 
 
@@ -357,6 +443,7 @@ def _load_datasets(
         # so this cannot raise for a validated config.
         ds_model_params = acc_cfg.effective_generation_config(config.model_params)
         ds.load(api_type=config.endpoint_config.api_type, model_params=ds_model_params)
+        _check_submission_generation(config, acc_cfg.name, ds)
         logger.info(f"Loaded {ds} - {ds.num_samples()} samples")
         scorer_cls.preflight(extras)
         # TODO add tests and defaults
@@ -410,6 +497,7 @@ def _load_datasets(
             ) from e
         except Exception as e:
             raise SetupError(f"Failed to load dataset: {e}") from e
+        _check_submission_generation(config, perf_cfg.name, dataloader)
 
         # Fail fast on a warmup dataset that salt cannot bust — at load time,
         # before any worker/aggregator subprocess is spawned. with_salt() runs
@@ -471,6 +559,15 @@ def setup_benchmark(
     ``audit_run_spec``, when set, overrides the issue count and sample order
     for a compliance-audit phase (see ``commands/audit.py:run_audit``).
     """
+    # Pins source provenance for the process before any work runs; every report
+    # (main run and audit phases) records this value.
+    version_info = get_version_info()
+    logger.info(
+        "Endpoints %s, git SHA %s (source: %s)",
+        version_info["version"],
+        version_info["git_sha"] or "unknown",
+        version_info["git_sha_source"],
+    )
     # Accuracy-only runs force single-stream (1 worker / 1 connection) for
     # deterministic sample ordering. Bake it into the config here — before CPU
     # affinity, report_dir/config.yaml persistence, and RuntimeSettings — so the
@@ -515,7 +612,16 @@ def setup_benchmark(
     model_name = config.model_params.name
     tokenizer_override = config.model_params.tokenizer_name
     tokenizer_name: str | None
-    if tokenizer_override:
+    if config.endpoint_config.api_type == APIType.VIDEOGEN:
+        # A video response carries a file path in response_output (VBench reads
+        # it there), so tokenizing it would report OSL and TPS of a path string.
+        if tokenizer_override:
+            raise SetupError(
+                f"Tokenizer override '{tokenizer_override}' is not supported for "
+                "api_type videogen: video responses carry no tokens."
+            )
+        tokenizer_name = None
+    elif tokenizer_override:
         if not _check_tokenizer_exists(tokenizer_override):
             raise SetupError(
                 f"Tokenizer override '{tokenizer_override}' could not be verified. "
@@ -525,6 +631,22 @@ def setup_benchmark(
         tokenizer_name = tokenizer_override
     else:
         tokenizer_name = model_name if _check_tokenizer_exists(model_name) else None
+    token_count_source = resolve_token_count_source(config)
+    # A video run has no tokens to count, so neither basis has anything to warn of.
+    if tokenizer_name is None and config.endpoint_config.api_type != APIType.VIDEOGEN:
+        if token_count_source is TokenCountSource.CLIENT:
+            logger.warning(
+                "No tokenizer: ISL/OSL/TPOT are unavailable while the client "
+                "basis is primary; the *_server ISL/OSL/TPOT blocks are "
+                "reported when the server returns usage. Set --tokenizer "
+                "(model_params.tokenizer_name) or --token-count-source server "
+                "(settings.token_count_source)"
+            )
+        else:
+            logger.warning(
+                "No tokenizer: the *_client ISL/OSL/TPOT blocks are unavailable; "
+                "ISL/OSL/TPOT use server-reported usage"
+            )
 
     # Streaming
     logger.info(
@@ -534,6 +656,10 @@ def setup_benchmark(
 
     # Datasets
     dataloader, eval_configs = _load_datasets(config, report_dir, test_mode)
+    _check_multi_choice_rows(
+        _issued_datasets(config, dataloader, eval_configs),
+        token_count_source=token_count_source,
+    )
 
     rt_settings: RuntimeSettings | None = None
     total_samples = 0
@@ -602,6 +728,7 @@ def setup_benchmark(
         total_samples=total_samples,
         eval_configs=eval_configs,
         affinity_plan=affinity_plan,
+        token_count_source=token_count_source,
     )
 
 
@@ -853,6 +980,7 @@ async def _run_benchmark_async(
         event_log_dir=event_log_dir,
         metrics_output_dir=metrics_output_dir,
         loop=loop,
+        token_count_source=ctx.token_count_source,
     )
     report: Report | None = None
     profiler: ProfileController
@@ -1229,7 +1357,11 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
         if aborted:
             logger.warning("Run aborted — skipping accuracy scoring on partial data")
         else:
-            full_run_osl = full_run_osl_for_report(ctx.report_dir, ctx.tokenizer_name)
+            full_run_osl = full_run_osl_for_report(
+                ctx.report_dir,
+                ctx.tokenizer_name,
+                token_count_source=ctx.token_count_source,
+            )
             accuracy_scores = score_accuracy(ctx, result)
     except KeyboardInterrupt:
         if report is not None:
@@ -1266,7 +1398,9 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
 
     # Emit the accuracy results as a focused artifact under accuracy/. Written
     # after the report artifacts so a write failure here can't discard them.
-    write_accuracy_results(ctx.report_dir, accuracy_scores)
+    write_accuracy_results(
+        ctx.report_dir, accuracy_scores, token_count_source=ctx.token_count_source
+    )
 
 
 def run_benchmark(
@@ -1319,14 +1453,8 @@ def run_benchmark(
                 )
             if bench.report is None:
                 raise ExecutionError("Benchmark produced no usable metrics report")
-            if not (report := bench.report).complete:
-                if report.state == "complete" and report.n_samples_dropped == 0:
-                    raise ExecutionError("Metrics tokenization did not finish")
-                raise ExecutionError(
-                    "Benchmark report is incomplete "
-                    f"(state={report.state}, "
-                    f"n_samples_dropped={report.n_samples_dropped})"
-                )
+            if not bench.report.complete:
+                raise ExecutionError(bench.report.incomplete_reason())
         except KeyboardInterrupt:
             # Salvage results (finally), then propagate to main.py -> exit 130.
             logger.warning("Benchmark interrupted by user")

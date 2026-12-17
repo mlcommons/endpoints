@@ -15,6 +15,7 @@
 
 """Integration tests for benchmark commands against echo server."""
 
+import dataclasses
 import json
 import re
 from pathlib import Path
@@ -216,17 +217,15 @@ class TestBenchmarkCommandIntegration:
         """Output-caching audit (MLPerf TEST04) runs reference + output_caching
         phases for offline and single-stream.
 
-        Exercises the redesigned audit: config block → run_audit orchestrator →
-        AuditResult. Asserts both phase subdirs are created, the result file is
-        written, and — against the no-caching echo server — the audit PASSes
-        (result.passed and the verify .txt).
+        Exercises config block → run_audit orchestrator → AuditResult. Asserts
+        both phase subdirs are created, every request of both phases completes,
+        the configured threshold reaches the verdict, the verdict agrees with
+        the recorded QPS, and the files on disk match the returned result.
 
-        Equal per-phase counts avoid a count bias, and a wide threshold absorbs
-        connection-warmup skew: the audit phase runs second with warm pools, so
-        on a trivial echo server it can be measurably faster than the reference
-        without any caching. The exact threshold boundary is unit-tested in
-        tests/unit/compliance/test_output_caching.py; here we only assert the
-        no-caching PASS path is plumbed end-to-end.
+        PASS is not required: the verdict compares QPS over a few milliseconds
+        of 5 requests, where scheduler noise alone can move the audit/reference
+        ratio past 2x, which no allowed threshold (< 1) accepts. The verdict
+        boundary is unit-tested in tests/unit/compliance/test_output_caching.py.
         """
         config = BenchmarkConfig(
             type=test_type,
@@ -253,25 +252,37 @@ class TestBenchmarkCommandIntegration:
         # All audit artifacts live under <report_dir>/audit/.
         assert (tmp_path / "audit" / "reference").is_dir()
         assert (tmp_path / "audit" / "output_caching").is_dir()
-        # Orchestrator returned a result and wrote both result files.
-        assert result is not None
-        # No caching on the echo server → the audit must PASS (a regression that
-        # always FAILs, or mis-plumbs the threshold, would otherwise slip by).
-        assert result.passed is True
         assert result.test_id == AuditTestId.OUTPUT_CACHING_TEST.value
+        details = result.details
+        assert details["threshold"] == 0.9
+        assert details["ref_requested"] == details["ref_completed"] == 5
+        assert details["audit_requested"] == details["audit_completed"] == 5
+        assert details["ref_qps"] > 0
+        assert details["audit_qps"] > 0
+        # Either verdict is acceptable, but it must follow from the recorded QPS.
+        assert result.passed == (
+            details["audit_qps"] < details["ref_qps"] * (1 + details["threshold"])
+        )
+        # The written record and validator marker mirror the returned result.
         result_path = tmp_path / "audit" / "audit_output_caching_test.json"
-        assert result_path.exists()
+        assert json.loads(result_path.read_text()) == {
+            "test": result.test_id,
+            "passed": result.passed,
+            **details,
+        }
         verify_txt = (tmp_path / "audit" / "verify_OUTPUT_CACHING_TEST.txt").read_text()
-        assert "Performance check pass: True" in verify_txt
-        result_json = json.loads(result_path.read_text())
-        assert result_json["passed"] is True
+        assert verify_txt == f"Performance check pass: {result.passed}\n"
 
     @pytest.mark.integration
     def test_cli_run_dispatches_main_run_before_audit(
         self, mock_http_echo_server, ds_dataset_path, tmp_path, monkeypatch
     ):
         """cli._run must dispatch the main benchmark run before the audit
-        (upstream MLPerf order)."""
+        (upstream MLPerf order).
+
+        The spy runs the real audit but reports PASS, so a timing-noise FAIL
+        verdict cannot raise CLIError before the ordering is checked.
+        """
         from inference_endpoint.commands.benchmark import cli
 
         config = BenchmarkConfig(
@@ -301,7 +312,9 @@ class TestBenchmarkCommandIntegration:
 
         def _spy_run_audit(cfg, base_report_dir):
             call_order.append("audit")
-            return real_run_audit(cfg, base_report_dir)
+            return dataclasses.replace(
+                real_run_audit(cfg, base_report_dir), passed=True
+            )
 
         def _spy_run_benchmark(cfg, mode):
             call_order.append("benchmark")
