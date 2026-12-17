@@ -240,6 +240,13 @@ def check_accuracy(
             )
         )
 
+    raw_complete = entry.get("complete")
+    detail = f"complete={raw_complete!r}"
+    raw_missing = block.get("missing_samples")
+    if raw_missing is not None:
+        detail += f" missing_samples={raw_missing}"
+    checks.append(Check("accuracy_run_complete", raw_complete is True, detail))
+
     if min_samples is not None:
         raw_total = block.get("total_samples")
         total = _to_float(raw_total)
