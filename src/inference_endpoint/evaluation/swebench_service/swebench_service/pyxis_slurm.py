@@ -15,6 +15,10 @@ _RETRYABLE_PRELAUNCH_ERRORS = (
     "failed to connect to any sack sockets",
     "failed to create token",
     "curl: (56) connect tunnel failed",
+    "curl: (7) failed to connect",
+    "returned error code: 502",
+    "returned error code: 503",
+    "returned error code: 504",
     "unable to confirm allocation for job",
 )
 
