@@ -101,6 +101,12 @@ def _upload(tmp_path: Path) -> Path:
     return root
 
 
+@pytest.fixture(autouse=True)
+def fresh_ruleset_registry(monkeypatch):
+    """Start each registry-sensitive CLI test with no loaded rulesets."""
+    monkeypatch.setattr(ruleset_registry, "_RULESET_REGISTRY", {})
+
+
 class TestExitCodes:
     """Exit 0 reports-only/warning failures, 1 blocking, 2 refusal."""
 

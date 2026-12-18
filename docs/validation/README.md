@@ -37,7 +37,10 @@ Different curves may adopt different published sets.
 Each run's `point.yaml` must declare its selected set and a complete, matching
 runtime seed pair. Missing or partial pairs fail validation. A pair that
 disagrees with the selected set also fails, even when another pair agrees.
-Unknown set IDs fail membership validation.
+Unknown set IDs fail membership validation. Present runtime seeds must be
+integers, including when a document contains both policy-shaped and
+client-shaped seed keys. An explicit `null` is not an unset seed. Omit an unset
+field instead.
 
 The checks cover the scheduler and sample-index seeds. The optional `model_seed`
 remains policy metadata. Validation does not compare it with client artifacts.

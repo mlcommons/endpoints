@@ -172,7 +172,8 @@ for.
   explicitly supplied immutable policy. Otherwise, the memoizing
   `Catalog.seed_policy` property calls `load_seedset()` on its first access
   only. `initial_cohort` carries explicit input identity without policy I/O.
-  Hand-built catalogs have no implicit identity or policy.
+  Hand-built catalogs have no implicit identity. Their default policy is the
+  pinned manifest, loaded on first seed-policy access.
 
 - **`accuracy.py`** — canonical and producer-shaped accuracy document readers.
 

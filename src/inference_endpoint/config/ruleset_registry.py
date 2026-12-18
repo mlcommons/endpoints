@@ -88,7 +88,11 @@ def get_ruleset(name: str) -> BenchmarkSuiteRuleset:
         KeyError: If ruleset not found in registry
     """
     _ensure_mlcommons_registered()
-    if name not in _RULESET_REGISTRY and name in _MLCOMMONS_ENDPOINT_NAMES:
+    # A future seed set uses the policy's global version until its stable
+    # registry version is published above. It still needs the lazy lookup.
+    if name not in _RULESET_REGISTRY and (
+        name in _MLCOMMONS_ENDPOINT_NAMES or name.startswith("mlperf-endpoints-v")
+    ):
         _ensure_mlcommons_endpoints_registered()
     if name not in _RULESET_REGISTRY:
         available = list_rulesets()
