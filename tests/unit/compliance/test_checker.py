@@ -77,13 +77,18 @@ def _write_accuracy_results(tmp_path, payload: dict) -> None:
 
 
 def _accuracy_results(
-    overall: float | str, normalized: float | str, total: int | str
+    overall: float | str,
+    normalized: float | str,
+    total: int | str,
+    *,
+    complete: object = True,
 ) -> dict:
     return {
         "accuracy_scores": [
             {
                 "dataset_name": "bfcl_v4::function_calling",
                 "score": 0.8623,
+                "complete": complete,
                 "breakdown": {
                     "overall_accuracy": overall,
                     "normalized_single_turn_score": normalized,
@@ -120,6 +125,21 @@ def test_config_lock_fails_on_violation(mutate):
 
 
 @pytest.mark.unit
+def test_config_lock_skips_single_stream_for_a_throughput_workload():
+    config = _passing_config()
+    config["settings"]["client"] = {"num_workers": 8, "max_connections": 72}
+    config["settings"]["load_pattern"]["target_concurrency"] = 24
+
+    checks = check_config_lock(config, single_stream=False)
+
+    assert {c.name for c in checks} == {"temperature==0", "seed==42"}
+    assert all(c.passed for c in checks)
+    assert not any(
+        c.passed for c in check_config_lock(config) if c.name == "single_stream"
+    )
+
+
+@pytest.mark.unit
 def test_accuracy_gate_passes_at_reference():
     checks = check_accuracy(_accuracy_results(86.23, 87.96, 995), GOLDEN, FACTORS, 995)
     assert all(c.passed for c in checks)
@@ -144,7 +164,7 @@ def test_accuracy_gate_fails_below_threshold():
 @pytest.mark.unit
 def test_accuracy_gate_fails_when_no_metric_applies():
     # A score is present but the golden/factor tables carry no key that
-    # intersects _ACCURACY_METRIC_KEYS: the loop appends zero accuracy checks,
+    # intersects _GATE_METRIC_KEYS: the loop appends zero accuracy checks,
     # so without the explicit guard the gate would silently PASS. It must FAIL.
     checks = check_accuracy(_accuracy_results(86.23, 87.96, 995), {}, {}, None)
     applicable = next(c for c in checks if c.name == "accuracy_metric_applicable")
@@ -256,6 +276,109 @@ def test_accuracy_gate_reports_missing_when_no_overall_anywhere():
     assert "missing" in overall.detail
 
 
+def _wer_results(score: float, total: int, *, missing: int = 0) -> dict:
+    """A WER-shaped entry (the keys the gate reads): corpus-level block with no
+    ``subset_scores`` and no overall, headline on the entry's scalar score."""
+    return {
+        "accuracy_scores": [
+            {
+                "dataset_name": "whisper_librispeech",
+                "score": score,
+                "complete": missing == 0,
+                "breakdown": {
+                    "wer_percent": 100.0 - score,
+                    "total_samples": total,
+                    "missing_samples": missing,
+                },
+            }
+        ]
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "score, expect_pass",
+    [
+        (97.9329, True),  # at the reference
+        (96.9536, True),  # just above 0.99 x 97.9329 = 96.953571
+        (96.9535, False),  # just below it
+    ],
+)
+def test_accuracy_gate_evaluates_the_wer_metric(score, expect_pass):
+    """Whisper's golden metric is ``accuracy``; the gate must compare it through
+    the entry-score fallback rather than report that no metric applied."""
+    _, golden = models.Whisper_large_v3.golden_accuracy
+    factors = models.Whisper_large_v3.accuracy_target_settings[0]
+    checks = check_accuracy(_wer_results(score, 1633), golden, factors, 1633)
+
+    overall = next(c for c in checks if c.name == "accuracy:overall_accuracy")
+    assert overall.passed is expect_pass
+    assert not any(c.name == "accuracy_metric_applicable" for c in checks)
+
+
+@pytest.mark.unit
+def test_accuracy_gate_fails_an_incomplete_run_that_clears_the_floor():
+    _, golden = models.Whisper_large_v3.golden_accuracy
+    factors = models.Whisper_large_v3.accuracy_target_settings[0]
+    results = _wer_results(97.5, 1633, missing=3)
+
+    checks = check_accuracy(results, golden, factors, 1633)
+
+    assert next(c for c in checks if c.name == "accuracy:overall_accuracy").passed
+    assert next(c for c in checks if c.name == "min_sample_count").passed
+    complete = next(c for c in checks if c.name == "accuracy_run_complete")
+    assert not complete.passed
+    assert "missing_samples=3" in complete.detail
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("complete", [True, False, None, "true", 1])
+def test_accuracy_run_complete_passes_only_on_true(complete):
+    results = _accuracy_results(86.23, 87.96, 995, complete=complete)
+
+    checks = check_accuracy(results, GOLDEN, FACTORS, 995)
+
+    check = next(c for c in checks if c.name == "accuracy_run_complete")
+    assert check.passed is (complete is True)
+
+
+@pytest.mark.unit
+def test_accuracy_run_complete_fails_when_unrecorded():
+    results = _accuracy_results(86.23, 87.96, 995)
+    del results["accuracy_scores"][0]["complete"]
+
+    checks = check_accuracy(results, GOLDEN, FACTORS, 995)
+
+    assert not next(c for c in checks if c.name == "accuracy_run_complete").passed
+
+
+@pytest.mark.unit
+def test_check_submission_fails_an_incomplete_accuracy_run(tmp_path):
+    _write_valid_config(tmp_path)
+    _write_accuracy_results(
+        tmp_path, _accuracy_results(86.23, 87.96, 995, complete=False)
+    )
+
+    report = check_submission(tmp_path, "mlperf-edge-current", "qwen3.6-27b")
+
+    assert not report.passed
+    assert not next(
+        c for c in report.checks if c.name == "accuracy_run_complete"
+    ).passed
+
+
+@pytest.mark.unit
+def test_accuracy_gate_reads_min_samples_from_the_wer_breakdown():
+    _, golden = models.Whisper_large_v3.golden_accuracy
+    factors = models.Whisper_large_v3.accuracy_target_settings[0]
+
+    passing = check_accuracy(_wer_results(97.9329, 1633), golden, factors, 1633)
+    assert next(c for c in passing if c.name == "min_sample_count").passed
+
+    short = check_accuracy(_wer_results(97.9329, 1632), golden, factors, 1633)
+    assert not next(c for c in short if c.name == "min_sample_count").passed
+
+
 @pytest.mark.unit
 def test_perf_validity_passes_when_observed_matches_expected():
     # issued (1007) > expected (1006): a complete run observes every *scorable*
@@ -291,6 +414,8 @@ def test_check_submission_accuracy_dir(tmp_path):
     names = {c.name for c in report.checks}
     assert "accuracy:overall_accuracy" in names
     assert "min_sample_count" in names
+    # Qwen resolves to EDGE_SINGLE_STREAM, so the single-stream rule still applies.
+    assert "single_stream" in names
 
 
 @pytest.mark.unit

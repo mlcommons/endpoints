@@ -146,6 +146,14 @@ Mixtral8x7B = _Model(
     dataset=datasets.TextGenComplex,
 )
 
+Whisper_large_v3 = _Model(
+    "whisper-large-v3",
+    golden_accuracy=("bfloat16", {"accuracy": 97.9329}),
+    accuracy_target_settings=[{"accuracy": (0.99,)}],
+    dataset=datasets.LibriSpeechDevAll,
+    use_equal_issue_mode=False,
+)
+
 # Wan2.2 text-to-video, the MLPerf Inference text_to_video reference. golden_accuracy
 # is the BF16 VBench reference (mean of 6 dimensions, 0-100, the scale VBenchScorer
 # reports). The gate is 99% of it: 69.7752.
