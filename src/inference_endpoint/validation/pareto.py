@@ -391,18 +391,6 @@ class Pareto:
         entry = catalog.models.get(model_name)
         return entry if isinstance(entry, Mapping) else None
 
-    def structure_misses(self) -> tuple[str, ...]:
-        """Captured submission-structure ruleset misses."""
-        return _structure_misses(self)
-
-    def input_shape(self) -> str:
-        """Whether the captured input is a submission root or a system root."""
-        return _input_shape(self)
-
-    def unresolved_shared_paths(self) -> tuple[str, ...]:
-        """Shared source and documentation pointers that do not resolve."""
-        return _unresolved_shared_paths(self)
-
     def unknown_seed_sets(self) -> tuple[str, ...]:
         """Declared ids absent from the explicitly adopted seed policy."""
         return _unknown_seed_sets(self)
@@ -454,61 +442,17 @@ class Pareto:
         """
         return tuple(self._offline_partition()[0])
 
-    def accuracy_uncovered_regions(self) -> tuple[str, ...]:
-        """The mandatory regions without usable validation evidence."""
-        return _accuracy_uncovered_regions(self)
-
-    def accuracy_gate_misses(self) -> tuple[str, ...]:
-        """Accuracy evidence and target misses for this pareto's declared model."""
-        return _accuracy_gate_misses(self, self._catalog(), self._model_name())
-
-    def offline_points_missing_accuracy(self) -> tuple[int, ...]:
-        """The Offline points without usable validation evidence."""
-        return _offline_points_missing_accuracy(self)
-
-    def excess_accuracy_results(self) -> tuple[str, ...]:
-        """Validation results outside their permitted mandatory-point roles."""
-        return _excess_accuracy_results(self)
-
-    def entryless_accuracy_points(self) -> tuple[int, ...]:
-        """The readable accuracy documents without usable validation entries."""
-        return _entryless_accuracy_points(self)
-
-    def nodes_used_problems(self) -> tuple[str, ...]:
-        """Provision-allocation and parallelism evidence problems."""
-        return _nodes_used_problems(self)
-
-    def maximal_engagement_problems(self) -> tuple[str, ...]:
-        """Evidence that data parallelism does not engage the available nodes."""
-        return _maximal_engagement_problems(self)
-
-    def tps_per_kw_mismatches(self) -> tuple[str, ...]:
-        """Throughput-per-power values inconsistent with the declared evidence."""
-        return _tps_per_kw_mismatches(self)
-
-    def accounting_mismatch_points(self) -> tuple[int, ...]:
-        """Points whose issued samples are not completed plus failed."""
-        return _accounting_mismatch_points(self)
-
-    def system_tps_mismatch_points(self) -> tuple[int, ...]:
-        """Points whose whole-run conflicts with output tokens over duration."""
-        return _system_tps_mismatch_points(self)
-
-    def tps_utilization_mismatch_points(self) -> tuple[int, ...]:
-        """Points whose utilization is inconsistent with the curve's peak."""
-        return _tps_utilization_mismatch_points(self)
-
-    def tps_per_user_mismatches(self) -> tuple[str, ...]:
-        """Stored per-user throughput inconsistent with the TPOT evidence."""
-        return _tps_per_user_mismatches(self)
-
     def agentic_inline_accuracy_misses(self) -> tuple[str, ...]:
         """The declared model's inline accuracy misses across performance points."""
-        return _agentic_inline_accuracy_misses(self, self._catalog(), self._model_name())
+        return _agentic_inline_accuracy_misses(
+            self, self._catalog(), self._model_name()
+        )
 
     def agentic_swebench_accuracy_misses(self) -> tuple[str, ...]:
         """The declared model's four-role SWE-bench accuracy misses."""
-        return _agentic_swebench_accuracy_misses(self, self._catalog(), self._model_name())
+        return _agentic_swebench_accuracy_misses(
+            self, self._catalog(), self._model_name()
+        )
 
     def agentic_osl_band_misses(self) -> tuple[str, ...]:
         """The declared model's full-run OSL band misses."""
@@ -525,6 +469,29 @@ class Pareto:
     def unresolved_shared_paths(self) -> tuple[str, ...]:
         """Captured shared-path declarations that do not resolve under the root."""
         return _unresolved_shared_paths(self)
+
+    def accuracy_run_count(self) -> int:
+        """How many points carry an `accuracy_results.json` (§9.1's run count).
+
+        For a non-agentic pareto a carrying point IS the §4.3 validation run
+        (`point_accuracy_present` keys on the same presence), so this count is
+        the measured side of §9.1's Accuracy-run-count row. An agentic
+        `accuracy_results.json` may hold inline scores only - the file cannot
+        tell inline from validation - which is why the row gates on
+        `agentic()` false rather than counting here.
+
+        Returns:
+            int: The points whose run directory carries a parsable
+                `accuracy_results.json`.
+        """
+        count = 0
+        for point in self.points:
+            if point.node is None:
+                continue
+            value, error = point.node.read("accuracy_results.json")
+            if value is not MISSING and error is None:
+                count += 1
+        return count
 
     def point_count_min(self) -> int:
         """Endpoints Policy §5.3's minimum point count this pareto needs.
