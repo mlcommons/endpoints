@@ -1,0 +1,42 @@
+[
+  {
+    "Id": "sha256:daaadca9f271247958d54ea05a57820ff10e443fe68feb307d4e766683e3be8a",
+    "Architecture": "arm64",
+    "Os": "linux",
+    "RepoTags": [
+      "cua-lite/lite.osworld:latest",
+      "gitlab-master.nvidia.com:5005/mlpinf/mlperf-endpoints/cua-lite/lite.osworld:arm64-2af6926"
+    ],
+    "RepoDigests": [
+      "gitlab-master.nvidia.com:5005/mlpinf/mlperf-endpoints/cua-lite/lite.osworld@sha256:f9b2335b634aafd9ea34a872e8298e4064eebb2acb06f96e469b14875b09e267"
+    ],
+    "Config": {
+      "User": "root",
+      "ExposedPorts": {
+        "5000/tcp": {},
+        "5901/tcp": {},
+        "6901/tcp": {}
+      },
+      "Env": [
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME=/home/user",
+        "DISPLAY=:1",
+        "NOVNC_PORT=6901",
+        "VNC_RESOLUTION=1024x768",
+        "LANG=en_HK.UTF-8",
+        "LC_ALL=en_HK.UTF-8",
+        "SAL_USE_VCLPLUGIN=gtk3"
+      ],
+      "Cmd": [
+        "/usr/bin/supervisord",
+        "-c",
+        "/etc/supervisor/supervisord.conf"
+      ],
+      "WorkingDir": "/home/user",
+      "Labels": {
+        "lite.src_hash": "9689cb5c6d55cf9c4d66e79eba41744ba90342d0da6226d70e18ee4f578e8988",
+        "org.opencontainers.image.version": "22.04"
+      }
+    }
+  }
+]
