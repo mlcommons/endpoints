@@ -1,22 +1,25 @@
-# An audited point of a WAN 2.2 T2V curve (wan-2.2-t2v-a14b): the same run as
-# endpoints_point_wan22.yaml (performance, then VBench accuracy), then the
-# output-caching test. The same prompt always generates the
-# same clip (fixed latent, seed and settings), so a server that caches
-# responses would skip repeated prompts. Audit the two ends of the curve,
-# concurrency 1 and C_max: the replica width differs between them, so each is
-# its own server configuration.
+# The output-caching test for a point of a WAN 2.2 T2V curve
+# (wan-2.2-t2v-a14b). The same prompt always generates the same clip (fixed
+# latent, seed and settings), so a server that caches responses would skip
+# repeated prompts. Audit the two ends of the curve, concurrency 1 and C_max:
+# the replica width differs between them, so each is its own server
+# configuration.
 #
-# The main run issues the prompts the audit's reference phase draws from, so a
-# caching server would pass an audit that follows it directly. For a valid
-# audit, run the point with endpoints_point_wan22.yaml, restart the server, and
-# run this config with AUDIT_ONLY=true (the audit alone):
+# Run the point with endpoints_point_wan22.yaml, restart the server (or flush
+# its response cache), then run this config. It runs the audit alone by
+# default (AUDIT_ONLY=true):
 #
-#   CONCURRENCY=1 AUDIT_SAMPLES=20 AUDIT_ONLY=true \
+#   CONCURRENCY=1 AUDIT_SAMPLES=20 \
 #     inference-endpoint benchmark from-config \
 #       -c examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml
-#   CONCURRENCY=33 AUDIT_ONLY=true \
+#   CONCURRENCY=33 \
 #     inference-endpoint benchmark from-config \
 #       -c examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml
+#
+# AUDIT_ONLY=false runs the endpoints_point_wan22.yaml point first and the
+# audit right after it. That point issues the prompts the audit's reference
+# phase draws from, so a caching server would pass: this mode cannot detect
+# caching. Use it for development only, never for a compliance result.
 #
 # Per-point rules this config is shaped for:
 #   - At least 248 generated clips when this point is the elected Offline
@@ -66,7 +69,7 @@ settings:
   runtime:
     # Min 248 as the elected Offline (one full pass), else 50 (6.4); each pass
     # of 248 issues every prompt once.
-    n_samples_to_issue: "${N_SAMPLES:-496}"
+    n_samples_to_issue: "${N_SAMPLES:-248}"
     # Runaway guard only, well above the expected run time. The 6.2 minimum
     # duration (600 s at any concurrency for video) is met by count: size
     # N_SAMPLES so the run lasts at least that long. A binding cap would stop
@@ -87,12 +90,12 @@ endpoint_config:
   api_type: "videogen"
   api_key: null
 
-# Output-caching test, after the run above: a reference phase
+# Output-caching test: a reference phase
 # of distinct prompts, then an audit phase repeating one prompt. The audit
 # fails when the repeated prompt is served faster than the threshold allows.
 audit:
   test: "output_caching_test"
-  only: "${AUDIT_ONLY:-false}" # true: skip the main run, audit only
+  only: "${AUDIT_ONLY:-true}" # false: run the point above first
   # AUDIT_SAMPLES is the count of each phase. Min 20 (MLCommons audit.config
   # min_query_count), used at concurrency 1; at C_max use at least C_max (one
   # round). The default 33 fits C_max = 33.

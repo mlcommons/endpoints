@@ -493,27 +493,37 @@ submission: `run_benchmark` does the performance run and scores the accuracy
 datasets, then `cli._run` runs the audit — one command, one `report_dir`.
 `audit.only: true` skips the main run entirely (upstream-style standalone TEST04
 against a fresh SUT — no cache-warm caveat). Each piece is optional: drop
-`audit:` for perf+acc, or omit accuracy datasets for perf+audit.
+`audit:` for perf+acc, or omit accuracy datasets for perf+audit. The one-command
+flow (`only: false`) cannot detect output caching: the main run issues the
+prompts the reference phase draws from, so a caching SUT passes. Use it for
+development only, never for a compliance result.
 
 The committed example is
-[`examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml`](../examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml)
-— one file, run in order: performance run (248-prompt dataset) → VBench accuracy
-scoring → audit (reference + fixed-sample phases).
+[`examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml`](../examples/09_Wan22_VideoGen_Example/endpoints_point_wan22_audit.yaml),
+which defaults to `only: true`. Run the point with `endpoints_point_wan22.yaml`
+(performance run → VBench accuracy scoring), restart the SUT (or flush its
+response cache), then run the audit config alone (reference + fixed-sample
+phases).
 
-Resulting `report_dir/` (main perf/accuracy artifacts keep their current layout;
-the audit nests all of its output under a dedicated `audit/` subfolder):
+Resulting report dirs (the two configs default to separate `report_dir`s; the
+audit nests all of its output under a dedicated `audit/` subfolder):
 
 ```
-report_dir/
-├── final_snapshot.json          # submission perf run (existing top-level layout)
-├── events.jsonl
-├── …                            # accuracy scoring outputs (existing)
-└── audit/                       # all audit output lives here
-    ├── reference/               # audit reference phase    (samples=64)
-    ├── output_caching/          # audit fixed-sample phase (samples=64)
-    ├── verify_OUTPUT_CACHING_TEST.txt
-    └── audit_output_caching_test.json
+logs/wan22_endpoints/
+├── c<N>/                        # endpoints_point_wan22.yaml
+│   ├── final_snapshot.json      # submission perf run
+│   ├── events.jsonl
+│   └── …                        # accuracy scoring outputs
+└── audit_c<N>/                  # endpoints_point_wan22_audit.yaml
+    └── audit/                   # all audit output lives here
+        ├── reference/           # audit reference phase    (samples=33)
+        ├── output_caching/      # audit fixed-sample phase (samples=33)
+        ├── verify_OUTPUT_CACHING_TEST.txt
+        └── audit_output_caching_test.json
 ```
+
+With `only: false` the main run's files sit next to `audit/` in one
+`report_dir`.
 
 ### WAN2.2-T2V — the first target
 
