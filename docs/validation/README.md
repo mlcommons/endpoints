@@ -101,9 +101,27 @@ Run a cohort against one submission with the CLI:
 python -m inference_endpoint.validation my_cohort submission_result_directory/
 ```
 
-The submission argument is the upload root (`results/<system>/<model>/r<N>/`
-below it). Each run directory `r<N>/` carries its own `system_desc.json`
-(Section 8.2.1), its `point.yaml` (`concurrency`, `offline` declaration) and its
+The submission argument is the directory containing `results/`, with
+`results/<system>/<model>/r<N>/` below it. Do not pass `results/<system>` or a
+single model directory: they contain no submission-level `results/` tree.
+
+Select the cohort directory matching the curve's declared `target_cohort`.
+Provide every point in the curve. Point counts, concurrency regions, and seed
+adoption span the entire curve.
+
+Existing artifacts preserve two related configurations:
+
+| Artifact             | `runtime_settings.load_pattern`                             |
+| -------------------- | ----------------------------------------------------------- |
+| `point.yaml`         | A scalar workload name, such as `agentic_inference`         |
+| Client `config.yaml` | A mapping with keys such as `type` and `target_concurrency` |
+
+The optional `point.yaml` `model_notes` may be null. Warmup `duration_s` may
+contain a fractional number of seconds. These two artifacts describe the same
+run. Do not merge them or rewrite them for validation.
+
+Each run directory `r<N>` carries its own `system_desc.json` (Section 8.2.1),
+its `point.yaml` (`concurrency`, `offline` declaration) and its
 `result_summary.json`, whose Section 4.1 aggregate `system_tps` is the point's
 throughput - read as Section 4.4's official value: the steady-state window's TPS
 (`steady_state.tps.system`) wherever the summary carries a valid window
@@ -772,12 +790,12 @@ document -> fields (`point.config.concurrency` is the `config` document's
   as **absent** (what `exists`/`absent`/`not_null` are for), not an error, and
   `ruleset` keys are open data too - whatever the entry contains (`vocab_size`,
   `is_drafter`, ...).
-- `config.runtime_settings` is declared as a deliberate copy of the client's
-  `Settings` shape (`src/inference_endpoint/config/schema.py`) instead of
-  `dict`, so its fields are typed and rows can name them; the copy carries a
-  comment saying why (per-version compatibility: a later client change lands as
-  a new cohort revision, not a moved goalpost). Undeclared keys under it report
-  `ignored:` like anywhere else: the copy types what it lists, nothing more.
+- `config.runtime_settings` declares the measurement point's own
+  `RuntimeSettings` shape, not a copy of the client's complete `Settings`.
+  `load_pattern` is a workload name. `target_concurrency` and
+  `stream_all_chunks` sit beside it. The client `config.yaml` is a separate
+  artifact. Undeclared keys report `ignored:` like anywhere else: the table
+  types the fields it lists.
 - What a present value must carry is declared the same way and checked at
   collect time (`Finding.collect` refuses before any finding): match its leaf's
   type (`does not match its declared type`), sit in its `allowlist` where one is
