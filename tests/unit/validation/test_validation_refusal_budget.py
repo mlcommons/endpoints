@@ -18,13 +18,12 @@
 import json
 from pathlib import Path
 
-import pytest
-from submission_helpers import Run, write_run
-
 import inference_endpoint.validation.tree as tree_module
+import pytest
 from inference_endpoint.validation.check import Check, Cohort
 from inference_endpoint.validation.runner import Finding, submission_verdicts
 from inference_endpoint.validation.submission import Submission
+from submission_helpers import Run, write_run
 
 _RUN_FILES = ("point.yaml", "system_desc.json", "result_summary.json")
 

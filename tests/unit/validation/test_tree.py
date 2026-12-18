@@ -25,7 +25,6 @@ import json
 import os
 
 import pytest
-
 from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.operations import Absent, Predicate
 from inference_endpoint.validation.point import Point

@@ -589,9 +589,9 @@ class _GateResolver:
     ) -> tuple[bool, tuple[str, ...], tuple[Path, ...], bool]:
         """Resolve prerequisite claims and the reason they fail.
 
-        A refused descendant is an unsatisfied claim, not an empty vouch set.
-        The returned paths let a dependent's blocking finding name only the
-        refused submissions when no judged failure blocks the shared scope.
+        A refused descendant never supplies a valid claim. At a shared system
+        scope, healthy claims still judge the dependent instead of silencing it.
+        Other blocked scopes retain their refusal attribution and block state.
 
         Returns:
             tuple[bool, tuple[str, ...], tuple[Path, ...], bool]: Whether the
@@ -604,15 +604,14 @@ class _GateResolver:
         failed_in_scope = False
         for token in check.needs:
             upstream = self._by_id[token]
+            refused_upscope = _refused_below(node, upstream.scope, self._refusal_paths)
             evaluations = [
                 self._evaluate(upstream, upstream_node, trail)
                 for upstream_node in _chain_nodes(
                     upstream.scope, node, self._refusal_paths
                 )
             ]
-            if _refused_below(node, upstream.scope, self._refusal_paths):
-                holds = False
-                failed.append(token)
+            if refused_upscope:
                 refused_claims.extend(
                     _refusal_claims_below(node, upstream.scope, self._refusal_paths)
                 )
@@ -625,6 +624,12 @@ class _GateResolver:
             if not claims:
                 holds = False
                 continue
+            if refused_upscope and not (
+                node.kind is RuleScopes.SYSTEM
+                and all(claim.state is _CheckState.HOLDS for claim in claims)
+            ):
+                holds = False
+                failed.append(token)
             if any(claim.state is not _CheckState.HOLDS for claim in claims):
                 holds = False
             for claim in claims:
@@ -715,8 +720,8 @@ def _chain_nodes(
     """Return nodes of `scope` kind that can vouch for `node`.
 
     Same-or-ancestor scope resolves up the chain. Finer scope resolves below
-    the dependent, excluding refused subtrees. `_refused_below` retains those
-    exclusions as unsatisfied claims instead of silently shrinking the claim.
+    the dependent over the unrefused subtree. Refused descendants do not vouch;
+    they remain available to attribute a dependent's blocking finding.
 
     Raises:
         ValueError: When no ancestor of the requested scope exists.
