@@ -552,3 +552,7 @@ _DERIVATION_METHODS: dict[str, Callable[[Pareto], Any]] = {
 
 # The `derived.<name>` names a row may name (single owner: the table above).
 DERIVATION_NAMES: tuple[str, ...] = tuple(_DERIVATION_METHODS)
+# These three derivations read the pinned policy through Pareto.seed_policy.
+SEED_POLICY_DERIVATION_NAMES: frozenset[str] = frozenset(
+    {"unknown_seed_sets", "seed_adoption_misses", "seed_runtime_mismatch_points"}
+)

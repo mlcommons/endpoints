@@ -111,6 +111,29 @@ class TestExitCodes:
     """Exit 0 reports-only/warning failures, 1 blocking, 2 refusal."""
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "derivation",
+        ("unknown_seed_sets", "seed_adoption_misses", "seed_runtime_mismatch_points"),
+    )
+    def test_seed_policy_checks_refuse_a_missing_catalog_at_cohort_load(
+        self, tmp_path, capsys, derivation
+    ):
+        root = write_cohort(
+            tmp_path / "cohort",
+            point=(
+                "seed_check:\n  description: d\n  rule: r\n  severity: fail\n"
+                f"  assert:\n    - left: derived.{derivation}\n      op: exists\n"
+            ),
+        )
+
+        assert main([str(root), str(tmp_path / "unused-upload")]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "seed-policy checks without a catalog" in captured.err
+        assert "ruleset_dir" in captured.err
+        assert "unused-upload" not in captured.err
+
+    @pytest.mark.unit
     def test_only_warn_findings_failing_exits_zero(self, tmp_path):
         cohort = write_cohort(tmp_path / "cohort", point=WARN_CHECK)
         assert main([str(cohort), str(_upload(tmp_path))]) == 0
