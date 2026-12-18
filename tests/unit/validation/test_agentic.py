@@ -248,6 +248,8 @@ def _write_agentic_submission(
     summary_overrides: Mapping[int, Mapping[str, Any]] | None = None,
     catalog: Catalog | None = None,
     declared_model: str | None = None,
+    write_client_config: bool = True,
+    num_instances: Any = 200,
 ) -> Submission:
     """Write four role carriers and an inline-only choice point."""
     root = tmp_path / "upload"
@@ -290,6 +292,27 @@ def _write_agentic_submission(
         )
         run_dir = root / "results" / "sys" / model / run.name()
         write_run(run_dir, run)
+        if write_client_config:
+            client_config = {
+                "datasets": [
+                    {"name": "agentic_combined", "type": "performance"},
+                    {
+                        "name": "swe_bench",
+                        "type": "accuracy",
+                        "accuracy_config": {
+                            "eval_method": "swe_bench_scorer",
+                            "extras": {
+                                "num_instances": _point_value(
+                                    num_instances, concurrency, 200
+                                )
+                            },
+                        },
+                    },
+                ]
+            }
+            (run_dir / "config.yaml").write_text(
+                json.dumps(client_config), encoding="utf-8"
+            )
         document = documents.get(
             concurrency, _accuracy_document(entries, document_form)
         )
@@ -444,6 +467,34 @@ def test_inline_only_choice_point_produces_no_validation_placement_evidence(
 
     assert pareto.entryless_accuracy_points() == ()
     assert pareto.excess_accuracy_results() == ()
+
+
+def test_swebench_instance_count_must_be_200(tmp_path: Path) -> None:
+    """A wrong count rejects only the affected mandatory point."""
+    pareto = _pareto(tmp_path, CASES[0], num_instances={8: 100})
+
+    misses = _misses(pareto, "swebench")
+
+    assert len(misses) == 1
+    assert misses[0].startswith("c8 (low_latency): ")
+    assert "accuracy_config.extras.num_instances must equal 200" in misses[0]
+
+
+def test_swebench_accepts_numeric_string_instance_count(tmp_path: Path) -> None:
+    """The guard resolves counts with the scorer's public parser."""
+    pareto = _pareto(tmp_path, CASES[0], num_instances="200")
+
+    assert _misses(pareto, "swebench") == ()
+
+
+def test_swebench_requires_client_config(tmp_path: Path) -> None:
+    """A missing client config cannot prove the required evaluation coverage."""
+    pareto = _pareto(tmp_path, CASES[0], write_client_config=False)
+
+    misses = _misses(pareto, "swebench")
+
+    assert len(misses) == len(MANDATORY_CONCURRENCIES)
+    assert all("must be set to 200 in config.yaml" in miss for miss in misses)
 
 
 @pytest.mark.parametrize(

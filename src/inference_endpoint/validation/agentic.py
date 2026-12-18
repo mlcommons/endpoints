@@ -19,8 +19,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
+from inference_endpoint.evaluation.swe_bench_scorer import SWEBenchScorer
 from inference_endpoint.validation.accuracy import (
     _accuracy_entry_is_usable,
     _AccuracyItem,
@@ -270,6 +271,36 @@ def _swebench_entries(point: Point, dataset: str) -> tuple[_AccuracyItem, ...]:
     )
 
 
+def _instance_count_miss(kind: RegionKind, point: Point, dataset: str) -> str | None:
+    """Return a miss unless the declared dataset resolves to 200 instances."""
+    prefix = f"c{point.concurrency} ({kind.value})"
+    field = f"{dataset}.accuracy_config.extras.num_instances"
+    if point.node is None:
+        return None
+    client_config, error = point.node.read("config.yaml")
+    if error is not None or not isinstance(client_config, Mapping):
+        return f"{prefix}: {field} must be set to 200 in config.yaml"
+    dataset_config = next(
+        (
+            entry
+            for entry in client_config.get("datasets") or ()
+            if isinstance(entry, Mapping) and entry.get("name") == dataset
+        ),
+        None,
+    )
+    if dataset_config is None:
+        return f"{prefix}: {field} requires a matching dataset entry"
+    accuracy_config = dataset_config.get("accuracy_config") or {}
+    extras = accuracy_config.get("extras") or {}
+    if not isinstance(extras, Mapping):
+        return f"{prefix}: {field} must be set to 200"
+    count = SWEBenchScorer.external_sample_count(cast(dict[str, Any], extras))
+    if count == 200:
+        return None
+    reported = count if count is not None else extras.get("num_instances")
+    return f"{prefix}: {field} must equal 200 (got {reported!r})"
+
+
 def _role_observation(
     kind: RegionKind, points: tuple[Point, ...], dataset: str
 ) -> tuple[float | None, str | None]:
@@ -290,6 +321,9 @@ def _role_observation(
             f"{dataset}, found {len(points)}"
         )
     point = points[0]
+    count_miss = _instance_count_miss(kind, point, dataset)
+    if count_miss is not None:
+        return None, count_miss
     entries = _swebench_entries(point, dataset)
     if len(entries) != 1:
         return None, (
