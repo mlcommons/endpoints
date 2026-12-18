@@ -1113,8 +1113,10 @@ class TestRefusedClaims:
         assert upstream[0].verdict.ok
         dependent = [f for f in collected.findings if f.check_id == "system_total"]
         assert [finding.node_directory for finding in dependent] == [
-            root / "results" / "sys" / "bad"
+            root / "results" / "sys"
         ]
+        assert all(finding.verdict.ok for finding in dependent)
+        assert collected.runs["system_total"].ran_at == 1
         verdicts = {
             verdict.path.name: verdict
             for verdict in submission_verdicts(submission, collected)
@@ -1401,12 +1403,16 @@ class TestWhenRowRefusalIsolation:
         )
 
         assert [record.path for record in collected.refusals] == [bad_model]
-        blocked = [
+        system_rows = [
             finding
             for finding in collected.findings
             if finding.check_id == "system_total"
         ]
-        assert [finding.node_directory for finding in blocked] == [bad_model]
+        assert [finding.node_directory for finding in system_rows] == [
+            root / "results" / "sys"
+        ]
+        assert all(finding.verdict.ok for finding in system_rows)
+        assert collected.runs["system_total"].ran_at == 1
         verdicts = {
             verdict.path.name: verdict
             for verdict in submission_verdicts(submission, collected)
@@ -1416,6 +1422,68 @@ class TestWhenRowRefusalIsolation:
         assert verdicts["good"].refusal is None
         assert not verdicts["bad"].accepted
         assert verdicts["bad"].refusal
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("include_bad_sibling", [False, True])
+    def test_refused_sibling_does_not_hide_a_failing_mandatory_system_check(
+        self, tmp_path, include_bad_sibling
+    ):
+        root = tmp_path / "upload"
+        uploads = {
+            ("sys", "good"): [
+                Run(concurrency=16, config_extra={"gate_value": 1}),
+            ],
+        }
+        if include_bad_sibling:
+            uploads[("sys", "bad")] = [
+                Run(concurrency=16, config_extra={"gate_value": "bad"}),
+            ]
+        submission = write_upload(root, uploads)
+        checks = (
+            _check("point_floor", assert_=[LITERAL_ROW]),
+            _check(
+                "mandatory_system",
+                scope="system",
+                needs=["point_floor"],
+                assert_=[{"left": 1, "op": "eq", "right": 0}],
+            ),
+            _check(
+                "late_gate",
+                when=[
+                    {
+                        "left": "point.config.gate_value",
+                        "op": "gt",
+                        "right": 0,
+                    }
+                ],
+                assert_=[LITERAL_ROW],
+            ),
+        )
+
+        collected = Finding.collect(Cohort(checks), submission)
+
+        assert collected.runs["mandatory_system"].ran_at == 1
+        mandatory = [
+            finding
+            for finding in collected.findings
+            if finding.check_id == "mandatory_system"
+        ]
+        assert len(mandatory) == 1
+        assert not mandatory[0].verdict.ok
+        verdicts = {
+            verdict.path.name: verdict
+            for verdict in submission_verdicts(submission, collected)
+        }
+        assert not verdicts["good"].accepted
+        assert verdicts["good"].blocking == 1
+        assert verdicts["good"].refusal is None
+        if include_bad_sibling:
+            assert [record.path for record in collected.refusals] == [
+                root / "results" / "sys" / "bad"
+            ]
+            assert not verdicts["bad"].accepted
+        else:
+            assert collected.refusals == ()
 
     @pytest.mark.unit
     def test_independent_gate_faults_share_one_judging_pass(
@@ -1512,15 +1580,14 @@ class TestWhenRowRefusalIsolation:
         ) == Counter(
             {
                 ("upstream", good_point): 1,
-                ("dependent", nan_tuple): 1,
-                ("dependent", inf_tuple): 1,
+                ("dependent", root / "results" / "sys"): 1,
                 ("gated", good_point): 1,
                 ("healthy", good_point): 1,
             }
         )
         assert collected.runs == {
             "upstream": CheckRun(ran_at=1, gated_off=0, silenced=0),
-            "dependent": CheckRun(ran_at=0, gated_off=0, silenced=1, blocked=1),
+            "dependent": CheckRun(ran_at=1, gated_off=0, silenced=0),
             "gated": CheckRun(ran_at=1, gated_off=0, silenced=0),
             "alternate": CheckRun(ran_at=0, gated_off=1, silenced=0),
             "healthy": CheckRun(ran_at=1, gated_off=0, silenced=0),
@@ -1534,6 +1601,7 @@ class TestWhenRowRefusalIsolation:
                 ("alternate.when", 32): 1,
                 ("alternate.when", 64): 1,
                 ("upstream.assert", 16): 1,
+                ("dependent.assert", "system"): 1,
                 ("gated.assert", 16): 1,
                 ("healthy.assert", 16): 1,
             }

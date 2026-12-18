@@ -733,14 +733,13 @@ class TestDerivedExposure:
             "tps_per_user_mismatches",
             "point_count_min",
             "token_output",
+            "structure_misses",
+            "input_shape",
+            "unresolved_shared_paths",
             "uncovered_regions",
             "unknown_seed_sets",
             "seed_adoption_misses",
             "seed_runtime_mismatch_points",
-            "tps_per_user_mismatches",
-            "accounting_mismatch_points",
-            "system_tps_mismatch_points",
-            "tps_utilization_mismatch_points",
         }
 
     @pytest.mark.unit
