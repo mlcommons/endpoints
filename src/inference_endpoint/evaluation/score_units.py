@@ -23,6 +23,8 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 
+__all__ = ["SCORER_SCORE_UNITS", "ScoreUnit"]
+
 
 class ScoreUnit(StrEnum):
     """The supported native score representations."""
