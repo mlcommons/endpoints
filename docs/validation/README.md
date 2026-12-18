@@ -105,9 +105,49 @@ The submission argument is the directory containing `results/`, with
 `results/<system>/<model>/r<N>/` below it. Do not pass `results/<system>` or a
 single model directory: they contain no submission-level `results/` tree.
 
-Select the cohort directory matching the curve's declared `target_cohort`.
-Provide every point in the curve. Point counts, concurrency regions, and seed
-adoption span the entire curve.
+Select the cohort directory matching every curve point's declared
+`target_cohort`. Provide every point in the curve. Point counts, concurrency
+regions, and seed adoption span the entire curve.
+
+### Validate an existing submission directory
+
+To validate one curve from an existing result tree, copy its complete model
+directory into a staging upload root. Copy the artifacts without modifying them.
+If several curves have different target cohorts, run each curve with its own
+cohort. Replace the placeholder paths and directory names below:
+
+```bash
+SOURCE_ROOT=/path/to/submission-upload
+SYSTEM=example-system
+MODEL=example-model
+STAGING_ROOT="$(mktemp -d)"
+
+mkdir -p "$STAGING_ROOT/results/$SYSTEM"
+cp -R "$SOURCE_ROOT/results/$SYSTEM/$MODEL" "$STAGING_ROOT/results/$SYSTEM/"
+
+# Preserve the optional system power metadata when it exists.
+if [ -f "$SOURCE_ROOT/results/$SYSTEM/system_power.json" ]; then
+    cp "$SOURCE_ROOT/results/$SYSTEM/system_power.json" \
+        "$STAGING_ROOT/results/$SYSTEM/"
+fi
+```
+
+The source directory contains `results/`. The copied model directory includes
+every point for that curve. Include its system descriptors and model notes. Keep
+`system_power.json` beside the model directory when the source has that file.
+From a repository checkout, select the cohort that every copied point declares
+as its `target_cohort`. For example:
+
+```bash
+uv run python -m inference_endpoint.validation \
+    src/inference_endpoint/config/cohorts/2026-12-C0 "$STAGING_ROOT"
+```
+
+This cohort name is an example. Choose another packaged cohort when the points
+declare a different `target_cohort`. Do not validate a partial curve or a single
+point directory as an upload root.
+
+### Representations in existing artifacts
 
 Existing artifacts preserve two related configurations:
 
