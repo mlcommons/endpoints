@@ -1762,18 +1762,14 @@ class VBenchScorer(Scorer, scorer_id="vbench"):
 
         VBench matches a clip to a prompt by filename and only warns when it
         can't, so an unmatched clip is missing from every dimension's
-        per-video list.
+        per-video list. A dimension without a readable per-video list scores
+        no clip here, which errs toward an incomplete result.
         """
         scored: set[str] = set()
         for dim in self.dimensions:
             entry = results[dim]
-            per_video = entry[1] if len(entry) > 1 else None
-            if not isinstance(per_video, list):
-                raise ValueError(
-                    f"VBench result for dimension {dim!r} has no per-video list: "
-                    f"{entry!r}"
-                )
-            for video in per_video:
+            per_video = entry[1] if len(entry) > 1 else []
+            for video in per_video if isinstance(per_video, list) else []:
                 if isinstance(video, dict) and "video_path" in video:
                     scored.add(Path(video["video_path"]).name)
         return sorted(p.name for p in staged_dir.iterdir() if p.name not in scored)

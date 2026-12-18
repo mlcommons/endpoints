@@ -1539,7 +1539,7 @@ class TestVBenchScorer:
         assert scorer.complete
 
     def test_unmatched_clip_marks_incomplete(
-        self, dataset, staged, vbench_project, patch_subprocess
+        self, staged, vbench_project, patch_subprocess
     ):
         """A staged clip VBench scores in no dimension makes the result partial."""
         report_dir, _ = staged
