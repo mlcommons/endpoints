@@ -1152,9 +1152,11 @@ class TestVBenchScorer:
 
         The fake parses --out-dir / --name / --dims out of the command list and
         writes results.json shaped like VBench's real output:
-        `{dim: [aggregate_score, [per_video_results, ...]]}`.
+        `{dim: [aggregate_score, [per_video_results, ...]]}`. Every staged clip
+        is scored except the names in `captured["unmatched"]`, which model
+        clips VBench can't match to a prompt.
         """
-        captured: dict[str, object] = {}
+        captured: dict[str, object] = {"unmatched": set()}
 
         def fake_run(cmd, **kwargs):
             captured["cmd"] = cmd
@@ -1162,7 +1164,15 @@ class TestVBenchScorer:
             out_dir = Path(cmd[cmd.index("--out-dir") + 1])
             name = cmd[cmd.index("--name") + 1]
             dims = cmd[cmd.index("--dims") + 1].split(",")
-            results = {dim: [TestVBenchScorer.DIM_SCORES[dim], []] for dim in dims}
+            videos_dir = Path(cmd[cmd.index("--videos-dir") + 1])
+            per_video = [
+                {"video_path": str(v), "video_results": 0.5}
+                for v in sorted(videos_dir.iterdir())
+                if v.name not in captured["unmatched"]
+            ]
+            results = {
+                dim: [TestVBenchScorer.DIM_SCORES[dim], per_video] for dim in dims
+            }
             (out_dir / f"{name}_eval_results.json").write_bytes(
                 msgspec.json.encode(results)
             )
@@ -1497,6 +1507,60 @@ class TestVBenchScorer:
         # No nested subdir was created.
         for child in (report_dir / "vbench_videos").iterdir():
             assert child.is_symlink()
+
+    def _scorer_for_prompts(self, prompts, report_dir, vbench_project):
+        ds = MagicMock()
+        ds.dataframe = pd.DataFrame({"prompt": prompts})
+        ds.num_samples.return_value = len(prompts)
+        return VBenchScorer(
+            dataset_name="vid_acc",
+            dataset=ds,
+            report_dir=report_dir,
+            ground_truth_column="prompt",
+            vbench_project_path=vbench_project,
+        )
+
+    def test_long_prompt_staged_whole(self, staged, vbench_project, patch_subprocess):
+        """A prompt over 200 characters keeps its last character (#593)."""
+        report_dir, _ = staged
+        hokusai = (
+            "Snow rocky mountains peaks canyon. snow blanketed rocky mountains "
+            "surround and shadow deep canyons. the canyons twist and bend "
+            "through the high elevated mountain peaks by Hokusai, in the style "
+            "of Ukiyo"
+        )
+        assert len(hokusai) == 201
+        scorer = self._scorer_for_prompts(
+            [hokusai, "a dog", "a tree"], report_dir, vbench_project
+        )
+        scorer.score()
+        names = {p.name for p in (report_dir / "vbench_videos").iterdir()}
+        assert f"{hokusai}-0.mp4" in names
+        assert scorer.complete
+
+    def test_unmatched_clip_marks_incomplete(
+        self, dataset, staged, vbench_project, patch_subprocess
+    ):
+        """A staged clip VBench scores in no dimension makes the result partial."""
+        report_dir, _ = staged
+        patch_subprocess["unmatched"] = {"a dog-0.mp4"}
+        scorer = self._scorer_for_prompts(
+            ["a cat", "a dog", "a tree"], report_dir, vbench_project
+        )
+        score, _ = scorer.score()
+        assert score is not None
+        assert not scorer.complete
+
+    def test_name_over_filename_limit_raises(
+        self, staged, vbench_project, patch_subprocess
+    ):
+        """A name VBench would match but the filesystem can't hold fails clearly."""
+        report_dir, _ = staged
+        scorer = self._scorer_for_prompts(
+            ["x" * 250, "a dog", "a tree"], report_dir, vbench_project
+        )
+        with pytest.raises(ValueError, match="255-byte"):
+            scorer.score()
 
     def test_missing_src_video_raises_before_subprocess(
         self, dataset, tmp_path, vbench_project, monkeypatch
