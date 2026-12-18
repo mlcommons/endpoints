@@ -504,7 +504,7 @@ def _to_t2v(root: Path, *, score: float) -> None:
     """Turn the golden upload into WAN 2.2 video runs.
 
     A video run has no tokens: `tps` is null, there is no TPOT or OSL, and the
-    VBench score sits under the `wan22_vbench` dataset.
+    VBench score sits under the `wan22_vbench` dataset as a fraction.
     """
     results = root / "results" / SYSTEM
     (results / MODEL).rename(results / T2V_MODEL)
@@ -522,13 +522,23 @@ def _to_t2v(root: Path, *, score: float) -> None:
         point["dataset_name"] = "wan22_perf"
         point["fixed_latent_sha256"] = T2V_LATENT
         (run_dir / "point.yaml").write_text(yaml.safe_dump(point))
+        client_config = yaml.safe_load((run_dir / "config.yaml").read_text())
+        client_config["datasets"][0]["name"] = "wan22_perf"
+        client_config["datasets"][1].update(
+            {
+                "name": "wan22_vbench",
+                "path": "wan22_vbench.jsonl",
+                "accuracy_config": {"eval_method": "vbench"},
+            }
+        )
+        (run_dir / "config.yaml").write_text(yaml.safe_dump(client_config))
         accuracy = run_dir / "accuracy_results.json"
         if accuracy.exists():
             doc = json.loads(accuracy.read_text())
             doc["accuracy_scores"][0].update(
                 {
                     "dataset_name": "wan22_vbench",
-                    "score": score,
+                    "score": score / 100.0,
                     "unit_samples": T2V_PROMPTS,
                     "total_samples": T2V_PROMPTS,
                     "response_counts": {"scored": T2V_PROMPTS},
@@ -556,9 +566,11 @@ def _case(id_: str, row: str, *, run: str = "r8", ok: bool = False, **edits) -> 
 VIDEO_EDITS = [
     _case(
         "score-under-the-gate",
-        "point_accuracy_gate",
+        "pareto_accuracy_gate",
         run=ACCURACY_RUN,
-        accuracy=lambda d: d["accuracy_scores"][0].update(score=T2V_GATE - 0.01),
+        accuracy=lambda d: d["accuracy_scores"][0].update(
+            score=(T2V_GATE - 0.01) / 100.0
+        ),
     ),
     _case(
         "no-latency",
@@ -568,7 +580,7 @@ VIDEO_EDITS = [
     _case(
         "under-the-clip-floor",
         "point_sample_count_floor_wan22",
-        summary=lambda d: d.update(n_samples_completed=49),
+        summary=lambda d: d.update(n_samples_issued=49, n_samples_completed=49),
     ),
     _case(
         "clip-floor-under-any-dataset-name",
@@ -580,7 +592,10 @@ VIDEO_EDITS = [
         "dedicated-offline-short-of-a-full-pass",
         "point_offline_sample_count_wan22",
         run=OFFLINE_RUN,
-        summary=lambda d: d.update(n_samples_completed=T2V_PROMPTS - 1),
+        summary=lambda d: d.update(
+            n_samples_issued=T2V_PROMPTS - 1,
+            n_samples_completed=T2V_PROMPTS - 1,
+        ),
     ),
     _case(
         "failed-clip",
@@ -625,14 +640,16 @@ VIDEO_EDITS = [
         "at-the-clip-floor",
         "point_sample_count_floor_wan22",
         ok=True,
-        summary=lambda d: d.update(n_samples_completed=50),
+        summary=lambda d: d.update(n_samples_issued=50, n_samples_completed=50),
     ),
     _case(
         "dedicated-offline-at-a-full-pass",
         "point_offline_sample_count_wan22",
         run=OFFLINE_RUN,
         ok=True,
-        summary=lambda d: d.update(n_samples_completed=T2V_PROMPTS),
+        summary=lambda d: d.update(
+            n_samples_issued=T2V_PROMPTS, n_samples_completed=T2V_PROMPTS
+        ),
     ),
 ]
 
@@ -675,7 +692,7 @@ class TestShippedCohortVideo:
         assert "NEVER-RAN point_tpot_p90_positive" in out
         assert "NEVER-RAN point_output_tokens_present" in out
         assert "point_latency_p90_positive ran at 8 instance(s)" in out
-        assert "point_accuracy_gate ran at 5 instance(s)" in out
+        assert "pareto_accuracy_gate ran at 1 instance(s)" in out
         assert "point_fixed_latent_declared ran at 8 instance(s)" in out
 
     @pytest.mark.parametrize(("run", "edits", "row", "ok"), VIDEO_EDITS)
