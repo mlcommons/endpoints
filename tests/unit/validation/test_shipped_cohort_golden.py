@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The shipped 2026-10-C1 cohort against client-written artifacts.
+"""The shipped cohorts against client-written artifacts.
 
 One golden upload's summaries come from the client's own writers
 (`Report.to_json`, `BenchmarkConfig.to_yaml_file`, `write_accuracy_results`),
-and a conforming 8-point pareto must exit 0 against the packaged cohort. The
+and a conforming 8-point pareto must exit 0 against each packaged cohort. The
 fixture carries the shapes only real output has -- a null
 `e2e_avg_interactivity` on the point with a failed sample, the dedicated
 Offline run's empty `tpot`, the recorded warmup salt -- so cohort edits and
@@ -41,7 +41,9 @@ from inference_endpoint.validation.__main__ import main
 
 from tests.test_helpers import DEFAULT_SOURCE
 
-COHORT = Path(inference_endpoint.__file__).parent / "config" / "cohorts" / "2026-10-C1"
+COHORT_ROOT = Path(inference_endpoint.__file__).parent / "config" / "cohorts"
+COHORT = COHORT_ROOT / "2026-10-C1"
+PACKAGED_COHORT_IDS = ("2026-10-C1", "2026-11-C0", "2026-11-C1", "2026-12-C0")
 SYSTEM = "sys"
 MODEL = "gpt-oss-120b"
 DATASET = "cnn_dailymail"
@@ -132,6 +134,7 @@ def _point_yaml(
     offline: str | None,
     load_pattern: str,
     api_key: str,
+    target_cohort: str,
 ) -> None:
     """Write `point.yaml` (§8.3) with the disclosures the cohort checks."""
     config: dict[str, Any] = {
@@ -156,7 +159,7 @@ def _point_yaml(
         "seed_set": _PUBLISHED_SEED.id,
         "shared_docs": "docs",
         "shared_src": "src",
-        "target_cohort": _PUBLISHED_SEED.cohorts[0],
+        "target_cohort": target_cohort,
         "warmup": {
             "concurrency": 16,
             "data_source": "mlperf-perf-dataset-v1 validation split",
@@ -206,7 +209,12 @@ def _accuracy(run_dir: Path) -> None:
     (run_dir / "accuracy").rmdir()
 
 
-def _build_upload(root: Path, *, api_key: str = "<redacted>") -> None:
+def _build_upload(
+    root: Path,
+    *,
+    api_key: str = "<redacted>",
+    target_cohort: str = _PUBLISHED_SEED.cohorts[0],
+) -> None:
     """One conforming 8-point pareto plus its system-level power descriptor."""
     results = root / "results" / SYSTEM
     model_dir = results / MODEL
@@ -220,6 +228,7 @@ def _build_upload(root: Path, *, api_key: str = "<redacted>") -> None:
             offline=offline,
             load_pattern="max_throughput" if offline else "concurrency",
             api_key=api_key,
+            target_cohort=target_cohort,
         )
         (run_dir / "system_desc.json").write_text(
             json.dumps({"max_supported_concurrency": MAX_SUPPORTED}),
@@ -249,10 +258,15 @@ class TestShippedCohortGolden:
     """The packaged cohort decides a client-written upload end to end."""
 
     @pytest.mark.unit
-    def test_a_conforming_upload_exits_zero(self, tmp_path):
+    def test_december_pause_does_not_ship_c1(self):
+        assert not (COHORT_ROOT / "2026-12-C1").exists()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("cohort_id", PACKAGED_COHORT_IDS)
+    def test_a_conforming_upload_exits_zero(self, tmp_path, cohort_id):
         root = tmp_path / "upload"
-        _build_upload(root)
-        assert main([str(COHORT), str(root)]) == 0
+        _build_upload(root, target_cohort=cohort_id)
+        assert main([str(COHORT_ROOT / cohort_id), str(root)]) == 0
 
     @pytest.mark.unit
     def test_dropping_the_offline_run_fails_the_cohort(self, tmp_path, capsys):
@@ -296,6 +310,14 @@ class TestShippedCohortGolden:
 
         assert main([str(COHORT), str(root)]) == 1
         assert "FAIL point_target_cohort_shape" in capsys.readouterr().out
+
+    @pytest.mark.unit
+    def test_december_c1_is_not_an_initial_set_a_target(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        _build_upload(root, target_cohort="2026-12-C1")
+
+        assert main([str(COHORT_ROOT / "2026-12-C0"), str(root)]) == 1
+        assert "FAIL pareto_seed_set_adoption" in capsys.readouterr().out
 
 
 T2V_MODEL = "wan-2.2-t2v-a14b"

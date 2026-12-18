@@ -29,46 +29,29 @@ requiring the source checkout.
 
 ### Seed evidence and Pareto checks
 
-Each run's `point.yaml` declares `seed_set` and `target_cohort`. Its
-`runtime_settings.runtime` block supplies at least one complete seed pair:
+Each Pareto curve binds one published seed set for its initial target cohort.
+This target must match the declared `cohort` in `cohort.yaml` and fall within
+the set's adoption window. Later amendments must retain the selected set.
+Different curves may adopt different published sets.
 
-- policy spelling: `scheduler_rng_seed` and `sample_index_rng_seed`
-- client spelling: `scheduler_random_seed` and `dataloader_random_seed`
+Each run's `point.yaml` must declare its selected set and a complete, matching
+runtime seed pair. Missing or partial pairs fail validation. A pair that
+disagrees with the selected set also fails, even when another pair agrees.
+Unknown set IDs fail membership validation.
 
-Every present pair must independently match the selected published set. A
-partial pair or disagreement under either spelling fails runtime checking, even
-when the other pair agrees. Unknown seed IDs belong to the membership check.
+The checks cover the scheduler and sample-index seeds. The optional `model_seed`
+remains policy metadata. Validation does not compare it with client artifacts.
 
-`Catalog.seed_policy` memoizes `load_seedset()` on first access. Pareto seed
-methods obtain the policy through `Pareto.seed_policy()` only when a seed
-derivation needs it. Three Pareto derivations expose the evidence to cohort
-rows:
-
-- `derived.unknown_seed_sets` lists declarations absent from the pinned policy.
-- `derived.seed_adoption_misses` binds the earliest canonical target to the
-  original cohort directory and its set's adoption window. Later amendments must
-  retain that set, although they may target later cohorts.
-- `derived.seed_runtime_mismatch_points` lists concurrencies with missing,
-  partial, or disagreeing runtime seed evidence.
-
-A malformed `target_cohort` becomes an adoption miss, not a policy parsing
-error. Missing targets and falsey or missing seed declarations read as
-`<missing>` in their corresponding derivation results. An absent
-`Catalog.initial_cohort` raises `ValueError` only for the adoption derivation;
-membership and runtime derivations do not read that identity. Unknown IDs are
-excluded from adoption and runtime comparisons because no published values exist
-for them.
-
-The optional `model_seed` remains parsed policy metadata. Client artifacts do
-not supply corresponding evidence, so these checks do not compare it.
+See [`DESIGN.md`](DESIGN.md) for policy-loading and validation mechanics.
 
 ## 2. How cohort submission checks work
 
-The user-facing artifact is a directory of YAML files, which store submission
-checks for a given cohort (used as the directory's name), i.e.:
+The user-facing artifact is a directory of YAML files that store submission
+checks for one cohort. For example:
 
 ```
 my_cohort/
+├── cohort.yaml
 ├── valid_refs.yaml
 └── point.yaml
 ```
@@ -102,8 +85,12 @@ your_check_id:
       right: 0
 ```
 
-A cohort directory's name states which cohort of submissions its checks are for:
-one named directory per cohort.
+Seed-checking cohorts declare `cohort: YYYY-MM-C0` or `cohort: YYYY-MM-C1` in
+`cohort.yaml`. This declared identity, not the directory's filesystem name,
+binds `target_cohort`.
+
+The shipped cohorts are `2026-10-C1`, `2026-11-C0`, `2026-11-C1`, and
+`2026-12-C0`. No `2026-12-C1` cohort is packaged.
 
 Run a cohort against one submission with the CLI:
 

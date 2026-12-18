@@ -161,14 +161,14 @@ class TestExitCodes:
         assert "refused:" not in capsys.readouterr().err
 
     @pytest.mark.unit
-    def test_initial_seed_binding_uses_the_cohort_directory_identity(
-        self, tmp_path, capsys
-    ):
-        cohort = write_cohort(tmp_path / "2026-10-C1", pareto=SEED_ADOPTION_CHECK)
+    def test_initial_seed_binding_uses_declared_cohort_identity(self, tmp_path, capsys):
+        cohort = write_cohort(tmp_path / "renamed-cohort", pareto=SEED_ADOPTION_CHECK)
         (cohort / "ruleset").mkdir()
         (cohort / "ruleset" / "models.yaml").write_text("{}\n", encoding="utf-8")
         (cohort / "ruleset" / "datasets.yaml").write_text("{}\n", encoding="utf-8")
-        (cohort / "cohort.yaml").write_text("ruleset_dir: ruleset\n", encoding="utf-8")
+        (cohort / "cohort.yaml").write_text(
+            "cohort: 2026-10-C1\nruleset_dir: ruleset\n", encoding="utf-8"
+        )
         initial_set, later_set = load_seedset().seed_sets[:2]
 
         def _upload_for(root: Path, seed_set):
@@ -238,7 +238,9 @@ class TestExitCodes:
         ruleset_dir.mkdir()
         (ruleset_dir / "models.yaml").write_text("{}\n", encoding="utf-8")
         (ruleset_dir / "datasets.yaml").write_text("{}\n", encoding="utf-8")
-        (root / "cohort.yaml").write_text("ruleset_dir: ruleset\n", encoding="utf-8")
+        (root / "cohort.yaml").write_text(
+            "cohort: 2026-10-C1\nruleset_dir: ruleset\n", encoding="utf-8"
+        )
         original_catalog = Cohort.catalog
         selected = []
 
@@ -252,7 +254,7 @@ class TestExitCodes:
         assert main([str(root), str(_upload(tmp_path))]) == 0
         assert len(selected) == 1
         assert selected[0] is not None
-        assert selected[0].initial_cohort == root.resolve().name
+        assert selected[0].initial_cohort == "2026-10-C1"
 
 
 class TestReportLines:

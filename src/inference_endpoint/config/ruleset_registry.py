@@ -83,6 +83,8 @@ def get_ruleset(name: str) -> BenchmarkSuiteRuleset:
         The registered ruleset instance
 
     Raises:
+        FileNotFoundError: If an endpoint ruleset requires its pinned seed
+            policy and the manifest file is unavailable.
         KeyError: If ruleset not found in registry
     """
     _ensure_mlcommons_registered()

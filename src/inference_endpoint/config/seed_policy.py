@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import pairwise
@@ -34,6 +35,7 @@ POLICY_MANIFEST_PATH = POLICY_SUBMODULE_PATH / "seedset.yaml"
 _MISSING_MANIFEST_COMMAND = "git submodule update --init --recursive"
 _ADOPTION_COHORTS_PER_SET = 4
 _UINT64_LIMIT = 1 << 64
+_COHORT_ID = re.compile(r"([0-9]{4})-(0[1-9]|1[0-2])-C([01])")
 # Registry names are promises to existing run configurations. Add each newly
 # published set identity here before advancing the policy's global version.
 _PUBLISHED_REGISTRY_VERSIONS = {
@@ -105,9 +107,11 @@ def _uint64(parent: Mapping[str, Any], key: str, context: str) -> int:
     if (
         isinstance(value, bool)
         or not isinstance(value, int)
-        or not 0 <= value < _UINT64_LIMIT
+        or not 1 <= value < _UINT64_LIMIT
     ):
-        raise ValueError(f"seedset manifest {context}.{key} must be a uint64 integer")
+        raise ValueError(
+            f"seedset manifest {context}.{key} must be a nonzero uint64 integer"
+        )
     return value
 
 
@@ -137,18 +141,11 @@ def cohort_ordinal(cohort: str) -> int | None:
         int | None: The packed, chronological cohort ordinal, or `None` when
             the spelling is malformed or the month is outside 1 through 12.
     """
-    parts = cohort.split("-")
-    if (
-        len(parts) != 3
-        or len(parts[0]) != 4
-        or len(parts[1]) != 2
-        or parts[2] not in {"C0", "C1"}
-        or not parts[0].isdigit()
-        or not parts[1].isdigit()
-        or not 1 <= int(parts[1]) <= 12
-    ):
+    match = _COHORT_ID.fullmatch(cohort)
+    if match is None:
         return None
-    return (int(parts[0]) * 12 + int(parts[1])) * 2 + int(parts[2][1])
+    year, month, half = match.groups()
+    return (int(year) * 12 + int(month)) * 2 + int(half)
 
 
 def _cohort_ordinals(cohorts: tuple[str, ...]) -> tuple[int, ...]:
@@ -199,8 +196,9 @@ def _document(source: Path) -> tuple[Mapping[str, Any], str | None]:
         text = source.read_text(encoding="utf-8")
     except FileNotFoundError as error:
         raise FileNotFoundError(
-            f"{source} is unavailable; initialize the pinned endpoint policy with "
-            f"`{_MISSING_MANIFEST_COMMAND}`"
+            f"{source} is unavailable. For a source checkout, run "
+            f"`{_MISSING_MANIFEST_COMMAND}`. For a pip installation, reinstall "
+            "`inference-endpoint`."
         ) from error
     loader = StrictLoader(text)
     try:
@@ -237,7 +235,8 @@ def load_seedset(source: Path = POLICY_MANIFEST_PATH) -> SeedPolicy:
     Returns:
         SeedPolicy: Typed seed values and exact adoption cohorts.
     Raises:
-        FileNotFoundError: The policy submodule payload has not been initialized.
+        FileNotFoundError: The pinned policy or an explicit source file is
+            unavailable. Repair the source checkout or reinstall the package.
         ValueError: The manifest's required policy structure is not valid.
     """
     document, version_spelling = _document(source)
