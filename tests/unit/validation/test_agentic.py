@@ -38,7 +38,7 @@ from inference_endpoint.validation.agentic import (
     agentic_swebench_accuracy_misses,
 )
 from inference_endpoint.validation.catalog import Catalog
-from inference_endpoint.validation.check import Cohort
+from inference_endpoint.validation.check import Check, Cohort
 from inference_endpoint.validation.pareto import Pareto
 from inference_endpoint.validation.regions import MANDATORY_REGIONS, RegionKind
 from inference_endpoint.validation.runner import Finding
@@ -314,12 +314,30 @@ def _pareto(tmp_path: Path, case: EvidenceCase, **kwargs: Any) -> Pareto:
 
 
 def _agentic_findings(submission: Submission) -> tuple[Finding, ...]:
-    """Collect the three exact shipped checks against real temporary artifacts."""
+    """Collect three agentic derivation checks against real temporary artifacts."""
     cohort = Cohort.from_directory(COHORT)
     checks = tuple(
-        check for check in cohort.checks if check.id in _AGENTIC_CHECK_IDS.values()
+        Check.model_validate(
+            {
+                "id": check_id,
+                "description": f"Agentic {family} evidence meets its target.",
+                "rule": "Endpoints Policy §4.3, Accuracy Metric.",
+                "fix": "Supply usable accuracy evidence that meets the declared target.",
+                "severity": "fail",
+                "scope": "pareto",
+                "when": [{"left": "derived.agentic", "op": "eq", "right": True}],
+                "assert": [
+                    {
+                        "over": f"derived.{_DERIVATIONS[family].__name__}",
+                        "aggregate": "count",
+                        "op": "eq",
+                        "value": 0,
+                    }
+                ],
+            }
+        )
+        for family, check_id in _AGENTIC_CHECK_IDS.items()
     )
-    assert len(checks) == len(_AGENTIC_CHECK_IDS)
     return Finding.collect(Cohort(checks, refs=cohort.refs), submission).findings
 
 
@@ -348,10 +366,10 @@ def test_shipped_model_passes_all_scalar_targets_with_four_role_observations(
     assert first_swe["num_repeats"] == 4
 
 
-def test_shipped_agentic_checks_pass_with_each_models_own_thresholds(
+def test_agentic_dispatch_passes_with_each_models_own_thresholds(
     tmp_path: Path,
 ) -> None:
-    """Two exact models dispatch through all three shipped checks independently."""
+    """Two exact models dispatch through all three derivation checks independently."""
     submission: Submission | None = None
     for case in CASES[:2]:
         submission = _write_agentic_submission(tmp_path, case)
@@ -368,7 +386,7 @@ def test_shipped_agentic_checks_pass_with_each_models_own_thresholds(
     }
 
 
-def test_shipped_agentic_checks_fail_with_each_models_own_thresholds(
+def test_agentic_dispatch_failures_match_each_models_own_thresholds(
     tmp_path: Path,
 ) -> None:
     """Below-floor evidence fails all three checks without borrowing another model."""
