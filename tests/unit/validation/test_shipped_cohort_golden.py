@@ -147,14 +147,15 @@ def _point_yaml(
         "division": "Standardized",
         "link_to_model": "https://example.com/model",
         "link_to_model_transformation": None,
-        "load_pattern": load_pattern,
         "max_supported_concurrency": MAX_SUPPORTED,
         "model_name": MODEL,
         "model_precision": "FP16",
         "runtime_settings": {
             "runtime": dict(_RUNTIME_SEEDS),
-            "load_pattern": {"type": load_pattern},
-            "client": {"stream_all_chunks": True, "api_key": api_key},
+            "load_pattern": load_pattern,
+            "target_concurrency": concurrency,
+            "stream_all_chunks": True,
+            "client": {"api_key": api_key},
             "warmup": {"enabled": True, "n_requests": 160, "salt": True},
         },
         "seed_set": _PUBLISHED_SEED.id,
@@ -289,6 +290,80 @@ class TestShippedCohortGolden:
                 "point",
                 {"config": {"runtime_settings": {"runtime": {seed_key: None}}}},
             )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("cohort_id", PACKAGED_COHORT_IDS)
+    def test_existing_point_metadata_shapes_are_accepted(self, cohort_id):
+        """Point metadata preserves scalar workloads, durations, and null notes."""
+        refs = RefTable.from_yaml(COHORT_ROOT / cohort_id / "valid_refs.yaml")
+        point = {
+            "config": {
+                "concurrency": 1024,
+                "model_notes": None,
+                "runtime_settings": {
+                    "load_pattern": "agentic_inference",
+                    "target_concurrency": 1024,
+                    "stream_all_chunks": False,
+                },
+                "warmup": {
+                    "duration_s": 12.3,
+                    "initialization_steps": ["loaded the model"],
+                },
+            }
+        }
+
+        refs.validate_values("point", point)
+        with pytest.raises(ValueError, match="duration_s.*does not match.*float"):
+            refs.validate_values(
+                "point", {"config": {"warmup": {"duration_s": "server warmup"}}}
+            )
+        with pytest.raises(ValueError, match="load_pattern.*does not match.*str"):
+            refs.validate_values(
+                "point",
+                {
+                    "config": {
+                        "runtime_settings": {
+                            "load_pattern": {"type": "agentic_inference"}
+                        }
+                    }
+                },
+            )
+
+    @pytest.mark.unit
+    def test_offline_workload_comes_from_runtime_settings(self, tmp_path, capsys):
+        """The dedicated Offline rule reads the point's workload field."""
+        root = tmp_path / "upload"
+        _build_upload(root)
+        dedicated = []
+        for path in root.glob("results/*/*/r*/point.yaml"):
+            point = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if point.get("offline") != "dedicated":
+                continue
+            dedicated.append(path)
+            point["runtime_settings"]["load_pattern"] = "concurrency"
+            # A different top-level field is not the point's workload authority.
+            point["load_pattern"] = "max_throughput"
+            path.write_text(yaml.safe_dump(point, sort_keys=True), encoding="utf-8")
+        assert len(dedicated) == 1
+
+        assert main([str(COHORT), str(root)]) == 1
+        assert "FAIL point_offline_load_pattern" in capsys.readouterr().out
+
+    @pytest.mark.unit
+    def test_offline_rejects_the_client_shaped_workload_block(self, tmp_path, capsys):
+        """An Offline point still uses the scalar declaration in point.yaml."""
+        root = tmp_path / "upload"
+        _build_upload(root)
+        for path in root.glob("results/*/*/r*/point.yaml"):
+            point = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if point.get("offline") != "dedicated":
+                continue
+            point["runtime_settings"]["load_pattern"] = {"type": "max_throughput"}
+            path.write_text(yaml.safe_dump(point, sort_keys=True), encoding="utf-8")
+            break
+
+        assert main([str(COHORT), str(root)]) == 2
+        assert "runtime_settings.load_pattern" in capsys.readouterr().err
 
     @pytest.mark.unit
     def test_dropping_the_offline_run_fails_the_cohort(self, tmp_path, capsys):

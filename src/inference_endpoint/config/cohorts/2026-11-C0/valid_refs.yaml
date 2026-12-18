@@ -14,8 +14,6 @@ point:
   config:
     concurrency: { type: int, required: true }
     offline: { type: str, allowlist: [dedicated, elected, none], default: null }
-    load_pattern:
-      { type: str, allowlist: [concurrency, agentic_inference, max_throughput] }
     region:
       {
         type: str,
@@ -33,7 +31,7 @@ point:
     target_cohort: { type: str }
     model_name: { type: str }
     model_precision: { type: str }
-    model_notes: { type: str }
+    model_notes: { type: str, nullable: true }
     dataset: { type: str }
     dataset_name: { type: str }
     dataset_type: { type: str }
@@ -48,10 +46,11 @@ point:
     dp_shortfall: dict
     speculative_decoding: dict
     warmup:
-      duration_s: { type: int }
+      duration_s: { type: float }
       requests_issued: { type: int }
       requests_completed: { type: int }
       concurrency: { type: int }
+      initialization_steps: { type: list }
       logs_retained: { type: bool }
       data_source: { type: str }
       salt: { type: bool }
@@ -76,11 +75,9 @@ point:
       window: dict
       state: dict
     runtime_settings:
-      # Deliberately copied out of the client's `Settings` model
-      # (src/inference_endpoint/config/schema.py) to maintain per-version
-      # compatibility pending any schema changes: a cohort pins the shape it
-      # validates against, and a later client change lands as a new cohort
-      # revision instead of moving this one.
+      # Declares point.yaml's §8.3 workload summary. Its load_pattern is a
+      # scalar workload name; the client's structured config.yaml is a separate
+      # artifact (client_config), not a replacement for this point summary.
       runtime:
         min_issue_duration_ms: { type: int }
         max_issue_duration_ms: { type: int }
@@ -91,22 +88,23 @@ point:
         scheduler_random_seed: { type: int }
         dataloader_random_seed: { type: int }
       load_pattern:
-        type:
-          {
-            type: str,
-            allowlist:
-              [
-                max_throughput,
-                poisson,
-                concurrency,
-                agentic_inference,
-                burst,
-                step,
-              ],
-          }
-        target_qps: { type: float }
-        target_concurrency: { type: int }
-        use_legacy_loadgen_qps_metrics: { type: bool }
+        {
+          type: str,
+          default: concurrency,
+          allowlist:
+            [
+              max_throughput,
+              poisson,
+              concurrency,
+              agentic_inference,
+              burst,
+              step,
+            ],
+        }
+      target_qps: { type: float }
+      target_concurrency: { type: int }
+      stream_all_chunks: { type: bool }
+      use_legacy_loadgen_qps_metrics: { type: bool }
       client:
         num_workers: { type: int }
         log_level: { type: str }
