@@ -38,6 +38,7 @@ from inference_endpoint.config.schema import TestType as BenchmarkTestType
 from inference_endpoint.config.seed_policy import load_seedset
 from inference_endpoint.metrics.report import Report
 from inference_endpoint.validation.__main__ import main
+from inference_endpoint.validation.refs import RefTable
 
 from tests.test_helpers import DEFAULT_SOURCE
 
@@ -267,6 +268,27 @@ class TestShippedCohortGolden:
         root = tmp_path / "upload"
         _build_upload(root, target_cohort=cohort_id)
         assert main([str(COHORT_ROOT / cohort_id), str(root)]) == 0
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "seed_key",
+        (
+            "scheduler_rng_seed",
+            "sample_index_rng_seed",
+            "model_seed",
+            "scheduler_random_seed",
+            "dataloader_random_seed",
+        ),
+    )
+    @pytest.mark.parametrize("cohort_id", PACKAGED_COHORT_IDS)
+    def test_explicit_null_seeds_are_rejected(self, cohort_id, seed_key):
+        refs = RefTable.from_yaml(COHORT_ROOT / cohort_id / "valid_refs.yaml")
+
+        with pytest.raises(ValueError, match=f"{seed_key}.*does not match.*int"):
+            refs.validate_values(
+                "point",
+                {"config": {"runtime_settings": {"runtime": {seed_key: None}}}},
+            )
 
     @pytest.mark.unit
     def test_dropping_the_offline_run_fails_the_cohort(self, tmp_path, capsys):

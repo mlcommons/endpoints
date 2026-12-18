@@ -319,6 +319,7 @@ exclude = [
     "openai_types_gen\\.py$",
     "metrics/reporter\\.py$",
     "legacy_mlperf_deepseek_r1/mlperf_eval/",
+    "inference_endpoint/config/policies/tools/",
 ]
 
 [[tool.mypy.overrides]]

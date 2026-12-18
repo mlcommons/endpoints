@@ -299,6 +299,32 @@ def test_concurrent_endpoint_lookup_materializes_one_group(
 
 
 @pytest.mark.unit
+def test_cold_registry_discovers_a_new_pinned_policy_identity(
+    fresh_ruleset_registry, monkeypatch
+):
+    """A version-fallback set resolves without warming another endpoint name."""
+    future = endpoint_rules.RoundRuleset(
+        version="endpoints-v2.0-2030-01-C0-D",
+        scheduler_rng_seed=11,
+        sample_index_rng_seed=12,
+        seed_set="D",
+        benchmark_rulesets={},
+    )
+    name = f"mlperf-{future.version}"
+    assert name not in ruleset_registry._MLCOMMONS_ENDPOINT_NAMES
+    monkeypatch.setattr(
+        ruleset_registry,
+        "mlcommons_endpoint_rulesets",
+        lambda: (*ENDPOINTS_ALL, future),
+    )
+    monkeypatch.setattr(
+        ruleset_registry, "mlcommons_current_endpoint", lambda: ENDPOINTS_CURRENT
+    )
+
+    assert get_ruleset(name) is future
+
+
+@pytest.mark.unit
 def test_policy_independent_registry_operations_do_not_load_policy(
     fresh_ruleset_registry, monkeypatch
 ):
@@ -472,8 +498,8 @@ _PUBLISHED_ENDPOINT_GOLDENS = (
     (
         SeedSet(
             id="A",
-            scheduler_rng_seed=10487924139932647040,
-            sample_index_rng_seed=586478644936801402,
+            scheduler_rng_seed=_EP_SCHED_SEED,
+            sample_index_rng_seed=_EP_SAMPLE_SEED,
             model_seed=9315206023656308754,
             cohorts=(
                 "2026-10-C1",
@@ -487,8 +513,8 @@ _PUBLISHED_ENDPOINT_GOLDENS = (
     (
         SeedSet(
             id="B",
-            scheduler_rng_seed=17312635550606430962,
-            sample_index_rng_seed=6679150691998295617,
+            scheduler_rng_seed=_EP_B_SCHED_SEED,
+            sample_index_rng_seed=_EP_B_SAMPLE_SEED,
             model_seed=2538075066783666738,
             cohorts=(
                 "2026-11-C0",
