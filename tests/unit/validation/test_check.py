@@ -828,7 +828,9 @@ class TestCohortFromDirectory:
     @pytest.mark.unit
     def test_a_cohort_without_a_manifest_has_no_ruleset(self, tmp_path):
         root = write_cohort(tmp_path / "cohort", point=LITERAL_CHECK)
-        assert Cohort.from_directory(root).ruleset is None
+        cohort = Cohort.from_directory(root)
+        assert cohort.ruleset is None
+        assert cohort.initial_cohort is None
 
     @pytest.mark.unit
     def test_a_manifest_with_unknown_keys_is_refused(self, tmp_path):
@@ -879,37 +881,50 @@ class TestCohortFromDirectory:
         with pytest.raises(ValueError, match="relative path inside"):
             Cohort.from_directory(root)
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("declared", ["2026-12-C2", "not-a-cohort", None])
+    def test_a_manifest_cohort_must_be_a_canonical_identity(self, tmp_path, declared):
+        root = write_cohort(tmp_path / "cohort", point=LITERAL_CHECK)
+        declaration = "null" if declared is None else declared
+        (root / "cohort.yaml").write_text(f"cohort: {declaration}\n", encoding="utf-8")
+
+        with pytest.raises(ValueError, match="`cohort`.*YYYY-MM-C0"):
+            Cohort.from_directory(root)
+
 
 class TestCohortCatalogIdentity:
-    """Catalog selection carries only explicit cohort directory identity."""
+    """Catalog selection carries the manifest's declared cohort identity."""
 
     @pytest.mark.unit
     def test_registered_ruleset_receives_cohort_identity(self, tmp_path):
-        root = write_cohort(tmp_path / "2026-10-C1", point=LITERAL_CHECK)
+        root = write_cohort(tmp_path / "renamed-cohort", point=LITERAL_CHECK)
         (root / "cohort.yaml").write_text(
-            "ruleset: mlperf-inference-v6.1\n", encoding="utf-8"
+            "cohort: 2026-10-C1\nruleset: mlperf-inference-v6.1\n",
+            encoding="utf-8",
         )
 
         cohort = Cohort.from_directory(root)
         catalog = cohort.catalog()
 
-        assert cohort.initial_cohort == root.resolve().name
+        assert cohort.initial_cohort == "2026-10-C1"
         assert catalog is not None
         assert catalog.initial_cohort == cohort.initial_cohort
 
     @pytest.mark.unit
     def test_directory_ruleset_receives_cohort_identity(self, tmp_path):
-        root = write_cohort(tmp_path / "2026-10-C1", point=LITERAL_CHECK)
+        root = write_cohort(tmp_path / "renamed-cohort", point=LITERAL_CHECK)
         ruleset_dir = root / "ruleset"
         ruleset_dir.mkdir()
         (ruleset_dir / "models.yaml").write_text("{}\n", encoding="utf-8")
         (ruleset_dir / "datasets.yaml").write_text("{}\n", encoding="utf-8")
-        (root / "cohort.yaml").write_text("ruleset_dir: ruleset\n", encoding="utf-8")
+        (root / "cohort.yaml").write_text(
+            "cohort: 2026-10-C1\nruleset_dir: ruleset\n", encoding="utf-8"
+        )
 
         cohort = Cohort.from_directory(root)
         catalog = cohort.catalog()
 
-        assert cohort.initial_cohort == root.resolve().name
+        assert cohort.initial_cohort == "2026-10-C1"
         assert catalog is not None
         assert catalog.initial_cohort == cohort.initial_cohort
 

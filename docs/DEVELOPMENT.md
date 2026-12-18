@@ -19,16 +19,19 @@ Endpoint Benchmarking System. For contribution guidelines, see
 git clone https://github.com/YOUR_USERNAME/endpoints.git
 cd endpoints
 
-# 2. Add the upstream repo as a remote
+# 2. Initialize the pinned policy checkout
+git submodule update --init --recursive
+
+# 3. Add the upstream repo as a remote
 git remote add upstream https://github.com/mlcommons/endpoints.git
 
-# 3. Install development dependencies
+# 4. Install development dependencies
 uv sync --extra dev --extra test
 
-# 4. Install pre-commit hooks
+# 5. Install pre-commit hooks
 uv run pre-commit install
 
-# 5. Verify installation
+# 6. Verify installation
 uv run inference-endpoint --version
 uv run pytest --version
 ```

@@ -16,13 +16,45 @@ Policy and rule references live in
 [`mlcommons/endpoints_policies`](https://github.com/mlcommons/endpoints_policies/blob/4ba8224dc746/endpoints_rules.md)
 (commit-pinned). Check descriptions cite the exact section they enforce.
 
+The repository pins `mlcommons/endpoints_policies` at
+`src/inference_endpoint/config/policies` with a gitlink. Run
+`git submodule update --init --recursive` after cloning and whenever the pinned
+revision changes. Validation uses this pinned policy and never downloads
+replacement policy data at runtime.
+
+Each wheel includes only `inference_endpoint/config/policies/seedset.yaml` from
+the policy checkout. The wheel excludes all other policy payload and checkout
+metadata. Installed validation therefore reads the packaged manifest without
+requiring the source checkout.
+
+### Seed evidence and Pareto checks
+
+Each Pareto curve binds one published seed set for its initial target cohort.
+This target must match the declared `cohort` in `cohort.yaml` and fall within
+the set's adoption window. Later amendments must retain the selected set.
+Different curves may adopt different published sets.
+
+Each run's `point.yaml` must declare its selected set and a complete, matching
+runtime seed pair. Missing or partial pairs fail validation. A pair that
+disagrees with the selected set also fails, even when another pair agrees.
+Unknown set IDs fail membership validation. Present runtime seeds must be
+integers, including when a document contains both policy-shaped and
+client-shaped seed keys. An explicit `null` is not an unset seed. Omit an unset
+field instead.
+
+The checks cover the scheduler and sample-index seeds. The optional `model_seed`
+remains policy metadata. Validation does not compare it with client artifacts.
+
+See [`DESIGN.md`](DESIGN.md) for policy-loading and validation mechanics.
+
 ## 2. How cohort submission checks work
 
-The user-facing artifact is a directory of YAML files, which store submission
-checks for a given cohort (used as the directory's name), i.e.:
+The user-facing artifact is a directory of YAML files that store submission
+checks for one cohort. For example:
 
 ```
 my_cohort/
+├── cohort.yaml
 ├── valid_refs.yaml
 └── point.yaml
 ```
@@ -56,8 +88,12 @@ your_check_id:
       right: 0
 ```
 
-A cohort directory's name states which cohort of submissions its checks are for:
-one named directory per cohort.
+Seed-checking cohorts declare `cohort: YYYY-MM-C0` or `cohort: YYYY-MM-C1` in
+`cohort.yaml`. This declared identity, not the directory's filesystem name,
+binds `target_cohort`.
+
+The shipped cohorts are `2026-10-C1`, `2026-11-C0`, `2026-11-C1`, and
+`2026-12-C0`. No `2026-12-C1` cohort is packaged.
 
 Run a cohort against one submission with the CLI:
 
@@ -65,9 +101,67 @@ Run a cohort against one submission with the CLI:
 python -m inference_endpoint.validation my_cohort submission_result_directory/
 ```
 
-The submission argument is the upload root (`results/<system>/<model>/r<N>/`
-below it). Each run directory `r<N>/` carries its own `system_desc.json`
-(Section 8.2.1), its `point.yaml` (`concurrency`, `offline` declaration) and its
+The submission argument is the directory containing `results/`, with
+`results/<system>/<model>/r<N>/` below it. Do not pass `results/<system>` or a
+single model directory: they contain no submission-level `results/` tree.
+
+Select the cohort directory matching every curve point's declared
+`target_cohort`. Provide every point in the curve. Point counts, concurrency
+regions, and seed adoption span the entire curve.
+
+### Validate an existing submission directory
+
+To validate one curve from an existing result tree, copy its complete model
+directory into a staging upload root. Copy the artifacts without modifying them.
+If several curves have different target cohorts, run each curve with its own
+cohort. Replace the placeholder paths and directory names below:
+
+```bash
+SOURCE_ROOT=/path/to/submission-upload
+SYSTEM=example-system
+MODEL=example-model
+STAGING_ROOT="$(mktemp -d)"
+
+mkdir -p "$STAGING_ROOT/results/$SYSTEM"
+cp -R "$SOURCE_ROOT/results/$SYSTEM/$MODEL" "$STAGING_ROOT/results/$SYSTEM/"
+
+# Preserve the optional system power metadata when it exists.
+if [ -f "$SOURCE_ROOT/results/$SYSTEM/system_power.json" ]; then
+    cp "$SOURCE_ROOT/results/$SYSTEM/system_power.json" \
+        "$STAGING_ROOT/results/$SYSTEM/"
+fi
+```
+
+The source directory contains `results/`. The copied model directory includes
+every point for that curve. Include its system descriptors and model notes. Keep
+`system_power.json` beside the model directory when the source has that file.
+From a repository checkout, select the cohort that every copied point declares
+as its `target_cohort`. For example:
+
+```bash
+uv run python -m inference_endpoint.validation \
+    src/inference_endpoint/config/cohorts/2026-12-C0 "$STAGING_ROOT"
+```
+
+This cohort name is an example. Choose another packaged cohort when the points
+declare a different `target_cohort`. Do not validate a partial curve or a single
+point directory as an upload root.
+
+### Representations in existing artifacts
+
+Existing artifacts preserve two related configurations:
+
+| Artifact             | `runtime_settings.load_pattern`                             |
+| -------------------- | ----------------------------------------------------------- |
+| `point.yaml`         | A scalar workload name, such as `agentic_inference`         |
+| Client `config.yaml` | A mapping with keys such as `type` and `target_concurrency` |
+
+The optional `point.yaml` `model_notes` may be null. Warmup `duration_s` may
+contain a fractional number of seconds. These two artifacts describe the same
+run. Do not merge them or rewrite them for validation.
+
+Each run directory `r<N>` carries its own `system_desc.json` (Section 8.2.1),
+its `point.yaml` (`concurrency`, `offline` declaration) and its
 `result_summary.json`, whose Section 4.1 aggregate `system_tps` is the point's
 throughput - read as Section 4.4's official value: the steady-state window's TPS
 (`steady_state.tps.system`) wherever the summary carries a valid window
@@ -83,7 +177,10 @@ check runs once per instance of its scope ("Check blocks" below), so a
 
 The cohort's optional `cohort.yaml` manifest names the packaged ruleset its
 `ruleset.*` refs read (e.g. `mlperf-inference-v6.1`); without it, a `ruleset.*`
-row is refused (`the tree was built without ruleset`).
+row is refused (`the tree was built without ruleset`). A cohort with seed-policy
+derivations must declare a catalog using `ruleset` or `ruleset_dir`. Cohort
+loading rejects an omitted catalog (exit 2). Structural cohorts without those
+derivations may omit the catalog.
 
 The run prints one line per failing finding:
 
@@ -682,9 +779,8 @@ unchecked).
     `gates_checked` (from the catalog's per-set `targets`; an upload carrying
     any of these reads as unscored)
   - `<scope>.results.<key>` - `results.json` (the results summary rollup)
-- `derived.<name>` - one pareto's named derivations (see `DESIGN.md` for each
-  source formula). They are per-pareto, so only `pareto.yaml`/`point.yaml` rows
-  may name it:
+- `derived.<name>` - the thirteen per-pareto derivations (see `DESIGN.md` for
+  each source formula). Only `pareto.yaml`/`point.yaml` rows may name them:
   - `derived.offline_ordering` - Section 5.7.2's pair-of-clauses verdict
   - `derived.point_cap` - Section 5.6's `<=32`
   - `derived.point_count` - the pareto's measurement-point count
@@ -695,6 +791,12 @@ unchecked).
   - `derived.offline_points` - the points carrying an `offline` declaration
   - `derived.agentic` - the catalog's agentic flag for the declared model (the
     declared shape's reading where no catalog entry exists)
+  - `derived.unknown_seed_sets` - declarations outside the pinned seed policy;
+    missing or falsey declarations read as `<missing>`
+  - `derived.seed_adoption_misses` - original-cohort, adoption-window, malformed
+    target, and amendment-retention misses
+  - `derived.seed_runtime_mismatch_points` - concurrencies with missing,
+    partial, or disagreeing runtime seed pairs
   - `derived.out_of_range_points` - Section 5.4's flagged points tuple
   - `derived.token_output` - whether the declared model answers in tokens (false
     for a catalog model with `frames_per_sample`: a video benchmark)
@@ -731,12 +833,12 @@ document -> fields (`point.config.concurrency` is the `config` document's
   as **absent** (what `exists`/`absent`/`not_null` are for), not an error, and
   `ruleset` keys are open data too - whatever the entry contains (`vocab_size`,
   `is_drafter`, ...).
-- `config.runtime_settings` is declared as a deliberate copy of the client's
-  `Settings` shape (`src/inference_endpoint/config/schema.py`) instead of
-  `dict`, so its fields are typed and rows can name them; the copy carries a
-  comment saying why (per-version compatibility: a later client change lands as
-  a new cohort revision, not a moved goalpost). Undeclared keys under it report
-  `ignored:` like anywhere else: the copy types what it lists, nothing more.
+- `config.runtime_settings` declares the measurement point's own
+  `RuntimeSettings` shape, not a copy of the client's complete `Settings`.
+  `load_pattern` is a workload name. `target_concurrency` and
+  `stream_all_chunks` sit beside it. The client `config.yaml` is a separate
+  artifact. Undeclared keys report `ignored:` like anywhere else: the table
+  types the fields it lists.
 - What a present value must carry is declared the same way and checked at
   collect time (`Finding.collect` refuses before any finding): match its leaf's
   type (`does not match its declared type`), sit in its `allowlist` where one is
