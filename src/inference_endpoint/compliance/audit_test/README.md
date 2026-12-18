@@ -126,7 +126,7 @@ need more).
 
 The MLPerf Endpoints point config takes the point from the environment
 (`AUDIT_SAMPLES` is the count of each phase and defaults to 33, one round at
-`C_max` = 33; `AUDIT_ONLY` defaults to `false`):
+`C_max` = 33; `AUDIT_ONLY` defaults to `true`):
 
 ```bash
 CONCURRENCY=1 AUDIT_SAMPLES=20 AUDIT_ONLY=true \
