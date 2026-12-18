@@ -20,11 +20,11 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
+from inference_endpoint.config.seed_policy import SeedSet, cohort_ordinal
 from inference_endpoint.validation.point import Point
 from inference_endpoint.validation.refs import decode_number
 
 if TYPE_CHECKING:
-    from inference_endpoint.config.seed_policy import SeedSet
     from inference_endpoint.validation.pareto import Pareto
 
 
@@ -64,18 +64,7 @@ def _cohort_target(config: Mapping[str, Any] | None) -> Any:
 
 def _canonical_cohort(value: Any) -> bool:
     """Whether `value` has the policy's sortable YYYY-MM-C0/C1 identity."""
-    if not isinstance(value, str):
-        return False
-    parts = value.split("-")
-    return (
-        len(parts) == 3
-        and len(parts[0]) == 4
-        and parts[0].isdigit()
-        and len(parts[1]) == 2
-        and parts[1].isdigit()
-        and 1 <= int(parts[1]) <= 12
-        and parts[2] in {"C0", "C1"}
-    )
+    return isinstance(value, str) and cohort_ordinal(value) is not None
 
 
 def _outside_window(seed_set: SeedSet, target: Any) -> str:
@@ -92,8 +81,7 @@ def seed_adoption_misses(pareto: Pareto) -> tuple[str, ...]:
     initial_cohort = catalog.initial_cohort if catalog is not None else None
     if initial_cohort is None:
         raise ValueError(
-            "seed adoption checks require the original cohort directory identity "
-            "in their catalog"
+            "seed adoption checks require a declared cohort identity in their catalog"
         )
 
     records = tuple(_seed_records(pareto))

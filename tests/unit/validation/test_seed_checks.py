@@ -33,7 +33,7 @@ _POLICY = load_seedset()
 
 _ADOPTION_CHECK = """
 seed_adoption:
-  description: The original target cohort matches the selected cohort directory.
+  description: The original target cohort matches the declared cohort identity.
   rule: "Endpoints Policy > Seeds"
   severity: fail
   assert:
@@ -139,6 +139,17 @@ def test_adoption_rejects_a_target_outside_the_selected_sets_window(tmp_path):
     assert pareto.seed_adoption_misses() == (
         f"{_POLICY.seed_sets[0].id} at not-an-adoptable-cohort",
     )
+
+
+@pytest.mark.unit
+def test_non_ascii_cohort_shape_is_a_clean_adoption_miss(tmp_path):
+    target = "2026-¹⁰-C1"
+    config = _config(_POLICY.seed_sets[0])
+    config["target_cohort"] = target
+
+    pareto = _pareto(tmp_path, config, initial_cohort="2026-10-C1")
+
+    assert pareto.seed_adoption_misses() == (f"{_POLICY.seed_sets[0].id} at {target}",)
 
 
 @pytest.mark.unit
@@ -351,36 +362,36 @@ def test_seed_adoption_requires_identity_while_other_seed_derivations_do_not(
     assert catalog.initial_cohort is None
     assert pareto.unknown_seed_sets() == ()
     assert pareto.seed_runtime_mismatch_points() == ()
-    with pytest.raises(ValueError, match="original cohort directory identity"):
+    with pytest.raises(ValueError, match="declared cohort identity"):
         pareto.seed_adoption_misses()
 
 
 @pytest.mark.unit
-def test_library_cohort_catalog_preserves_identity_for_seed_findings(tmp_path):
-    initial_set, later_set = _POLICY.seed_sets[:2]
-    cohort_root = write_cohort(tmp_path / "2026-10-C1", pareto=_ADOPTION_CHECK)
+def test_library_cohort_catalog_uses_declared_identity(tmp_path):
+    initial_set = _POLICY.seed_sets[0]
+    initial_cohort = initial_set.cohorts[0]
+    cohort_root = write_cohort(tmp_path / "renamed-cohort", pareto=_ADOPTION_CHECK)
     (cohort_root / "ruleset").mkdir()
     (cohort_root / "ruleset" / "models.yaml").write_text("{}\n", encoding="utf-8")
     (cohort_root / "ruleset" / "datasets.yaml").write_text("{}\n", encoding="utf-8")
-    (cohort_root / "cohort.yaml").write_text("ruleset_dir: ruleset\n", encoding="utf-8")
+    (cohort_root / "cohort.yaml").write_text(
+        f"cohort: {initial_cohort}\nruleset_dir: ruleset\n", encoding="utf-8"
+    )
     cohort = Cohort.from_directory(cohort_root)
     catalog = cohort.catalog()
     assert catalog is not None
-    assert cohort.initial_cohort == cohort_root.resolve().name
-    assert catalog.initial_cohort == initial_set.cohorts[0]
+    assert cohort.initial_cohort == initial_cohort
+    assert catalog.initial_cohort == initial_cohort
 
     submission = write_upload(
         tmp_path / "upload",
-        {("system", "model"): [Run(concurrency=16, config_extra=_config(later_set))]},
+        {("system", "model"): [Run(concurrency=16, config_extra=_config(initial_set))]},
         ruleset=catalog,
     )
     pareto = submission.paretos[0]
 
     assert pareto._catalog() is catalog
-    assert pareto.seed_adoption_misses() == (
-        f"{later_set.id} at {later_set.cohorts[0]}: "
-        f"initial target_cohort must be {initial_set.cohorts[0]}",
-    )
+    assert pareto.seed_adoption_misses() == ()
     collected = Finding.collect(cohort, submission)
     assert len(collected.findings) == 1
-    assert not collected.findings[0].verdict.ok
+    assert collected.findings[0].verdict.ok

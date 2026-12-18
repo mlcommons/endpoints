@@ -39,8 +39,8 @@ for.
     `validate_names`/`annotate` — the one place a row's names get checked.
   - `Cohort.from_directory` loads `valid_refs.yaml` first (via
     `RefTable.from_yaml`), then the four scope files, each an id-keyed mapping;
-    `cohort.yaml`, when present, is read as the manifest: the `ruleset` name it
-    declares, or `ruleset_dir` naming a bundled `ruleset/` catalog directory
+    `cohort.yaml`, when present, is read as the manifest: its `cohort` identity,
+    the `ruleset` name it declares, or `ruleset_dir` naming a bundled catalog
     (`Catalog.from_directory`). Every row's refs run through
     `check._checked_ref` via `map_refs`. Refused with `ValueError`: a file
     outside the known names, a missing ref table, an in-body `id`/`scope`, a
@@ -50,8 +50,8 @@ for.
     `Cohort((check, ...))` — plus the manifest's rule source: `Cohort.ruleset`
     (a registered name) or `Cohort.ruleset_dir` (a resolved catalog directory),
     each `None` without a manifest. `Severity` is the `warn`/`fail` wire-enum.
-    `Cohort.from_directory` records the root directory name in `initial_cohort`.
-    `Cohort.catalog()` passes that identity to either catalog loader, or returns
+    `Cohort.from_directory` records the manifest's `cohort` in `initial_cohort`,
+    or `None` when it is absent. `Cohort.catalog()` passes that identity, or
     `None` without a manifest. Hand-built cohorts and catalogs have no implicit
     identity.
 
@@ -600,10 +600,15 @@ Each formula below is anchored to the Endpoints Policy section it implements.
 - **One immutable parser supplies configuration and validation.** The shared
   `config/seed_policy.py` module parses the pinned manifest through
   `StrictLoader` into frozen `SeedPolicy` and `SeedSet` objects. It preserves
-  both uint64 runtime seeds, exact numeric version spelling, canonical adoption
-  cohorts, and optional `model_seed` metadata. Endpoint ruleset constructors and
-  validation use this same `load_seedset()` parser. `model_seed` does not become
-  a `RoundRuleset` field, and no client-artifact check requires it.
+  exact numeric version spelling and canonical adoption cohorts. Every present
+  seed must be a nonzero uint64 integer. Endpoint ruleset constructors and
+  validation use this same `load_seedset()` parser. `model_seed` remains policy
+  metadata rather than a `RoundRuleset` field, and no client-artifact check
+  requires it.
+
+  The wheel ships only `config/policies/seedset.yaml` from the policy checkout.
+  It excludes other policy payloads and checkout metadata. Installed validation
+  reads the packaged manifest without a source-tree fallback.
 
 - **Published registry identities do not follow the global policy version.**
   `SeedPolicy.registry_version()` keys `_PUBLISHED_REGISTRY_VERSIONS` by set ID

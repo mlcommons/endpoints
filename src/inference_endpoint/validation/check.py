@@ -68,6 +68,7 @@ from pydantic import (
     model_validator,
 )
 
+from inference_endpoint.config.seed_policy import cohort_ordinal
 from inference_endpoint.config.strict_yaml import StrictLoader
 from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.compare import Aggregate, Compare
@@ -254,7 +255,7 @@ class Cohort:
     packaged ruleset (`ruleset: mlperf-inference-v6.1`, resolved through
     `config/ruleset_registry.py`) or carry its own catalog beside the checks
     (`ruleset_dir: ruleset`, a directory `Catalog.from_directory` reads). Its
-    `catalog()` method loads that catalog with the cohort directory's identity.
+    `catalog()` method loads that catalog with the declared cohort identity.
     A hand-built `Cohort((check, ...))` carries no table (`refs is None`), no
     ruleset, and no cohort identity: its rows' names are checked only by
     resolution at run time.
@@ -269,8 +270,8 @@ class Cohort:
         ruleset_dir (Path | None): The cohort-bundled catalog directory the
             manifest declares, relative to the cohort, or `None`.
             (Default: None)
-        initial_cohort (str | None): The directory identity used for initial seed
-            declarations, or `None` for a hand-built cohort. (Default: None)
+        initial_cohort (str | None): The manifest's declared identity for initial
+            seed declarations. (Default: None)
     """
 
     MANIFEST_FILENAME: ClassVar[str] = "cohort.yaml"
@@ -304,7 +305,8 @@ class Cohort:
         Returns:
             Cohort: The cohort's checks, every row's names checked against the
                 table, the manifest's ruleset name (`None` without a manifest),
-                and `root`'s resolved directory name as `initial_cohort`.
+                the manifest's declared `cohort` as `initial_cohort`, or `None` when
+                that declaration is absent.
         Raises:
             NotADirectoryError: When `root` is missing or is not a directory: the
                 message names which and the path.
@@ -335,7 +337,7 @@ class Cohort:
                 f"and the optional {cls.RULESET_DIRNAME}/ catalog belong here)"
             )
         refs = RefTable.from_yaml(root / RefTable.FILENAME)
-        ruleset, ruleset_dir = cls._read_manifest(root)
+        ruleset, ruleset_dir, initial_cohort = cls._read_manifest(root)
         checks: list[Check] = []
         for scope in RuleScopes:
             path = root / f"{scope.value}.yaml"
@@ -381,11 +383,11 @@ class Cohort:
             refs,
             ruleset,
             ruleset_dir,
-            initial_cohort=root.resolve().name,
+            initial_cohort=initial_cohort,
         )
 
     def catalog(self) -> Catalog | None:
-        """Load the manifest's catalog with this cohort's directory identity.
+        """Load the manifest's catalog with its declared cohort identity.
 
         Returns:
             Catalog | None: The declared catalog bound to `initial_cohort`, or
@@ -402,11 +404,12 @@ class Cohort:
         return None
 
     @classmethod
-    def _read_manifest(cls, root: Path) -> tuple[str | None, Path | None]:
-        """What `root`'s `cohort.yaml` declares: a ruleset name and/or a catalog.
+    def _read_manifest(cls, root: Path) -> tuple[str | None, Path | None, str | None]:
+        """What `root`'s `cohort.yaml` declares: identity and/or a catalog.
 
-        The manifest is the cohort's metadata. `ruleset` names a registered
-        ruleset (`config/ruleset_registry.py`) whose packaged data the cohort's
+        `cohort` is the cohort's canonical identity, independent of `root`'s
+        filesystem name. `ruleset` names a registered ruleset
+        (`config/ruleset_registry.py`) whose packaged data the cohort's
         `ruleset.*` rows read; `ruleset_dir` names a directory *under the cohort
         directory* holding a `models.yaml` + `datasets.yaml` catalog
         (`Catalog.from_directory`) for a cohort that ships its own. Declaring
@@ -415,19 +418,20 @@ class Cohort:
         Args:
             root (Path): The cohort directory.
         Returns:
-            tuple[str | None, Path | None]: The declared ruleset name and the
-                resolved catalog directory; `(None, None)` when there is no
-                manifest.
+            tuple[str | None, Path | None, str | None]: The declared ruleset
+                name, resolved catalog directory, and cohort identity; each is
+                `None` when its declaration or the manifest is absent.
         Raises:
             ValueError: When the manifest is not a mapping, declares an unknown
-                key, its `ruleset` is not a non-empty string, or its
-                `ruleset_dir` is not a relative path to a directory under `root`.
+                key or invalid cohort identity, its `ruleset` is not a non-empty
+                string, or its `ruleset_dir` is not a relative path to a
+                directory under `root`.
         """
         path = root / cls.MANIFEST_FILENAME
         try:
             text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return None, None
+            return None, None, None
         except (OSError, UnicodeDecodeError) as exc:
             raise ValueError(
                 f"{cls.MANIFEST_FILENAME} is not a manifest: {exc}"
@@ -442,17 +446,26 @@ class Cohort:
             raise ValueError(
                 f"{cls.MANIFEST_FILENAME} is not a manifest: expected a mapping"
             )
-        unknown = sorted(set(data) - {"ruleset", "ruleset_dir"})
+        unknown = sorted(set(data) - {"cohort", "ruleset", "ruleset_dir"})
         if unknown:
             raise ValueError(
                 f"{cls.MANIFEST_FILENAME}: unexpected {unknown} "
-                "(only `ruleset` and `ruleset_dir` are defined)"
+                "(only `cohort`, `ruleset`, and `ruleset_dir` are defined)"
             )
         ruleset = data.get("ruleset")
         if ruleset is not None and (not isinstance(ruleset, str) or not ruleset):
             raise ValueError(
                 f"{cls.MANIFEST_FILENAME}: `ruleset` must be a non-empty string, "
                 f"got {ruleset!r}"
+            )
+        initial_cohort = data.get("cohort")
+        if "cohort" in data and (
+            not isinstance(initial_cohort, str)
+            or cohort_ordinal(initial_cohort) is None
+        ):
+            raise ValueError(
+                f"{cls.MANIFEST_FILENAME}: `cohort` must be a YYYY-MM-C0 or "
+                f"YYYY-MM-C1 string, got {initial_cohort!r}"
             )
         declared_dir = data.get("ruleset_dir")
         if ruleset is not None and declared_dir is not None:
@@ -461,7 +474,7 @@ class Cohort:
                 "alternatives; declare one"
             )
         if declared_dir is None:
-            return ruleset, None
+            return ruleset, None, initial_cohort
         if not isinstance(declared_dir, str) or not declared_dir:
             raise ValueError(
                 f"{cls.MANIFEST_FILENAME}: `ruleset_dir` must be a non-empty "
@@ -479,4 +492,4 @@ class Cohort:
                 f"{cls.MANIFEST_FILENAME}: `ruleset_dir` {declared_dir!r} is not "
                 f"a directory under {root}"
             )
-        return None, resolved
+        return None, resolved, initial_cohort

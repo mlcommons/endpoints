@@ -46,7 +46,7 @@ from inference_endpoint.config.schema import (
     TestType,
 )
 from inference_endpoint.core.types import TokenCountSource
-from inference_endpoint.exceptions import CLIError
+from inference_endpoint.exceptions import CLIError, SetupError
 from pydantic import ValidationError
 
 
@@ -1151,6 +1151,25 @@ class TestRulesetSeedOverride:
                     model="test", ruleset="mlperf-endpoints-v1.0-2026-10-C1"
                 ),
             )
+
+    @pytest.mark.unit
+    def test_missing_policy_raises_a_chained_setup_error(self, monkeypatch, tmp_path):
+        """An unavailable policy file is a setup fault, not an unknown ruleset."""
+        missing = tmp_path / "policies" / "seedset.yaml"
+
+        def unavailable_policy(_self):
+            raise FileNotFoundError(f"{missing} is unavailable")
+
+        monkeypatch.setattr(
+            SubmissionReference, "get_ruleset_instance", unavailable_policy
+        )
+
+        with pytest.raises(SetupError, match="'mlperf-endpoints-current'") as caught:
+            self._submission("mlperf-endpoints-current")
+
+        cause = caught.value.__cause__
+        assert isinstance(cause, FileNotFoundError)
+        assert str(missing) in str(cause)
 
     @pytest.mark.unit
     def test_no_submission_ref_keeps_defaults(self):

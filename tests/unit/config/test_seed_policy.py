@@ -122,9 +122,16 @@ def test_global_policy_version_does_not_rename_published_sets():
 
 
 @pytest.mark.unit
-def test_missing_seed_policy_reports_the_required_submodule_initialization(tmp_path):
-    with pytest.raises(FileNotFoundError, match="git submodule update --init"):
-        load_seedset(tmp_path / "missing-policy" / "seedset.yaml")
+def test_missing_seed_policy_gives_checkout_and_installation_recovery(tmp_path):
+    source = tmp_path / "missing-policy" / "seedset.yaml"
+
+    with pytest.raises(FileNotFoundError) as caught:
+        load_seedset(source)
+
+    message = str(caught.value)
+    assert str(source) in message
+    assert "git submodule update --init --recursive" in message
+    assert "For a pip installation, reinstall `inference-endpoint`" in message
 
 
 @pytest.mark.unit
@@ -195,6 +202,12 @@ def test_pinned_manifest_loads_the_packaged_file_by_default():
             lambda document: _policy_scope(document).__setitem__("version", True),
             "version",
         ),
+        (
+            lambda document: _policy_scope(document).__setitem__(
+                "cohort-id", "2026-¹⁰-C1"
+            ),
+            "invalid form",
+        ),
     ],
 )
 def test_invalid_seed_policy_fields_are_refused(tmp_path, mutate, message):
@@ -203,6 +216,19 @@ def test_invalid_seed_policy_fields_are_refused(tmp_path, mutate, message):
     mutate(document)
 
     with pytest.raises(ValueError, match=message):
+        load_seedset(_write_manifest(tmp_path / "seedset.yaml", document))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "seed_name", ["scheduler_rng_seed", "sample_index_rng_seed", "model_seed"]
+)
+def test_zero_seed_values_are_refused(tmp_path: Path, seed_name: str) -> None:
+    """Each present seed respects the policy audit's nonzero lower bound."""
+    document = _manifest()
+    _policy_scope(document)["seed_sets"][0][seed_name] = 0
+
+    with pytest.raises(ValueError, match="nonzero uint64"):
         load_seedset(_write_manifest(tmp_path / "seedset.yaml", document))
 
 
