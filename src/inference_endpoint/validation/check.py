@@ -54,6 +54,7 @@ check in a cohort directory.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -72,7 +73,10 @@ from inference_endpoint.config.seed_policy import cohort_ordinal
 from inference_endpoint.config.strict_yaml import StrictLoader
 from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.compare import Aggregate, Compare
-from inference_endpoint.validation.pareto import DERIVATION_NAMES
+from inference_endpoint.validation.pareto import (
+    DERIVATION_NAMES,
+    SEED_POLICY_DERIVATION_NAMES,
+)
 from inference_endpoint.validation.refs import Ref, RefTable
 from inference_endpoint.validation.regions import RegionKind
 from inference_endpoint.validation.tree import RuleScopes
@@ -134,7 +138,13 @@ def _validate_row_ref(scope: RuleScopes, ref: Ref) -> None:
         )
 
 
-def _checked_ref(scope: RuleScopes, ref: Ref, table: RefTable) -> Ref:
+def _checked_ref(
+    scope: RuleScopes,
+    ref: Ref,
+    table: RefTable,
+    *,
+    on_derivation: Callable[[str], None] | None = None,
+) -> Ref:
     """`ref` checked at `scope`, annotated with the table's policy notes.
 
     The one place a row's names get checked: `table.validate_names` refuses a
@@ -150,6 +160,8 @@ def _checked_ref(scope: RuleScopes, ref: Ref, table: RefTable) -> Ref:
         scope (RuleScopes): The scope of the check whose row names `ref`.
         ref (Ref): The row's reference, before the table has annotated it.
         table (RefTable): The cohort's `valid_refs.yaml` ref table.
+        on_derivation (Callable[[str], None] | None): Receives each checked
+            derivation name. (Default: None)
     Returns:
         Ref: `ref` with `required`/`default` filled in from the table. A
             checker-namespace ref comes back untouched.
@@ -158,6 +170,8 @@ def _checked_ref(scope: RuleScopes, ref: Ref, table: RefTable) -> Ref:
             wrong name dies at cohort load, never at run time.
     """
     _validate_row_ref(scope, ref)
+    if ref.parts[0] == "derived" and on_derivation is not None:
+        on_derivation(ref.parts[1])
     if ref.parts[0] in Ref.CHECKER_ROOTS:
         return ref
     table.validate_names(ref.parts)
@@ -313,8 +327,9 @@ class Cohort:
             ValueError: When the directory holds a stray file, the ref table is
                 missing, a scope file is not a mapping of check id to check, a check
                 block declares its own `id` /`scope`, the manifest is not a manifest,
-                or no checks are found: a load problem, not a report. A duplicate
-                `id` is refused here: which file wins must never be a race.
+                a seed-policy check has no catalog, or no checks are found: a load
+                problem, not a report. A duplicate `id` is refused here: which file
+                wins must never be a race.
         """
         if not root.exists():
             raise NotADirectoryError(f"the cohort directory {root} does not exist")
@@ -375,9 +390,26 @@ class Cohort:
             if check.id in seen:
                 raise ValueError(f"duplicate check id {check.id!r}")
             seen.add(check.id)
+        referenced_derivations: set[str] = set()
         for check in checks:
             for row in (*check.when, *check.assert_):
-                row.map_refs(partial(_checked_ref, check.scope, table=refs))
+                row.map_refs(
+                    partial(
+                        _checked_ref,
+                        check.scope,
+                        table=refs,
+                        on_derivation=referenced_derivations.add,
+                    )
+                )
+        if (
+            referenced_derivations & SEED_POLICY_DERIVATION_NAMES
+            and ruleset is None
+            and ruleset_dir is None
+        ):
+            raise ValueError(
+                f"{root} declares seed-policy checks without a catalog. "
+                "Declare `ruleset` or `ruleset_dir` in `cohort.yaml`."
+            )
         return cls(
             tuple(checks),
             refs,

@@ -177,7 +177,10 @@ check runs once per instance of its scope ("Check blocks" below), so a
 
 The cohort's optional `cohort.yaml` manifest names the packaged ruleset its
 `ruleset.*` refs read (e.g. `mlperf-inference-v6.1`); without it, a `ruleset.*`
-row is refused (`the tree was built without ruleset`).
+row is refused (`the tree was built without ruleset`). A cohort with seed-policy
+derivations must declare a catalog using `ruleset` or `ruleset_dir`. Cohort
+loading rejects an omitted catalog (exit 2). Structural cohorts without those
+derivations may omit the catalog.
 
 The run prints one line per failing finding:
 
