@@ -31,6 +31,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from inference_endpoint.validation.accuracy import (
+    accuracy_band_carriers as _accuracy_band_carriers,
+)
+from inference_endpoint.validation.accuracy import (
+    accuracy_gate_misses as _accuracy_gate_misses,
+)
+from inference_endpoint.validation.accuracy import (
+    accuracy_uncovered_regions as _accuracy_uncovered_regions,
+)
+from inference_endpoint.validation.accuracy import (
+    entryless_accuracy_points as _entryless_accuracy_points,
+)
+from inference_endpoint.validation.accuracy import (
+    excess_accuracy_results as _excess_accuracy_results,
+)
+from inference_endpoint.validation.accuracy import (
+    offline_points_missing_accuracy as _offline_points_missing_accuracy,
+)
 from inference_endpoint.validation.catalog import Catalog
 from inference_endpoint.validation.point import Point
 from inference_endpoint.validation.regions import (
@@ -434,6 +452,30 @@ class Pareto:
         """
         return MANDATORY_REGION_COUNT + (0 if self.agentic() else 1)
 
+    def accuracy_band_carriers(self) -> dict[RegionKind, tuple[Point, ...]]:
+        """Usable validation carriers by mandatory region."""
+        return _accuracy_band_carriers(self)
+
+    def accuracy_uncovered_regions(self) -> tuple[str, ...]:
+        """Mandatory regions without a usable validation carrier."""
+        return _accuracy_uncovered_regions(self)
+
+    def accuracy_gate_misses(self) -> tuple[str, ...]:
+        """Accuracy evidence and target misses for this pareto."""
+        return _accuracy_gate_misses(self, self._catalog(), self._model_name())
+
+    def offline_points_missing_accuracy(self) -> tuple[int, ...]:
+        """Offline points lacking complete validation evidence."""
+        return _offline_points_missing_accuracy(self)
+
+    def excess_accuracy_results(self) -> tuple[str, ...]:
+        """Validation results outside their permitted mandatory-point roles."""
+        return _excess_accuracy_results(self)
+
+    def entryless_accuracy_points(self) -> tuple[int, ...]:
+        """Points whose accuracy document has no complete validation entries."""
+        return _entryless_accuracy_points(self)
+
     def derived(self) -> Mapping[str, Any]:
         """Named derivations for `derived.<name>` row refs, as a lazy mapping.
 
@@ -539,6 +581,12 @@ _DERIVATION_METHODS: dict[str, Callable[[Pareto], Any]] = {
     "point_count_min": Pareto.point_count_min,
     "accuracy_run_count": Pareto.accuracy_run_count,
     "accuracy_run_count_requirement": Pareto.accuracy_run_count_requirement,
+    "accuracy_band_carriers": Pareto.accuracy_band_carriers,
+    "accuracy_uncovered_regions": Pareto.accuracy_uncovered_regions,
+    "accuracy_gate_misses": Pareto.accuracy_gate_misses,
+    "offline_points_missing_accuracy": Pareto.offline_points_missing_accuracy,
+    "excess_accuracy_results": Pareto.excess_accuracy_results,
+    "entryless_accuracy_points": Pareto.entryless_accuracy_points,
     "uncovered_regions": Pareto.uncovered_regions,
     "offline_points": Pareto.offline_points,
     "agentic": Pareto.agentic,
