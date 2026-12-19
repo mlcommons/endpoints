@@ -75,6 +75,15 @@ from inference_endpoint.validation.seed_checks import (
     unknown_seed_sets as _unknown_seed_sets,
 )
 from inference_endpoint.validation.sentinels import MISSING
+from inference_endpoint.validation.structure import (
+    input_shape as _input_shape,
+)
+from inference_endpoint.validation.structure import (
+    structure_misses as _structure_misses,
+)
+from inference_endpoint.validation.structure import (
+    unresolved_shared_paths as _unresolved_shared_paths,
+)
 from inference_endpoint.validation.throughput import (
     accounting_mismatch_points as _accounting_mismatch_points,
 )
@@ -166,6 +175,8 @@ class Pareto:
                 declaration (§9.1, Offline point present). When an `elected` declaration
                 sits off the C_max point (§9.1, Offline point present). When a dedicated
                 Offline run lacks exactly one C_max point (§9.1, Offline ordering).
+                When points disagree on `model_name` (§8.5, Curve Consistency;
+                §8.3, Measurement Point).
         """
         if not self.points:
             raise ValueError("a pareto needs at least one measurement point")
@@ -179,6 +190,13 @@ class Pareto:
                 "a pareto's points must declare one integer "
                 "max_supported_concurrency (Endpoints Policy §8.3; §9.1, "
                 "Max concurrency declared)"
+            )
+        model_name = self.points[0].model_name
+        if any(point.model_name != model_name for point in self.points):
+            raise ValueError(
+                "every point of one pareto must declare the same model_name "
+                "(Endpoints Policy §8.5, Curve Consistency; "
+                "§8.3, Measurement Point)"
             )
         declared, elected, dedicated = self._offline_partition()
         if len(declared) > 1:
@@ -364,6 +382,18 @@ class Pareto:
         entry = catalog.models.get(model_name)
         return entry if isinstance(entry, Mapping) else None
 
+    def structure_misses(self) -> tuple[str, ...]:
+        """Captured submission-structure ruleset misses."""
+        return _structure_misses(self)
+
+    def input_shape(self) -> str:
+        """Whether the captured input is a submission root or a system root."""
+        return _input_shape(self)
+
+    def unresolved_shared_paths(self) -> tuple[str, ...]:
+        """Shared source and documentation pointers that do not resolve."""
+        return _unresolved_shared_paths(self)
+
     def unknown_seed_sets(self) -> tuple[str, ...]:
         """Declared ids absent from the explicitly adopted seed policy."""
         return _unknown_seed_sets(self)
@@ -377,7 +407,7 @@ class Pareto:
         return _seed_runtime_mismatch_points(self)
 
     def _model_name(self) -> str | None:
-        """The first `model_name` the pareto's points declare."""
+        """The shared `model_name` declared by the pareto's points, if any."""
         return next((p.model_name for p in self.points if p.model_name), None)
 
     def point_count(self) -> int:
@@ -648,6 +678,9 @@ _DERIVATION_METHODS: dict[str, Callable[[Pareto], Any]] = {
     "accounting_mismatch_points": Pareto.accounting_mismatch_points,
     "system_tps_mismatch_points": Pareto.system_tps_mismatch_points,
     "tps_utilization_mismatch_points": Pareto.tps_utilization_mismatch_points,
+    "structure_misses": Pareto.structure_misses,
+    "input_shape": Pareto.input_shape,
+    "unresolved_shared_paths": Pareto.unresolved_shared_paths,
     "unknown_seed_sets": Pareto.unknown_seed_sets,
     "seed_adoption_misses": Pareto.seed_adoption_misses,
     "seed_runtime_mismatch_points": Pareto.seed_runtime_mismatch_points,
