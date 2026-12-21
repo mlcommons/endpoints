@@ -17,10 +17,11 @@
 
 Maps each ruleset golden-metric name (defined on the model in
 ``config/rulesets/mlcommons/models.py``) to the key the BFCL scorer writes into
-its breakdown block (``bfcl_v4_scorer.py``). The BFCL half of
-``accuracy_results.GATE_METRIC_KEYS``, the cross-scorer map the accuracy gate
-(``compliance/checker.py``) and the accuracy plots (``metrics/results_plots.py``)
-read a scorer's breakdown by.
+its breakdown block (``bfcl_v4_scorer.py``). This is the BFCL half of
+``accuracy_results.GATE_METRIC_KEYS`` — the cross-scorer map that the accuracy
+gate (``compliance/checker.py``) and the accuracy plots
+(``metrics/results_plots.py``) use to find a golden metric in a scorer's
+breakdown.
 
 Kept here — beside the other ``bfcl_v4_*`` modules but dependency-light (no
 ``bfcl-eval`` import) — so it is imported without pulling in the scorer

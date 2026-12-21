@@ -329,6 +329,83 @@ class TestGenerate:
 
 
 @pytest.mark.unit
+class TestParquetCacheSource:
+    """The parquet is keyed on the dataset ID, so its source is recorded."""
+
+    def _second(self, tmp_path: Path, manifest: Path, **kwargs) -> Path:
+        """Cache a run from ``manifest``, then return a one-row second manifest."""
+        WhisperLibriSpeech.generate(tmp_path / "cache", manifest=manifest, **kwargs)
+        other = tmp_path / "other" / MANIFEST_FILENAME
+        other.parent.mkdir()
+        other.write_text(json.dumps([_entry("dev-all-repack/0.wav", "other corpus")]))
+        return other
+
+    def test_another_manifest_is_not_served_from_the_cache(
+        self, tmp_path: Path, manifest: Path
+    ):
+        other = self._second(tmp_path, manifest)
+        df = WhisperLibriSpeech.generate(tmp_path / "cache", manifest=other)
+        assert df["transcript"].tolist() == ["other corpus"]
+
+    def test_another_manifest_from_the_environment_rebuilds(
+        self, tmp_path: Path, manifest: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        other = self._second(tmp_path, manifest)
+        monkeypatch.setenv(SOURCE_ENV, str(other))
+        df = WhisperLibriSpeech.generate(tmp_path / "cache")
+        assert df["transcript"].tolist() == ["other corpus"]
+
+    def test_another_data_dir_rebuilds(self, tmp_path: Path, manifest: Path):
+        # data_dir decides where audio_file points, so the cached rows name
+        # clips under the previous root.
+        WhisperLibriSpeech.generate(tmp_path / "cache", manifest=manifest)
+        elsewhere = tmp_path / "audio"
+        df = WhisperLibriSpeech.generate(
+            tmp_path / "cache", manifest=manifest, data_dir=elsewhere
+        )
+        assert df.iloc[0]["audio_file"].startswith(str(elsewhere))
+
+    def test_the_same_source_is_served_from_the_cache(
+        self, tmp_path: Path, manifest: Path
+    ):
+        cache = tmp_path / "cache"
+        WhisperLibriSpeech.generate(cache, manifest=manifest)
+        manifest.write_text(json.dumps([_entry("dev-all-repack/0.wav", "rewritten")]))
+        df = WhisperLibriSpeech.generate(cache, manifest=manifest)
+        assert len(df) == 2
+
+    def test_a_parquet_without_a_source_record_is_rebuilt(
+        self, tmp_path: Path, manifest: Path, caplog
+    ):
+        cache = tmp_path / "cache"
+        WhisperLibriSpeech.generate(cache, manifest=manifest)
+        record = (
+            cache / WhisperLibriSpeech.DATASET_ID / WhisperLibriSpeech.SOURCE_RECORD
+        )
+        record.unlink()
+
+        with caplog.at_level(logging.WARNING):
+            df = WhisperLibriSpeech.generate(cache, manifest=manifest)
+        assert len(df) == 2
+        assert "an unrecorded source" in caplog.text
+        assert record.exists()
+
+    def test_an_unreadable_source_record_is_rebuilt(
+        self, tmp_path: Path, manifest: Path, caplog
+    ):
+        cache = tmp_path / "cache"
+        WhisperLibriSpeech.generate(cache, manifest=manifest)
+        record = (
+            cache / WhisperLibriSpeech.DATASET_ID / WhisperLibriSpeech.SOURCE_RECORD
+        )
+        record.write_text("{not json")
+
+        with caplog.at_level(logging.WARNING):
+            assert len(WhisperLibriSpeech.generate(cache, manifest=manifest)) == 2
+        assert "Unreadable dataset source record" in caplog.text
+
+
+@pytest.mark.unit
 class TestR2Download:
     def test_downloads_when_no_manifest_is_supplied(
         self, tmp_path: Path, no_local_manifest: None
@@ -563,7 +640,7 @@ class TestR2Download:
             _CHECKSUMS_URL
         ]
         with _patch_session(session):
-            WhisperLibriSpeech.generate(cache, force=True)
+            WhisperLibriSpeech.generate(cache)
         assert staged in session.requested
 
     def test_the_file_list_keeps_only_the_corpus_paths(self):

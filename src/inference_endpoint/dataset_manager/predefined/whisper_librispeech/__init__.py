@@ -123,6 +123,12 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
     #: artifact URI the corpus came from, so a changed source is not a cache hit.
     DOWNLOAD_MARKER = ".download-complete"
 
+    #: Written beside the parsed-row parquet, naming the source those rows were
+    #: built from. The parquet path is keyed on the dataset ID alone, so without
+    #: this record a run repointed at another manifest or artifact would be
+    #: served the previous corpus's rows and report that corpus's WER.
+    SOURCE_RECORD = "whisper_librispeech.source.json"
+
     R2_DOWNLOAD_WORKERS = 16
 
     #: ``requests`` (connect, read) seconds. A read timeout bounds a *stalled*
@@ -385,20 +391,23 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
                 run's indices aligned with the full corpus.
             seed: Unused; present for the ``get_dataloader`` contract.
             force: Rebuild the cached parquet, reusing an already-downloaded
-                corpus. The cache path is keyed on the dataset ID alone, so
-                changing ``manifest`` or ``data_dir`` reuses the previous rows
-                until this is set.
+                corpus. Not needed to pick up a changed ``manifest``,
+                ``data_dir`` or ``$WHISPER_LIBRISPEECH_DATASET_URI``: the cache
+                records the source it was built from and is rebuilt whenever
+                the requested one differs.
         """
         dst_path = datasets_dir / cls.DATASET_ID / "whisper_librispeech.parquet"
         dst_path.parent.mkdir(parents=True, exist_ok=True)
+        requested = cls._requested_source(manifest, data_dir)
 
-        if dst_path.exists() and not force:
+        if not force and cls._parquet_matches_source(dst_path, requested):
             logger.info("LibriSpeech dataset cached at %s; loading.", dst_path)
             df = pd.read_parquet(dst_path)
         else:
             manifest_path = cls._resolve_manifest(manifest, dst_path.parent / "source")
             df = cls._load_manifest(manifest_path, data_dir)
             df.to_parquet(dst_path, index=False)
+            cls._record_source(dst_path, requested)
             logger.info("Wrote %d LibriSpeech rows to %s", len(df), dst_path)
 
         if len(df) != MLPERF_SAMPLE_COUNT:
@@ -413,6 +422,76 @@ class WhisperLibriSpeech(Dataset, dataset_id="whisper_librispeech"):
             logger.info("Truncating to the first %d of %d rows", max_samples, len(df))
             df = df.head(max_samples).reset_index(drop=True)
         return df
+
+    @classmethod
+    def _requested_source(
+        cls,
+        manifest: str | os.PathLike | None,
+        data_dir: str | os.PathLike | None,
+    ) -> dict[str, str | None]:
+        """Name the corpus this call asks for, without resolving or fetching it.
+
+        Resolved from the arguments and environment alone, so the cache check it
+        feeds never triggers the download it is deciding about. A local manifest
+        is identified by its path; the download path by the artifact URI the
+        corpus would come from. ``max_samples`` is not part of the identity — it
+        truncates the rows after they are loaded, not the cache.
+        """
+        local = manifest or os.environ.get(SOURCE_ENV)
+        uri = os.environ.get(cls.R2_DATASET_URI_ENV) or cls.R2_DATASET_URI
+        return {
+            "manifest": str(Path(local).resolve()) if local else None,
+            "uri": None if local else uri,
+            "data_dir": str(Path(data_dir).resolve()) if data_dir is not None else None,
+        }
+
+    @classmethod
+    def _parquet_matches_source(
+        cls, dst_path: Path, requested: dict[str, str | None]
+    ) -> bool:
+        """Whether the cached parquet holds rows from the requested source."""
+        if not dst_path.exists():
+            return False
+        cached = cls._cached_source(dst_path)
+        if cached == requested:
+            return True
+        logger.warning(
+            "Rebuilding %s: it holds rows from %s, but this run asks for %s. "
+            "Scoring the cached rows would report another corpus's WER.",
+            dst_path,
+            cached if cached is not None else "an unrecorded source",
+            requested,
+        )
+        return False
+
+    @classmethod
+    def _cached_source(cls, dst_path: Path) -> dict[str, str | None] | None:
+        """The source recorded beside ``dst_path``, or None if there is none.
+
+        A parquet whose record is missing or unreadable counts as no record at
+        all: it was built from an unknown source, and rebuilding costs one
+        manifest parse where trusting it risks reporting the wrong WER.
+        """
+        record = dst_path.with_name(cls.SOURCE_RECORD)
+        if not record.exists():
+            return None
+        try:
+            cached = json.loads(record.read_text())
+        except (OSError, ValueError) as e:
+            logger.warning("Unreadable dataset source record %s: %s", record, e)
+            return None
+        return cached if isinstance(cached, dict) else None
+
+    @classmethod
+    def _record_source(cls, dst_path: Path, requested: dict[str, str | None]) -> None:
+        """Record the source a freshly written parquet was built from.
+
+        Written after the parquet, so a build interrupted part-way leaves the
+        previous record standing beside the new rows; the next run finds the
+        mismatch and parses the manifest again rather than trusting them.
+        """
+        record = dst_path.with_name(cls.SOURCE_RECORD)
+        record.write_text(json.dumps(requested, indent=2, sort_keys=True) + "\n")
 
     @classmethod
     def _resolve_manifest(
