@@ -804,6 +804,28 @@ invariant — it's an accident of formatting and current scope. Future readers
 will trust the number; it will be wrong; you've now created a misleading comment
 instead of an absent one.
 
+### Pull request descriptions
+
+Follow `.github/pull_request_template.md`. `gh pr create --body` skips the
+template, so reproduce its sections when writing the body yourself.
+
+- **Every PR**: Context, Key changes, Tests.
+- **Large / Very large** (run `python3 scripts/pr_size_check.py -v` before
+  opening): also How to Review, Validation, and Risk and compatibility. Very
+  large adds Why This Cannot Be Split.
+
+What each required section holds:
+
+- **Context**: one sentence on what the PR does, then the problem it solves and
+  where it sits in the Core Data Flow. Design history and rejected approaches go
+  here, not in code comments.
+- **Key changes**: each added or updated component with its repo path.
+  Line-level references use GitHub permalinks pinned to a commit SHA; they stay
+  valid because PRs are not force-pushed during review.
+- **Tests**: the invariant or failure mode each test guards, not its mechanics.
+
+Re-read the description after each review round so it matches the final diff.
+
 ## Keeping AGENTS.md Up to Date
 
 **This file is the source of truth for AI agents working in this repo.** If it

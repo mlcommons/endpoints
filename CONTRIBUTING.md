@@ -181,7 +181,9 @@ docs/short-description
 ### Pull Request Process
 
 1. **Create a focused PR** — one logical change per PR
-2. **Fill out the PR template** — describe what, why, and how to test
+2. **Fill out the PR template** — every PR needs Context, Key changes and Tests;
+   Large and Very large PRs (`python3 scripts/pr_size_check.py -v`) also fill in
+   the size-gated sections
 3. **Ensure CI passes** — `uv run pre-commit run --all-files` and
    `uv run pytest -m unit` locally before pushing
 4. **Link related issues** — use `Closes #123` or `Relates to #123`
