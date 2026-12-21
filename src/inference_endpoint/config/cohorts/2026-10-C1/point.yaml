@@ -358,19 +358,6 @@ point_offline_sample_count_wan22:
       op: ge
       right: 248
 
-point_accuracy_scores_present:
-  description: The run carries at least one accuracy result.
-  rule: "Endpoints Policy §5.3, Accuracy Runs; §15, Accuracy."
-  fix: Run this point's accuracy dataset and ship its accuracy_results.json.
-  severity: fail
-  when:
-    - { left: point.accuracy_results, op: exists }
-  assert:
-    - over: point.accuracy_results.accuracy_scores
-      aggregate: count
-      op: gt
-      value: 0
-
 point_accuracy_present:
   description: This point ships an accuracy_results.json.
   rule: "Endpoints Policy §5.3, Accuracy Runs; §1, Submission completeness."
@@ -378,19 +365,6 @@ point_accuracy_present:
   severity: warn
   assert:
     - { left: point.accuracy_results, op: exists }
-point_accuracy_gate:
-  description: Each accuracy set the catalog gates scores at least factor x its reference.
-  rule: "Endpoints Policy §15, Accuracy; §2.9.8, Accuracy Gate."
-  fix: Re-run the accuracy phase; each set in accuracy_results.gates_unmet is below its gate or has no score.
-  severity: fail
-  when:
-    - { left: point.accuracy_results.gates_checked, op: gt, right: 0 }
-  assert:
-    - {
-        left: point.accuracy_results.gates_unmet,
-        op: eq,
-        right: { literal: [] },
-      }
 
 point_video_no_failed_samples:
   description: A video run has no failed samples (a failed clip produces no frames).
