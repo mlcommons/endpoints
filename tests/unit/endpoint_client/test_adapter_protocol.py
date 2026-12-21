@@ -29,6 +29,9 @@ from inference_endpoint.endpoint_client.config import ADAPTER_MAP
 from inference_endpoint.openai.completions_adapter import OpenAITextCompletionsAdapter
 from inference_endpoint.openai.openai_adapter import OpenAIAdapter
 from inference_endpoint.openai.openai_msgspec_adapter import OpenAIMsgspecAdapter
+from inference_endpoint.openai.transcriptions_adapter import (
+    OpenAITranscriptionsAdapter,
+)
 from inference_endpoint.sglang.adapter import SGLangGenerateAdapter
 from inference_endpoint.videogen.adapter import VideoGenAdapter
 
@@ -58,6 +61,7 @@ class _SimpleAdapter(HttpRequestAdapter):
 _ADAPTERS = [
     OpenAIMsgspecAdapter,
     OpenAITextCompletionsAdapter,
+    OpenAITranscriptionsAdapter,
     SGLangGenerateAdapter,
     VideoGenAdapter,
     OpenAIAdapter,

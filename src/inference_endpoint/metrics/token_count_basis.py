@@ -124,8 +124,8 @@ def server_tpot_ns(
 def effective_token_count_source(
     configured: TokenCountSource, api_type: APIType
 ) -> TokenCountSource:
-    """The basis a run counts on: videogen endpoints report no usage, so client."""
-    if api_type is APIType.VIDEOGEN:
+    """The basis a run counts on: an endpoint reporting no usage counts client."""
+    if not api_type.reports_usage:
         return TokenCountSource.CLIENT
     return configured
 

@@ -42,7 +42,11 @@ from pydantic import ValidationError
 
 from ..config.ruleset_base import BenchmarkSuiteRuleset
 from ..config.ruleset_registry import get_ruleset
+from ..config.rulesets.mlcommons.rules import OptimizationPriority
 from ..config.schema import BenchmarkConfig
+from ..evaluation.accuracy_results import (
+    GATE_METRIC_KEYS as _GATE_METRIC_KEYS,
+)
 from ..evaluation.accuracy_results import (
     find_accuracy_breakdown as _find_accuracy_score,
 )
@@ -51,9 +55,6 @@ from ..evaluation.accuracy_results import (
 )
 from ..evaluation.accuracy_results import (
     to_float as _to_float,
-)
-from ..evaluation.bfcl_v4_metrics import (
-    ACCURACY_METRIC_KEYS as _ACCURACY_METRIC_KEYS,
 )
 
 
@@ -108,8 +109,14 @@ def _get(d: dict[str, Any], *path: str, default: Any = None) -> Any:
     return cur
 
 
-def check_config_lock(config: dict[str, Any]) -> list[Check]:
-    """Validate deterministic + single-stream settings from the resolved config."""
+def check_config_lock(
+    config: dict[str, Any], *, single_stream: bool = True
+) -> list[Check]:
+    """Validate deterministic + single-stream settings from the resolved config.
+
+    ``single_stream=False`` checks the deterministic settings alone, for a
+    throughput workload that serves concurrently by design.
+    """
     checks: list[Check] = []
 
     temperature = _get(config, "model_params", "temperature")
@@ -140,15 +147,18 @@ def check_config_lock(config: dict[str, Any]) -> list[Check]:
         )
     checks.append(Check("seed==42", seeds_ok, detail))
 
-    workers = _get(config, "settings", "client", "num_workers")
-    conns = _get(config, "settings", "client", "max_connections")
-    single_stream = workers == 1 and conns == 1
-    detail = f"num_workers={workers} max_connections={conns}"
-    target_concurrency = _get(config, "settings", "load_pattern", "target_concurrency")
-    if target_concurrency is not None:
-        single_stream = single_stream and target_concurrency == 1
-        detail += f" target_concurrency={target_concurrency}"
-    checks.append(Check("single_stream", single_stream, detail))
+    if single_stream:
+        workers = _get(config, "settings", "client", "num_workers")
+        conns = _get(config, "settings", "client", "max_connections")
+        locked = workers == 1 and conns == 1
+        detail = f"num_workers={workers} max_connections={conns}"
+        target_concurrency = _get(
+            config, "settings", "load_pattern", "target_concurrency"
+        )
+        if target_concurrency is not None:
+            locked = locked and target_concurrency == 1
+            detail += f" target_concurrency={target_concurrency}"
+        checks.append(Check("single_stream", locked, detail))
 
     return checks
 
@@ -188,7 +198,7 @@ def check_accuracy(
         return [Check("accuracy_results_present", False, "no accuracy score found")]
 
     applicable_metrics = 0
-    for golden_key, result_key in _ACCURACY_METRIC_KEYS.items():
+    for golden_key, result_key in _GATE_METRIC_KEYS.items():
         if golden_key not in golden or golden_key not in factors:
             continue
         applicable_metrics += 1
@@ -196,9 +206,10 @@ def check_accuracy(
         if measured is None and result_key == _OVERALL_ACCURACY_KEY:
             # The headline accuracy lives on the entry's scalar ``score``; only
             # BFCL also duplicates it into the breakdown block. Fall back to the
-            # entry score (parity with the plot path) so a DeepSeek-R1 submission
-            # — which omits ``overall_accuracy`` from the block — is still gated.
-            # The block metrics and the deepseek/bfcl headline are percentages in
+            # entry score (parity with the plot path) so a DeepSeek-R1 or Whisper
+            # submission — which omits ``overall_accuracy`` from the block — is
+            # still gated. The block metrics and the deepseek/bfcl headline and
+            # WER's ``100 - WER%`` are percentages in
             # [0, 100]; gpt-oss's fraction scorers aren't gate targets (they'd
             # need the scale homogenization tracked separately).
             measured = _to_float(entry.get("score"))
@@ -228,6 +239,13 @@ def check_accuracy(
                 "no accuracy metric matched the model's golden/factor tables",
             )
         )
+
+    raw_complete = entry.get("complete")
+    detail = f"complete={raw_complete!r}"
+    raw_missing = block.get("missing_samples")
+    if raw_missing is not None:
+        detail += f" missing_samples={raw_missing}"
+    checks.append(Check("accuracy_run_complete", raw_complete is True, detail))
 
     if min_samples is not None:
         raw_total = block.get("total_samples")
@@ -286,8 +304,9 @@ def check_submission(
     model = _resolve_model(ruleset, model_name)
     _, golden = model.golden_accuracy
     factors = model.accuracy_target_settings[0]
-    per_model = next(iter(benchmark_rulesets[model].values()))
+    opt_priority, per_model = next(iter(benchmark_rulesets[model].items()))
     min_samples = per_model.min_sample_count_valid
+    edge_single_stream = opt_priority is OptimizationPriority.EDGE_SINGLE_STREAM
 
     config_path = report_dir / "config.yaml"
     if not config_path.exists():
@@ -301,7 +320,9 @@ def check_submission(
         except (ValidationError, OSError, ValueError) as e:
             report.add("config_valid", False, f"{config_path} failed to load: {e}")
         else:
-            report.checks.extend(check_config_lock(config))
+            report.checks.extend(
+                check_config_lock(config, single_stream=edge_single_stream)
+            )
 
     results_path = report_dir / "accuracy" / "accuracy_results.json"
     scores_path = report_dir / "scores.json"
@@ -323,8 +344,10 @@ def check_submission(
             "no accuracy/accuracy_results.json or performance scores.json found",
         )
 
-    report.notes.append(
-        "Verify the server was launched with --reasoning off and "
-        "--ctx-size 32768 (not recorded in client artifacts)."
-    )
+    # The attested flags are edge single-stream serving settings.
+    if edge_single_stream:
+        report.notes.append(
+            "Verify the server was launched with --reasoning off and "
+            "--ctx-size 32768 (not recorded in client artifacts)."
+        )
     return report

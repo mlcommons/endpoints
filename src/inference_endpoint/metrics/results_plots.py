@@ -43,13 +43,13 @@ from typing import Any
 from ..config.ruleset_registry import get_ruleset
 from ..config.schema import DatasetType
 from ..evaluation.accuracy_results import (
+    GATE_METRIC_KEYS as _GATE_METRIC_KEYS,
+)
+from ..evaluation.accuracy_results import (
     find_accuracy_entry as _find_accuracy_entry,
 )
 from ..evaluation.accuracy_results import (
     to_float as _to_float,
-)
-from ..evaluation.bfcl_v4_metrics import (
-    ACCURACY_METRIC_KEYS as _ACCURACY_METRIC_KEYS,
 )
 
 logger = logging.getLogger(__name__)
@@ -159,15 +159,15 @@ def _breakdown_from_scalars(results: dict[str, Any]) -> AccuracyBreakdown | None
 def extract_accuracy(results: dict[str, Any]) -> AccuracyBreakdown | None:
     """Pull the accuracy breakdown from an ``accuracy_results.json`` dict.
 
-    Prefers a scorer-emitted subset breakdown (BFCL, DeepSeek-R1); falls back to
-    per-dataset scalar scores (gpt-oss) so the plot is never empty.
+    Prefers a scorer-emitted breakdown block (BFCL, DeepSeek-R1, WER); falls back
+    to per-dataset scalar scores (gpt-oss) so the plot is never empty.
     """
     entry = _find_accuracy_entry(results)
     if entry is None:
         return _breakdown_from_scalars(results)
     score = entry.get("breakdown") or {}
-    # BFCL keeps the headline in its block; DeepSeek-R1 does not duplicate it there,
-    # so fall back to the entry's scalar score (the headline accuracy).
+    # BFCL keeps the headline in its block; DeepSeek-R1 and WER do not duplicate it
+    # there, so fall back to the entry's scalar score (the headline accuracy).
     overall = _to_float(score.get("overall_accuracy"))
     if overall is None:
         overall = _to_float(entry.get("score"))
@@ -293,7 +293,7 @@ def _accuracy_gate(ruleset_name: str, model_name: str) -> dict[str, float]:
     _, golden = model.golden_accuracy
     factors = model.accuracy_target_settings[0]
     thresholds = {}
-    for golden_key, result_key in _ACCURACY_METRIC_KEYS.items():
+    for golden_key, result_key in _GATE_METRIC_KEYS.items():
         if golden_key in golden and golden_key in factors:
             thresholds[result_key] = golden[golden_key] * factors[golden_key][0]
     return thresholds

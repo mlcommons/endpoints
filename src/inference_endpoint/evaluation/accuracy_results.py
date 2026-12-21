@@ -15,18 +15,20 @@
 
 """Shared helpers for the accuracy ``breakdown`` block in ``results.json``.
 
-Scorers with a multi-subset result (BFCL, DeepSeek-R1) attach a ``breakdown``
-dict to their ``accuracy_scores`` entry via :func:`Scorer.score_breakdown`. The
-headline accuracy is the entry's scalar ``score``; the breakdown carries the
-per-subset detail (``subset_scores`` / ``total_samples``, percentages in
-``[0, 100]``) the entry can't. BFCL additionally keeps its gate metrics
-(``overall_accuracy`` / ``normalized_single_turn_score``) in the block for the
-compliance layer; DeepSeek-R1 does not duplicate the overall there — it reads
-back from the entry's ``score``.
+Scorers with a multi-subset result (BFCL, DeepSeek-R1) or corpus-level detail
+(WER) attach a ``breakdown`` dict to their ``accuracy_scores`` entry via
+:func:`Scorer.score_breakdown`. The headline accuracy is the entry's scalar
+``score``; the breakdown carries the detail (``subset_scores`` /
+``total_samples``, percentages in ``[0, 100]``) the entry can't. BFCL
+additionally keeps its gate metrics (``overall_accuracy`` /
+``normalized_single_turn_score``) in the block for the compliance layer;
+DeepSeek-R1 and WER do not duplicate the overall there — they read back from the
+entry's ``score``.
 
-This module owns that contract: the breakdown constructor
-(:func:`build_breakdown`), the readers (:func:`find_accuracy_entry` /
-:func:`find_accuracy_breakdown`), the sample-count-weighted cross-component mean
+This module owns that contract: the gate-metric map (:data:`GATE_METRIC_KEYS`),
+the breakdown constructor (:func:`build_breakdown`), the readers
+(:func:`find_accuracy_entry` / :func:`find_accuracy_breakdown`), the
+sample-count-weighted cross-component mean
 (:func:`samples_weighted_average_accuracy`), and the numeric coercion
 (:func:`to_float`). It lives
 under ``evaluation`` — the layer that *produces* breakdowns — so ``metrics`` and
@@ -38,6 +40,12 @@ from __future__ import annotations
 from typing import Any
 
 from ..config.schema import DatasetType
+from .bfcl_v4_metrics import ACCURACY_METRIC_KEYS as _BFCL_METRIC_KEYS
+
+# Ruleset golden-metric name -> the breakdown key the accuracy gate and the
+# accuracy plots compare it against. A golden name absent here matches no
+# metric, which the gate reports as an explicit failure rather than a pass.
+GATE_METRIC_KEYS = {**_BFCL_METRIC_KEYS, "accuracy": "overall_accuracy"}
 
 
 def to_float(value: Any) -> float | None:
@@ -55,14 +63,13 @@ def to_float(value: Any) -> float | None:
 
 
 def find_accuracy_entry(results: dict[str, Any]) -> dict[str, Any] | None:
-    """Return the first ``accuracy_scores`` entry carrying a per-subset breakdown.
+    """Return the first ``accuracy_scores`` entry carrying a ``breakdown`` block.
 
-    ``accuracy_scores`` is a list of per-dataset entries; a multi-subset scorer
-    (BFCL, DeepSeek-R1) attaches a ``breakdown`` dict with ``subset_scores``. The
-    entry's scalar ``score`` is the headline accuracy; the breakdown holds only
-    the per-subset detail. Recognized by the presence of ``subset_scores`` (every
-    breakdown-producing scorer emits it) rather than the overall, which
-    DeepSeek-R1 no longer stores in the block.
+    ``accuracy_scores`` is a list of per-dataset entries; a scorer attaches a
+    ``breakdown`` dict for detail the entry's scalar ``score`` can't carry. That
+    scalar is the headline accuracy. Recognized by any non-empty block rather
+    than by a particular key: the overall is not in it (DeepSeek-R1 and WER keep
+    it on the entry), and neither is ``subset_scores`` (WER is corpus level).
     """
     accuracy_scores = results.get("accuracy_scores")
     if not isinstance(accuracy_scores, list):
@@ -71,7 +78,7 @@ def find_accuracy_entry(results: dict[str, Any]) -> dict[str, Any] | None:
         if not isinstance(entry, dict):
             continue
         block = entry.get("breakdown")
-        if isinstance(block, dict) and "subset_scores" in block:
+        if isinstance(block, dict) and block:
             return entry
     return None
 
