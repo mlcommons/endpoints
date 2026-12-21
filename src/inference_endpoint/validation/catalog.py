@@ -26,6 +26,7 @@ pseudo-enum classes; a check addresses them through the `ruleset` namespace of
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
@@ -53,13 +54,14 @@ class Catalog:
         seed_policy: SeedPolicy | None = None,
         initial_cohort: str | None = None,
     ) -> None:
-        """Hold the two mappings, refusing a per-set accuracy target no gate reads.
+        """Hold the two mappings and validate single-score accuracy gates.
+
+        Metric-specific and banded bounds belong to the accuracy derivation.
+        A set supplying one `{lower, factor}` gate supplies its complete run shape.
 
         Raises:
-            ValueError: When an accuracy set's `targets` is not one
-                `{ lower, factor }` target over a run shape (`unit_samples`,
-                `num_repeats`): such a set would otherwise drop out of the gate
-                instead of failing it.
+            ValueError: When such a set lacks positive integer `unit_samples`
+                and `num_repeats`.
         """
         for name, entry in models.items():
             _check_set_targets(name, entry)
@@ -174,9 +176,9 @@ class Catalog:
     def accuracy_gates(self, name: Any) -> dict[str, float]:
         """Each accuracy set's gate for model `name`: `factor x lower` of its `targets`.
 
-        A set's own `targets` hold one `{ lower, factor }` target (checked when
-        the catalog loads), so the set's score is one number to compare. Means
-        over several sets and agentic targets are left to their own rows.
+        Only one `{ lower, factor }` target per set forms a scalar catalog gate.
+        Metric-specific and banded bounds belong to the accuracy derivation.
+        Means over several sets and agentic targets are left to their own rows.
 
         Args:
             name (Any): A declared `model_name`.
@@ -190,21 +192,17 @@ class Catalog:
             return {}
         gates: dict[str, float] = {}
         for set_name, spec in sets.items():
-            targets = spec.get("targets") if isinstance(spec, Mapping) else None
-            if not isinstance(targets, Mapping):
-                continue
-            (target,) = targets.values()
-            gate = _lower_gate(target)
+            gate = _scalar_accuracy_gate(spec)
             if gate is not None:
                 gates[set_name] = gate
         return gates
 
     def accuracy_samples(self, name: Any) -> dict[str, int]:
-        """Each gated set's required scored-sample count for model `name`.
+        """Each target set's scored-sample count, when its run shape is available.
 
-        The count is the set's run shape, `unit_samples x num_repeats`: a gate
-        is met only on a complete pass, since a score averages only the samples
-        that were scored.
+        A set with `unit_samples` and `num_repeats` counts their product. Both
+        must be positive integers. A set without that shape supplies no count
+        through this catalog view; the accuracy derivation checks its evidence.
 
         Args:
             name (Any): A declared `model_name`.
@@ -218,7 +216,10 @@ class Catalog:
         return {
             set_name: spec["unit_samples"] * spec["num_repeats"]
             for set_name, spec in sets.items()
-            if isinstance(spec, Mapping) and isinstance(spec.get("targets"), Mapping)
+            if isinstance(spec, Mapping)
+            and isinstance(spec.get("targets"), Mapping)
+            and _is_count(spec.get("unit_samples"))
+            and _is_count(spec.get("num_repeats"))
         }
 
     def scopes(self) -> dict[str, dict[str, Any]]:
@@ -230,27 +231,30 @@ def _is_count(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _scalar_accuracy_gate(spec: Any) -> float | None:
+    """Return a set's single `{lower, factor}` gate, or None for other shapes."""
+    if not isinstance(spec, Mapping):
+        return None
+    targets = spec.get("targets")
+    if not isinstance(targets, Mapping) or len(targets) != 1:
+        return None
+    (target,) = targets.values()
+    gate = _lower_gate(target)
+    return gate if gate is not None and math.isfinite(gate) else None
+
+
 def _check_set_targets(model: str, entry: Any) -> None:
-    """Refuse a per-set `targets` block no gate reads (see `Catalog.__init__`)."""
+    """Require a complete run shape for the catalog's scalar accuracy gates."""
     sets = entry.get("accuracy_datasets") if isinstance(entry, Mapping) else None
     if not isinstance(sets, Mapping):
         return
     for set_name, spec in sets.items():
-        if not isinstance(spec, Mapping) or "targets" not in spec:
+        if _scalar_accuracy_gate(spec) is None:
             continue
-        where = f"models.{model}.accuracy_datasets.{set_name}"
-        targets = spec["targets"]
-        if not isinstance(targets, Mapping) or len(targets) != 1:
-            raise ValueError(f"{where}.targets must hold exactly one target")
-        ((metric, target),) = targets.items()
-        if _lower_gate(target) is None:
-            raise ValueError(
-                f"{where}.targets.{metric} must be {{ lower, factor }} with "
-                f"numeric values, got {target!r}"
-            )
         if not (
             _is_count(spec.get("unit_samples")) and _is_count(spec.get("num_repeats"))
         ):
+            where = f"models.{model}.accuracy_datasets.{set_name}"
             raise ValueError(
                 f"{where} needs positive integer unit_samples and num_repeats "
                 "beside its targets"

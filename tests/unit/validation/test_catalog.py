@@ -181,29 +181,31 @@ class TestModelLookups:
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
-        "spec, message",
+        "spec",
         [
-            (
-                {"targets": {"len": {"band": [1, 2], "factor": 0.9}}},
-                "lower, factor",
-            ),
-            (
-                {
-                    "targets": {
-                        "x": {"lower": 1.0, "factor": 1.0},
-                        "y": {"lower": 1.0, "factor": 1.0},
-                    }
-                },
-                "exactly one target",
-            ),
-            (
-                {"targets": {"x": {"lower": 1.0, "factor": 1.0, "note": "n"}}},
-                "lower, factor",
-            ),
-            ({"targets": {"x": {"lower": 1.0, "factor": 1.0}}}, "unit_samples"),
+            {"targets": {"x": {"lower": 1.0, "factor": 1.0}}},
+            {"targets": {"x": {"lower": 1.0, "factor": 1.0}}, "unit_samples": 0},
+            {
+                "targets": {"x": {"lower": 1.0, "factor": 1.0}},
+                "unit_samples": True,
+            },
         ],
     )
-    def test_a_target_no_gate_reads_is_refused(self, spec, message):
-        # A set that dropped out of the gate would switch the gate off.
-        with pytest.raises(ValueError, match=message):
+    def test_scalar_accuracy_gate_requires_integer_run_shapes(self, spec):
+        # A scalar catalog gate needs a complete positive integer run shape.
+        with pytest.raises(ValueError, match="unit_samples"):
             self._catalog(accuracy_datasets={"a": spec})
+
+    @pytest.mark.unit
+    def test_metric_specific_targets_use_accuracy_derivations(self):
+        sets = {
+            "no_minimum": {"targets": {"x": {"lower": 1.0}}},
+            "multiple": {
+                "targets": {"x": {"band": [1, 2], "factor": 0.9}, "y": {"lower": 2}}
+            },
+        }
+
+        catalog = self._catalog(accuracy_datasets=sets)
+
+        assert catalog.accuracy_gates("m") == {}
+        assert catalog.accuracy_samples("m") == {}
