@@ -1549,22 +1549,23 @@ _VBENCH_PROJECT_PATH_ENV = "VBENCH_PROJECT_PATH"
 # only reshape unsafe characters, not replace the prompt with a UUID. Slashes
 # and `..` are turned into `_`; null bytes / control chars are rejected.
 _UNSAFE_PROMPT_CHARS = re.compile(r"[\x00-\x1f/\\]")
-_MAX_PROMPT_FILENAME_LEN = 200
+# Filename byte limit of ext4, xfs and most other Linux filesystems.
+_MAX_FILENAME_BYTES = 255
 
 
 def _sanitize_prompt_for_filename(prompt: str) -> str:
     """Make `prompt` safe to use as a filename component.
 
     Rejects `..` segments (path traversal) and replaces slashes and control
-    characters with `_`. Truncates to `_MAX_PROMPT_FILENAME_LEN` to stay
-    under ext4's 255-byte filename limit even after the `-{idx}.mp4` suffix.
+    characters with `_`. Never shortens the prompt: VBench matches the full
+    prompt, so a shortened name is a clip VBench silently skips.
     """
     if ".." in Path(prompt).parts or prompt == "..":
         raise ValueError(f"Refusing to stage video for prompt with '..': {prompt!r}")
     cleaned = _UNSAFE_PROMPT_CHARS.sub("_", prompt)
     if not cleaned or cleaned in (".", ".."):
         raise ValueError(f"Prompt sanitizes to an empty/invalid name: {prompt!r}")
-    return cleaned[:_MAX_PROMPT_FILENAME_LEN]
+    return cleaned
 
 
 class VBenchScorer(Scorer, scorer_id="vbench"):
@@ -1685,8 +1686,16 @@ class VBenchScorer(Scorer, scorer_id="vbench"):
             # strict=True surfaces missing/unmounted sources here, not as an
             # opaque decord read failure inside VBench 30 minutes later.
             resolved_src = src.resolve(strict=True)
-            dst = staged_dir / f"{safe_prompt}-{idx}.mp4"
-            dst.symlink_to(resolved_src)
+            name = f"{safe_prompt}-{idx}.mp4"
+            n_bytes = len(name.encode("utf-8"))
+            if n_bytes > _MAX_FILENAME_BYTES:
+                raise ValueError(
+                    f"Cannot stage a clip VBench would match: {name!r} is "
+                    f"{n_bytes} bytes, over the {_MAX_FILENAME_BYTES}-byte "
+                    f"filename limit. VBench looks clips up by their full "
+                    f"prompt, so the name can't be shortened."
+                )
+            (staged_dir / name).symlink_to(resolved_src)
 
     def _run_vbench_subprocess(
         self, staged_dir: Path, vbench_out: Path, run_name: str
@@ -1747,6 +1756,23 @@ class VBenchScorer(Scorer, scorer_id="vbench"):
                 f"VBench subprocess exited with code {completed.returncode}; "
                 f"full log at {log_path}. Last 50 lines:\n{tail}"
             )
+
+    def _unmatched_clips(self, staged_dir: Path, results: dict[str, Any]) -> list[str]:
+        """Staged clips that no requested dimension scored.
+
+        VBench matches a clip to a prompt by filename and only warns when it
+        can't, so an unmatched clip is missing from every dimension's
+        per-video list. A dimension without a readable per-video list scores
+        no clip here, which errs toward an incomplete result.
+        """
+        scored: set[str] = set()
+        for dim in self.dimensions:
+            entry = results[dim]
+            per_video = entry[1] if len(entry) > 1 else []
+            for video in per_video if isinstance(per_video, list) else []:
+                if isinstance(video, dict) and "video_path" in video:
+                    scored.add(Path(video["video_path"]).name)
+        return sorted(p.name for p in staged_dir.iterdir() if p.name not in scored)
 
     def _extract_per_dim_scores(self, results: dict[str, Any]) -> list[float]:
         """Pull each requested dim's aggregate score, with clear errors.
@@ -1834,6 +1860,16 @@ class VBenchScorer(Scorer, scorer_id="vbench"):
         results_path = vbench_out / f"{run_name}_eval_results.json"
         results = msgspec.json.decode(results_path.read_bytes())
         per_dim_scores = self._extract_per_dim_scores(results)
+        unmatched = self._unmatched_clips(staged_dir, results)
+        if unmatched:
+            self.complete = False
+            logger.warning(
+                "VBenchScorer: VBench matched none of %d staged clip(s) to a "
+                "prompt, so the score leaves them out; marking the result "
+                "incomplete: %s",
+                len(unmatched),
+                unmatched,
+            )
         # VBench scores each dimension 0-1; report 0-100.
         mean_score = 100.0 * float(np.mean(per_dim_scores))
         return mean_score, n_repeats
