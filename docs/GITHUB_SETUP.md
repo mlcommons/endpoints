@@ -35,10 +35,16 @@ Standardized PR description template.
 **Settings** → **Branches** → **Add rule**:
 
 - Branch pattern: `main`
-- ✓ Require PR before merging (1 approval)
+- ✓ Require PR before merging (2 approvals)
+- ✓ Require review from Code Owners (at least 1 approval from
+  `@mlcommons/endpoints-developers`)
 - ✓ Require status checks: Pre-commit, Tests, cla-bot
 - ✓ Require conversation resolution
 - ✓ Auto-delete head branches
+
+Branch protection enforces a single approval count. Very large and high-risk PRs
+need 3 approvals under the PR size policy (`scripts/pr_size_check.py`);
+reviewers enforce that before merging.
 
 [Full documentation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)
 
