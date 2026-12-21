@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The shipped 2026-10-C1 cohort against client-written artifacts.
+"""The shipped cohorts against client-written artifacts.
 
 One golden upload's summaries come from the client's own writers
 (`Report.to_json`, `BenchmarkConfig.to_yaml_file`, `write_accuracy_results`),
-and a conforming 8-point pareto must exit 0 against the packaged cohort. The
+and a conforming 8-point pareto must exit 0 against each packaged cohort. The
 fixture carries the shapes only real output has -- a null
 `e2e_avg_interactivity` on the point with a failed sample, the dedicated
 Offline run's empty `tpot`, the recorded warmup salt -- so cohort edits and
@@ -35,12 +35,16 @@ import yaml
 from inference_endpoint.commands.benchmark.accuracy import write_accuracy_results
 from inference_endpoint.config.schema import BenchmarkConfig
 from inference_endpoint.config.schema import TestType as BenchmarkTestType
+from inference_endpoint.config.seed_policy import load_seedset
 from inference_endpoint.metrics.report import Report
 from inference_endpoint.validation.__main__ import main
+from inference_endpoint.validation.refs import RefTable
 
 from tests.test_helpers import DEFAULT_SOURCE
 
-COHORT = Path(inference_endpoint.__file__).parent / "config" / "cohorts" / "2026-10-C1"
+COHORT_ROOT = Path(inference_endpoint.__file__).parent / "config" / "cohorts"
+COHORT = COHORT_ROOT / "2026-10-C1"
+PACKAGED_COHORT_IDS = ("2026-10-C1", "2026-11-C0", "2026-11-C1", "2026-12-C0")
 SYSTEM = "sys"
 MODEL = "gpt-oss-120b"
 DATASET = "cnn_dailymail"
@@ -57,9 +61,10 @@ OFFLINE_CONCURRENCY = FLOOR
 # submitter's-choice points get non-blocking `point_accuracy_present` warns.
 ACCURACY_POINTS = (8, 16, 64, 2048, OFFLINE_CONCURRENCY)
 FAILED_SAMPLE_POINT = 64
-SET_A = {
-    "scheduler_random_seed": 10487924139932647040,
-    "dataloader_random_seed": 586478644936801402,
+_PUBLISHED_SEED = load_seedset().seed_sets[0]
+_RUNTIME_SEEDS = {
+    "scheduler_random_seed": _PUBLISHED_SEED.scheduler_rng_seed,
+    "dataloader_random_seed": _PUBLISHED_SEED.sample_index_rng_seed,
 }
 
 
@@ -130,6 +135,7 @@ def _point_yaml(
     offline: str | None,
     load_pattern: str,
     api_key: str,
+    target_cohort: str,
 ) -> None:
     """Write `point.yaml` (§8.3) with the disclosures the cohort checks."""
     config: dict[str, Any] = {
@@ -141,20 +147,21 @@ def _point_yaml(
         "division": "Standardized",
         "link_to_model": "https://example.com/model",
         "link_to_model_transformation": None,
-        "load_pattern": load_pattern,
         "max_supported_concurrency": MAX_SUPPORTED,
         "model_name": MODEL,
         "model_precision": "FP16",
         "runtime_settings": {
-            "runtime": dict(SET_A),
-            "load_pattern": {"type": load_pattern},
-            "client": {"stream_all_chunks": True, "api_key": api_key},
+            "runtime": dict(_RUNTIME_SEEDS),
+            "load_pattern": load_pattern,
+            "target_concurrency": concurrency,
+            "stream_all_chunks": True,
+            "client": {"api_key": api_key},
             "warmup": {"enabled": True, "n_requests": 160, "salt": True},
         },
-        "seed_set": "A",
+        "seed_set": _PUBLISHED_SEED.id,
         "shared_docs": "docs",
         "shared_src": "src",
-        "target_cohort": "2026-10-C1",
+        "target_cohort": target_cohort,
         "warmup": {
             "concurrency": 16,
             "data_source": "mlperf-perf-dataset-v1 validation split",
@@ -204,7 +211,12 @@ def _accuracy(run_dir: Path) -> None:
     (run_dir / "accuracy").rmdir()
 
 
-def _build_upload(root: Path, *, api_key: str = "<redacted>") -> None:
+def _build_upload(
+    root: Path,
+    *,
+    api_key: str = "<redacted>",
+    target_cohort: str = _PUBLISHED_SEED.cohorts[0],
+) -> None:
     """One conforming 8-point pareto plus its system-level power descriptor."""
     results = root / "results" / SYSTEM
     model_dir = results / MODEL
@@ -218,6 +230,7 @@ def _build_upload(root: Path, *, api_key: str = "<redacted>") -> None:
             offline=offline,
             load_pattern="max_throughput" if offline else "concurrency",
             api_key=api_key,
+            target_cohort=target_cohort,
         )
         (run_dir / "system_desc.json").write_text(
             json.dumps({"max_supported_concurrency": MAX_SUPPORTED}),
@@ -247,10 +260,110 @@ class TestShippedCohortGolden:
     """The packaged cohort decides a client-written upload end to end."""
 
     @pytest.mark.unit
-    def test_a_conforming_upload_exits_zero(self, tmp_path):
+    def test_december_pause_does_not_ship_c1(self):
+        assert not (COHORT_ROOT / "2026-12-C1").exists()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("cohort_id", PACKAGED_COHORT_IDS)
+    def test_a_conforming_upload_exits_zero(self, tmp_path, cohort_id):
+        root = tmp_path / "upload"
+        _build_upload(root, target_cohort=cohort_id)
+        assert main([str(COHORT_ROOT / cohort_id), str(root)]) == 0
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "seed_key",
+        (
+            "scheduler_rng_seed",
+            "sample_index_rng_seed",
+            "model_seed",
+            "scheduler_random_seed",
+            "dataloader_random_seed",
+        ),
+    )
+    @pytest.mark.parametrize("cohort_id", PACKAGED_COHORT_IDS)
+    def test_explicit_null_seeds_are_rejected(self, cohort_id, seed_key):
+        refs = RefTable.from_yaml(COHORT_ROOT / cohort_id / "valid_refs.yaml")
+
+        with pytest.raises(ValueError, match=f"{seed_key}.*does not match.*int"):
+            refs.validate_values(
+                "point",
+                {"config": {"runtime_settings": {"runtime": {seed_key: None}}}},
+            )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("cohort_id", PACKAGED_COHORT_IDS)
+    def test_existing_point_metadata_shapes_are_accepted(self, cohort_id):
+        """Point metadata preserves scalar workloads, durations, and null notes."""
+        refs = RefTable.from_yaml(COHORT_ROOT / cohort_id / "valid_refs.yaml")
+        point = {
+            "config": {
+                "concurrency": 1024,
+                "model_notes": None,
+                "runtime_settings": {
+                    "load_pattern": "agentic_inference",
+                    "target_concurrency": 1024,
+                    "stream_all_chunks": False,
+                },
+                "warmup": {
+                    "duration_s": 12.3,
+                    "initialization_steps": ["loaded the model"],
+                },
+            }
+        }
+
+        refs.validate_values("point", point)
+        with pytest.raises(ValueError, match="duration_s.*does not match.*float"):
+            refs.validate_values(
+                "point", {"config": {"warmup": {"duration_s": "server warmup"}}}
+            )
+        with pytest.raises(ValueError, match="load_pattern.*does not match.*str"):
+            refs.validate_values(
+                "point",
+                {
+                    "config": {
+                        "runtime_settings": {
+                            "load_pattern": {"type": "agentic_inference"}
+                        }
+                    }
+                },
+            )
+
+    @pytest.mark.unit
+    def test_offline_workload_comes_from_runtime_settings(self, tmp_path, capsys):
+        """The dedicated Offline rule reads the point's workload field."""
         root = tmp_path / "upload"
         _build_upload(root)
-        assert main([str(COHORT), str(root)]) == 0
+        dedicated = []
+        for path in root.glob("results/*/*/r*/point.yaml"):
+            point = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if point.get("offline") != "dedicated":
+                continue
+            dedicated.append(path)
+            point["runtime_settings"]["load_pattern"] = "concurrency"
+            # A different top-level field is not the point's workload authority.
+            point["load_pattern"] = "max_throughput"
+            path.write_text(yaml.safe_dump(point, sort_keys=True), encoding="utf-8")
+        assert len(dedicated) == 1
+
+        assert main([str(COHORT), str(root)]) == 1
+        assert "FAIL point_offline_load_pattern" in capsys.readouterr().out
+
+    @pytest.mark.unit
+    def test_offline_rejects_the_client_shaped_workload_block(self, tmp_path, capsys):
+        """An Offline point still uses the scalar declaration in point.yaml."""
+        root = tmp_path / "upload"
+        _build_upload(root)
+        for path in root.glob("results/*/*/r*/point.yaml"):
+            point = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if point.get("offline") != "dedicated":
+                continue
+            point["runtime_settings"]["load_pattern"] = {"type": "max_throughput"}
+            path.write_text(yaml.safe_dump(point, sort_keys=True), encoding="utf-8")
+            break
+
+        assert main([str(COHORT), str(root)]) == 2
+        assert "runtime_settings.load_pattern" in capsys.readouterr().err
 
     @pytest.mark.unit
     def test_dropping_the_offline_run_fails_the_cohort(self, tmp_path, capsys):
@@ -268,6 +381,40 @@ class TestShippedCohortGolden:
         _build_upload(root, api_key="sk-live-abc123")
         assert main([str(COHORT), str(root)]) == 1
         assert "point_api_key_redacted" in capsys.readouterr().out
+
+    @pytest.mark.unit
+    def test_curve_wide_seed_failure_is_one_pareto_finding(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        _build_upload(root)
+        path = root / "results" / SYSTEM / MODEL / "r8" / "point.yaml"
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        config["runtime_settings"]["runtime"]["scheduler_random_seed"] += 1
+        path.write_text(yaml.safe_dump(config, sort_keys=True), encoding="utf-8")
+
+        assert main([str(COHORT), str(root)]) == 1
+        out = capsys.readouterr().out
+        assert out.count("FAIL pareto_seed_runtime_match") == 1
+        assert "point_seed_runtime_match" not in out
+
+    @pytest.mark.unit
+    def test_a_non_calendar_target_cohort_fails_the_shape_check(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        _build_upload(root)
+        path = root / "results" / SYSTEM / MODEL / "r8" / "point.yaml"
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        config["target_cohort"] = "2026-99-C1"
+        path.write_text(yaml.safe_dump(config, sort_keys=True), encoding="utf-8")
+
+        assert main([str(COHORT), str(root)]) == 1
+        assert "FAIL point_target_cohort_shape" in capsys.readouterr().out
+
+    @pytest.mark.unit
+    def test_december_c1_is_not_an_initial_set_a_target(self, tmp_path, capsys):
+        root = tmp_path / "upload"
+        _build_upload(root, target_cohort="2026-12-C1")
+
+        assert main([str(COHORT_ROOT / "2026-12-C0"), str(root)]) == 1
+        assert "FAIL pareto_seed_set_adoption" in capsys.readouterr().out
 
 
 T2V_MODEL = "wan-2.2-t2v-a14b"
