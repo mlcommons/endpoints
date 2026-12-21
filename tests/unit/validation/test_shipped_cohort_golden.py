@@ -362,8 +362,11 @@ class TestShippedCohortGolden:
             path.write_text(yaml.safe_dump(point, sort_keys=True), encoding="utf-8")
             break
 
-        assert main([str(COHORT), str(root)]) == 2
-        assert "runtime_settings.load_pattern" in capsys.readouterr().err
+        assert main([str(COHORT), str(root)]) == 1
+        captured = capsys.readouterr()
+        out = captured.out + captured.err
+        assert "refused" in out
+        assert "runtime_settings.load_pattern" in out
 
     @pytest.mark.unit
     def test_dropping_the_offline_run_fails_the_cohort(self, tmp_path, capsys):
@@ -613,7 +616,11 @@ class TestShippedCohortVideo:
         root = self._video_upload(tmp_path)
         self._apply(root, run, edits)
         assert main([str(COHORT), str(root)]) == (0 if ok else 1)
-        assert (f"FAIL {row}" in capsys.readouterr().out) is not ok
+        out = capsys.readouterr().out
+        if row == "pareto_single_model" and not ok:
+            assert "must declare the same model_name" in out
+        else:
+            assert (f"FAIL {row}" in out) is not ok
 
     @pytest.mark.parametrize(
         ("run", "edit", "flagged"),
