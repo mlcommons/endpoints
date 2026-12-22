@@ -148,16 +148,21 @@ def int_or_range(value: str) -> list[int]:
     # Detect comma-separated values: "1,4,8,16"
     if "," in value:
         try:
-            return [int(v.strip()) for v in value.split(",") if v.strip()]
+            values = [int(v.strip()) for v in value.split(",") if v.strip()]
         except ValueError as e:
             raise argparse.ArgumentTypeError(
                 f"Invalid integer in comma-separated list {value!r}: {e}"
             ) from e
+        if not values:
+            raise argparse.ArgumentTypeError(
+                f"Comma-separated list {value!r} has no values"
+            )
+        return values
 
     # Detect linspace syntax: "start:end::N"
     if "::" in value:
         halves = value.split("::")
-        if len(halves) != 2 or ":" not in halves[0]:
+        if len(halves) != 2 or halves[0].count(":") != 1:
             raise argparse.ArgumentTypeError(
                 f"Linspace syntax must be start:end::N, got {value!r}"
             )
