@@ -1,6 +1,6 @@
 # Development Dockerfile for the MLPerf Inference Endpoint Benchmarking System
 # From project root (GIT_SHA is the source commit the report prints; see the end of this file):
-# docker build -f scripts/Dockerfile.dev --build-arg GIT_SHA=$(git rev-parse --short=7 HEAD)$(git diff --quiet HEAD -- src/inference_endpoint pyproject.toml uv.lock examples/09_Wan22_VideoGen_Example/accuracy || echo -dirty) --build-arg USER_ID=$(id -u) --build-arg GROUP_ID=$(id -g) -t inference-endpoint-dev .
+# docker build -f scripts/Dockerfile.dev --build-arg GIT_SHA=$(git rev-parse --short=7 HEAD)$(git diff --quiet HEAD -- src/inference_endpoint pyproject.toml uv.lock examples/09_Wan22_VideoGen_Example/accuracy || echo -dirty) --build-arg VERSION=$(uvx --from setuptools-scm==10.3.4 --with vcs-versioning==2.6.0 python -m setuptools_scm) --build-arg USER_ID=$(id -u) --build-arg GROUP_ID=$(id -g) -t inference-endpoint-dev .
 # docker run -v $(pwd):/mnt/inference-endpoint -it --shm-size=512m inference-endpoint-dev bash
 #
 # VBench (WAN 2.2) accuracy scorer is ON by default (consistent with the DeepSeek-R1
@@ -58,8 +58,13 @@ ENV PATH="/opt/venv/bin:/home/appuser/.local/bin:$PATH" \
 # Install dependencies first (cached unless pyproject.toml/uv.lock change)
 RUN uv sync --frozen --no-install-project --extra dev --extra test --extra rouge
 
-# Copy source and install project
+# The image has no .git, so setuptools-scm takes the package version from this build arg.
+ARG VERSION=0+unknown
+ENV SETUPTOOLS_SCM_PRETEND_VERSION_FOR_INFERENCE_ENDPOINT=${VERSION}
+
+# Copy source and the build configuration the project install needs, then install project
 COPY --chown=${USER_ID}:${GROUP_ID} src/ ./src/
+COPY --chown=${USER_ID}:${GROUP_ID} setup.py setup.cfg MANIFEST.in ./
 RUN uv sync --frozen --extra dev --extra test --extra rouge
 
 

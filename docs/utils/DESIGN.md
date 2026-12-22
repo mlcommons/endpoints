@@ -26,12 +26,12 @@ benchmarking tool that lives here for convenience but does import from other
 
 ## Files
 
-| File                      | Purpose                                                                   |
-| ------------------------- | ------------------------------------------------------------------------- |
-| `logging.py`              | Configures the root logger (format, level, handlers)                      |
-| `version.py`              | Exposes package version from `inference_endpoint.__version__` and git SHA |
-| `dataset_utils.py`        | Tokenizer inspection utilities (vocab stats, token length histograms)     |
-| `benchmark_httpclient.py` | Standalone HTTP throughput benchmarking utility (imports internals)       |
+| File                      | Purpose                                                               |
+| ------------------------- | --------------------------------------------------------------------- |
+| `logging.py`              | Configures the root logger (format, level, handlers)                  |
+| `version.py`              | Resolves the running code's version and git SHA provenance            |
+| `dataset_utils.py`        | Tokenizer inspection utilities (vocab stats, token length histograms) |
+| `benchmark_httpclient.py` | Standalone HTTP throughput benchmarking utility (imports internals)   |
 
 ## Design Decisions
 
@@ -39,11 +39,19 @@ benchmarking tool that lives here for convenience but does import from other
 
 `logging.py` and `dataset_utils.py` stay lightweight and broadly reusable.
 `version.py` is also small, but it intentionally imports
-`inference_endpoint.__version__` and resolves the source SHA to report build
-metadata: a live `git` query of its own checkout, or, only outside a git
-checkout, the `ENDPOINTS_GIT_SHA` env var. It is resolved once per process.
-`benchmark_httpclient.py` is exempt entirely: it is a standalone tool, not a
-reusable helper.
+`inference_endpoint.__version__` (the install metadata) and the generated
+`inference_endpoint._version` (the build commit) to report build metadata:
+
+- **Version** (`get_version()`): computed live from git in a source checkout;
+  the install metadata outside one; `0+unknown` when it can't be determined
+  (e.g. a checkout git can't read).
+- **SHA** (`git_sha_source`, `git | build | env | none`): a live `git` query of
+  its own checkout; else, for an installed package, the commit baked in at build
+  time; else, only outside a git checkout, the `ENDPOINTS_GIT_SHA` env var; else
+  none.
+
+Both are resolved once per process. `benchmark_httpclient.py` is exempt
+entirely: it is a standalone tool, not a reusable helper.
 
 **`benchmark_httpclient.py` is a standalone tool**
 
@@ -63,6 +71,6 @@ uv run python -m inference_endpoint.utils.benchmark_httpclient --endpoint URL --
 | Consumer                        | Usage                                                                                                  |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `main.py`                       | Calls `setup_logging()` at startup                                                                     |
-| `commands/info.py`              | Imports `__version__` for the `info` command                                                           |
+| `commands/info.py`              | Calls `get_version()` for the `info` command                                                           |
 | `commands/benchmark/execute.py` | `setup_benchmark` calls `get_version_info()` first, pinning provenance before the run                  |
 | `metrics/report.py`             | `Report.from_snapshot` calls `get_version_info()` to record `git_sha` / `git_sha_source` in the report |
