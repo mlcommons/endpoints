@@ -962,6 +962,132 @@ def test_pyxis_srun_step_retries_prelaunch_failure_from_stderr(monkeypatch, tmp_
     assert delays == [2]
 
 
+def test_pyxis_srun_step_retries_registry_connect_failure(monkeypatch, tmp_path):
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-01")
+    status_path = tmp_path / ".mlperf_srun_status"
+    calls = 0
+    delays: list[float] = []
+
+    def fake_run(command, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return subprocess.CompletedProcess(
+                command,
+                1,
+                stdout="",
+                stderr=(
+                    "pyxis: importing docker image: registry.example.com#swe/task:v1\n"
+                    "error: pyxis: child 1234 failed with error code: 7\n"
+                    "error: pyxis: failed to import docker image: "
+                    "registry.example.com#swe/task:v1\n"
+                    "error: pyxis:     [INFO] Fetching image manifest list\n"
+                    "error: pyxis:     curl: (7) Failed to connect to "
+                    "registry.example.com port 443 after 47 ms: "
+                    "Couldn't connect to server\n"
+                    "error: spank: required plugin spank_pyxis.so: "
+                    "task_init() failed with rc=-1\n"
+                ),
+            )
+        status_path.write_text("finished:0\n")
+        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(slurm_mod.random, "uniform", lambda _a, _b: 0.0)
+    monkeypatch.setattr(slurm_mod.time, "sleep", delays.append)
+
+    result = pyxis_env_mod.run_srun_step(
+        argv=["true"],
+        status_path=status_path,
+        timeout_s=30,
+        stderr=subprocess.PIPE,
+    )
+
+    assert result.stdout == "ok\n"
+    assert calls == 2
+    assert delays == [2]
+
+
+def _registry_auth_failure(code: str) -> str:
+    return (
+        "pyxis: importing docker image: registry.example.com#swe/task:v1\n"
+        "error: pyxis: child 1234 failed with error code: 1\n"
+        "error: pyxis: failed to import docker image: "
+        "registry.example.com#swe/task:v1\n"
+        "error: pyxis:     [INFO] Querying registry for permission grant\n"
+        "error: pyxis:     [ERROR] Could not process JSON input\n"
+        "error: pyxis:     [ERROR] URL https://registry.example.com/jwt/auth "
+        f"returned error code: {code}\n"
+        "error: spank: required plugin spank_pyxis.so: "
+        "task_init() failed with rc=-1\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "code", ["502 Bad Gateway", "503 Service Unavailable", "504 Gateway Timeout"]
+)
+def test_pyxis_srun_step_retries_registry_gateway_error(monkeypatch, tmp_path, code):
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-01")
+    status_path = tmp_path / ".mlperf_srun_status"
+    calls = 0
+    delays: list[float] = []
+
+    def fake_run(command, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return subprocess.CompletedProcess(
+                command, 1, stdout="", stderr=_registry_auth_failure(code)
+            )
+        status_path.write_text("finished:0\n")
+        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(slurm_mod.random, "uniform", lambda _a, _b: 0.0)
+    monkeypatch.setattr(slurm_mod.time, "sleep", delays.append)
+
+    result = pyxis_env_mod.run_srun_step(
+        argv=["true"],
+        status_path=status_path,
+        timeout_s=30,
+        stderr=subprocess.PIPE,
+    )
+
+    assert result.stdout == "ok\n"
+    assert calls == 2
+    assert delays == [2]
+
+
+def test_pyxis_srun_step_does_not_retry_registry_auth_failure(monkeypatch, tmp_path):
+    failure_path = tmp_path / ".pyxis_infrastructure_failure"
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    monkeypatch.setenv("SLURMD_NODENAME", "compute-01")
+    calls = 0
+
+    def fake_run(command, **kwargs):
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(
+            command, 1, stdout="", stderr=_registry_auth_failure("401 Unauthorized")
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(RunnerError, match="401 Unauthorized"):
+        pyxis_env_mod.run_srun_step(
+            argv=["true"],
+            status_path=tmp_path / ".mlperf_srun_status",
+            timeout_s=30,
+            stderr=subprocess.PIPE,
+            failure_path=failure_path,
+        )
+
+    assert calls == 1
+    assert failure_path.exists()
+
+
 def test_pyxis_srun_step_retries_allocation_confirmation_timeout(monkeypatch, tmp_path):
     monkeypatch.setenv("SLURM_JOB_ID", "791888")
     monkeypatch.setenv("SLURMD_NODENAME", "nvl72d169-T18")
