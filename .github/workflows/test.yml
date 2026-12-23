@@ -72,7 +72,16 @@ jobs:
         run: uv sync --frozen --extra dev --extra test --extra performance
 
       - name: Audit dependencies for known vulnerabilities
-        run: uv run pip-audit
+        # Ignored, no fix installable here:
+        # - CVE-2026-137940 (pillow 13.0.0): no fixed release yet.
+        # - CVE-2026-144963, CVE-2026-144966 (docutils 0.21.2, docs only): fixed
+        #   in 0.23.1, but every sphinx release supporting Python 3.12 requires
+        #   docutils<0.23 (sphinx 9.2.0 allows it and requires Python 3.13).
+        run: >-
+          uv run pip-audit
+          --ignore-vuln CVE-2026-137940
+          --ignore-vuln CVE-2026-144963
+          --ignore-vuln CVE-2026-144966
 
   bfcl-smoke:
     runs-on: ubuntu-latest
