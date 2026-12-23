@@ -2,12 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# aarch64: build lite.osworld from CUA-Lite main 2af6926 (the source of the published x86 image), frozen to the x86
-# image's package versions, and import it as an Enroot squashfs. Needs an arm64 host with Docker (BuildKit), enroot,
-# python3 and outbound HTTPS; about 1.5 h on a 72-core aarch64 node, most of it apt downloads.
+# aarch64: build lite.osworld-modified from source. CUA-Lite publishes lite.osworld for x86_64 only, so this builds
+# lite.osworld from CUA-Lite main 2af6926 (the source of the published x86_64 image) with the x86_64 image's package
+# versions, then adds the service's edits (../build_modified.sh). Needs an aarch64 host with Docker (BuildKit), enroot,
+# python3 and outbound HTTPS; about 1.5 h on a 72-core node, most of it apt downloads.
 # usage: CUA_LITE_SRC=<a cua-lite clone> OUT=/shared/cua-lite-images bash build_osworld_arm64.sh
-# The pinned image (cua_lite_service/pins.py) was built by these steps on 2026-12-02; a rebuild gives the same
-# packages but a different image id and squashfs hash (timestamps), so pin the new hashes if you rebuild.
 set -euo pipefail; source "$(dirname "$0")/../build_env.sh"
 H=$(cd "$(dirname "$0")" && pwd)
 CUA_LITE_SRC=${CUA_LITE_SRC:?a cua-lite git clone}
@@ -48,13 +47,5 @@ D=$WS/finalize; rm -rf "$D"; mkdir -p "$D"
 sed "s/@GW@/$GW/g; s/@TAG@/$TAG/g" "$H/finalize.Dockerfile" > "$D/Dockerfile"
 docker build --progress=plain -t cua-lite/lite.osworld:$TAG-final -t cua-lite/lite.osworld:latest "$D"
 
-# 4. The inspect record (the service's --image-json) and the squashfs.
-docker image inspect cua-lite/lite.osworld:$TAG-final > "$OUT/images/osworld_arm64.image.json"
-export ENROOT_CACHE_PATH=$WS/enroot/cache ENROOT_DATA_PATH=$WS/enroot/data ENROOT_TEMP_PATH=$WS/enroot/tmp ENROOT_RUNTIME_PATH=$WS/enroot/run
-export ENROOT_SQUASH_OPTIONS="-comp zstd -Xcompression-level 3 -b 1M"
-mkdir -p $ENROOT_CACHE_PATH $ENROOT_DATA_PATH $ENROOT_TEMP_PATH $ENROOT_RUNTIME_PATH
-N=$OUT/images/osworld_arm64
-rm -f "$N.sqsh.tmp"
-enroot import -o "$N.sqsh.tmp" dockerd://cua-lite/lite.osworld:$TAG-final
-mv "$N.sqsh.tmp" "$N.sqsh"
-(cd "$OUT/images" && sha256sum osworld_arm64.sqsh > osworld_arm64.sqsh.sha256 && cat osworld_arm64.sqsh.sha256)
+# 4. The service's edits on top: lite.osworld-modified, its inspect record and its squashfs.
+BASE=cua-lite/lite.osworld:$TAG-final bash "$H/../build_modified.sh" aarch64

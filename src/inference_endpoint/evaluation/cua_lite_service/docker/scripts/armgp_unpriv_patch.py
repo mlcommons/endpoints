@@ -14,12 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The unprivileged-runtime adaptation applied to every fresh rootfs (pool creation), recorded per file.
-No root exists in the Enroot container (one host uid is mapped onto uid 1000 = `user`), so:
+"""The unprivileged-runtime adaptation, applied to the image at build time (apply_patches.sh), recorded per file.
+No root exists in the desktop container (one host uid is mapped onto uid 1000 = `user`), so:
   * supervisord's `user=` switches are dropped (every program already runs as the only uid);
   * dbus-daemon --system must not switch to `messagebus` (setgid/setuid would fail).
 Nothing else is changed. Prints a JSON record of the edits."""
-import glob, json, os, re, shutil, sys
+import glob, json, os, re, sys
 root = sys.argv[1]
 rec = []
 def edit(rel, fn):
@@ -34,9 +34,4 @@ edit('/etc/supervisor/supervisord.conf', lambda s: re.sub(r'(?m)^user=.*\n', '',
 for f in sorted(glob.glob(os.path.join(root, 'etc/supervisor/conf.d/*.conf'))):
     edit('/' + os.path.relpath(f, root), lambda s: re.sub(r'(?m)^user=.*\n', '', s))
 edit('/usr/share/dbus-1/system.conf', lambda s: re.sub(r'(?m)^\s*<user>messagebus</user>\s*\n', '', s))
-# pristine /etc (image + this patch): enroot hooks rewrite /etc at every `enroot start` (host user in passwd/group,
-# host zone link at /etc/localtime, apt sandbox config); the launcher restores this copy before the container starts.
-pr = os.path.join(root, '.armgp_pristine')
-shutil.rmtree(pr, ignore_errors=True); os.makedirs(pr)
-shutil.copytree(os.path.join(root, 'etc'), os.path.join(pr, 'etc'), symlinks=True)
 print(json.dumps(rec))

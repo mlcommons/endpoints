@@ -14,19 +14,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PID 1 of one desktop in the pyxis runtime (CUALITE_RUNTIME=pyxis).
+"""PID 1 of one desktop (an `srun --container-image` step of the service's Slurm job).
 
 capagent2.py starts it inside `srun --container-image` (the cluster's supported container path, as the swebench service
 runs its containers), under `unshare --pid --uts --ipc --mount --fork --mount-proc`, as the container's remapped root.
-It gives the desktop what armgp_launcher.py gives it in the enroot runtime, except a network namespace: the desktop
+It gives the desktop its own pid/uts/ipc/mount namespaces but no network namespace: the desktop
 shares the node's network, and liblite_portmap.so (portmap.c, preloaded) moves its fixed ports and X display :1 to its
 slot. Here: the image's own time zone (enroot binds the host's over /etc/localtime), the desktop's hostname, a
-private 64 MB /dev/shm, the image's own /run (no desktop starts without it), then, as armgp_launcher.py does, a nested user namespace that maps uid/gid 1000 (`user`) onto
+private 64 MB /dev/shm, the image's own /run (no desktop starts without it), then a nested user namespace that maps uid/gid 1000 (`user`) onto
 the container's root, and the image CMD as PID 1 with the spec's environment. The desktop runs as `user`, not root:
 VLC refuses to start as root and VS Code warns, and every OSWorld task expects the `user` session. Before that, the
-image's own account files (/etc/passwd, group, shadow, gshadow; prepare_node.sh extracts them from the sqsh and mounts
-them read-only at /.lite_pristine_etc) are copied back over what enroot's start hooks wrote (they add the invoking host
-account, e.g. its name and home, and map it to uid 0), as armgp_launcher.py's restore_etc does for the enroot runtime.
+image's own account files (/etc/passwd, group, shadow, gshadow; the image keeps a copy at /.lite_pristine_etc, written at
+build time by docker/scripts/apply_patches.sh) are copied back over what enroot's start hooks wrote (they add the invoking host
+account, e.g. its name and home, and map it to uid 0).
 
 usage: pyxis_init.py SPEC.json CTL_ID      (CTL_ID only tags the process so the agent can find its host pid)
 """
@@ -67,7 +67,7 @@ def restore_accounts(notes):
 
 
 def own_run(notes):
-    """The image's own /run, as Docker and armgp_launcher.py give it. Some clusters' enroot config binds the host's
+    """The image's own /run, as Docker gives it. Some clusters' enroot config binds the host's
     /run over it: its /run/user is then owned by nobody here, so start-gnome.sh cannot create /run/user/1000 and
     GNOME never starts, and /run/dbus/system_bus_socket is the host's system bus. A non-recursive bind of / reaches
     the image's directory under those mounts. If either bind fails, this raises: the desktop does not start with a
@@ -97,7 +97,10 @@ def main():
             if mp == '/etc/localtime' or mp.startswith('/usr/share/zoneinfo/'):
                 if libc.umount2(mp.encode(), MNT_DETACH) == 0:
                     notes.append('unmounted ' + mp)
-        zone = spec.get('localtime')
+        try:                           # the image's own zone, recorded at build time (docker/scripts/apply_patches.sh)
+            zone = open(os.path.join(PRISTINE_ETC, 'localtime.target')).read().strip()
+        except OSError:
+            zone = None                # an image without the record: keep what enroot left
         if zone:
             current = os.readlink('/etc/localtime') if os.path.islink('/etc/localtime') else None
             if current != zone:
@@ -114,7 +117,7 @@ def main():
         own_run(notes)
         restore_accounts(notes)
         os.chdir(spec.get('workdir') or '/')
-        # nested user namespace, as armgp_launcher.py: uid/gid 1000 (`user`) <- this container's root (= the host uid)
+        # nested user namespace: uid/gid 1000 (`user`) <- this container's root (= the host uid)
         uid, gid = spec.get('uid', 1000), spec.get('gid', 1000)
         if libc.unshare(CLONE_NEWUSER) != 0:
             raise OSError(ctypes.get_errno(), 'unshare(CLONE_NEWUSER)')

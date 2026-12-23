@@ -32,8 +32,9 @@ MARKER = "# --- cua_lite_service fast_screenshot_patch ---"
 ANCHOR = '\nif __name__ == "__main__":'
 PATCH = '''
 # --- cua_lite_service fast_screenshot_patch ---
-# Applied by the CUA-Lite Endpoints service's prepare_node.sh (runtime/fast_screenshot_patch.py): the X request through
-# libX11 instead of python-xlib's pure-Python reply parsing; same pixels, same cursor composite, PNG level 1.
+# Applied at image build time by the CUA-Lite Endpoints service's docker/scripts/apply_patches.sh
+# (docker/scripts/fast_screenshot_patch.py): the X request through libX11 instead of python-xlib's pure-Python reply
+# parsing; same pixels, same cursor composite, PNG level 1.
 import ctypes as _ctypes
 import io as _io
 

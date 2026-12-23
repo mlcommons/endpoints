@@ -19,8 +19,8 @@ A run is one or more processes of CUA-Lite's own entry point, ``scripts/rollout.
 (the agent loop, the ``lite.osworld`` env and its OSWorld evaluators, unmodified),
 pointed at the benchmark's server through the ``openai`` backend. The env drives
 its desktops through ``docker``; on this node that name is the shim in
-``runtime/``, which starts each desktop as an unprivileged Enroot container
-(``runtime/README.md``).
+``runtime/``, which starts each desktop as an ``srun --container-image`` step
+of the service's own Slurm job (pyxis; ``runtime/README.md``).
 """
 
 from __future__ import annotations
@@ -31,12 +31,11 @@ import platform
 import re
 import shutil
 import subprocess
-import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from . import image_digest, pins
+from . import pins
 from .config import CuaLiteConfig
 from .preflight import sha256_file
 from .process import RunnerError
@@ -61,13 +60,10 @@ _POST_ACTION_DELAY = re.compile(r"^(\s*post_action_delay:\s*)(\S+)(.*)$", re.MUL
 #: service's environment or ``extra_env``.
 SHIM_RUN_TIMEOUT_S = 180
 
-#: Desktop runtimes (``--runtime``, else ``CUALITE_RUNTIME``, else enroot;
-#: runtime/README.md). ``enroot``: ``enroot start`` on this host, with or without
-#: Slurm, each desktop in its own network namespace. ``pyxis`` (explicit opt-in):
-#: each desktop is an ``srun --container-image`` step of the service's Slurm job
-#: on the node's network, so the desktops are not isolated from each other.
-RUNTIMES = ("enroot", "pyxis")
-DEFAULT_RUNTIME = "enroot"
+#: The one desktop runtime: pyxis. Each desktop is an ``srun --container-image``
+#: step of the service's Slurm job, on the node's network, so the desktops are
+#: not isolated from each other (runtime/README.md).
+RUNTIME = "pyxis"
 DOCKER_RUN_SLACK_S = 30
 
 _DROP_ENV = (
@@ -86,10 +82,21 @@ _DROP_ENV = (
 )
 
 
+#: The label ``docker/build_modified.sh`` stamps on lite.osworld-modified: the
+#: sha256 of ``docker/scripts/``, the service's edits to the image.
+PATCHES_LABEL = "lite.patches.sha256"
+#: The image name CUA-Lite's env asks the docker shim for.
+ENV_IMAGE_TAG = "cua-lite/lite.osworld:latest"
+
+#: The CPU architectures the desktop image is built for (docker/README.md), and
+#: the names ``docker image inspect`` gives them.
+PLATFORMS = {"x86_64": "amd64", "aarch64": "arm64"}
+
+
 def host_platform() -> str:
     machine = platform.machine()
-    if machine not in pins.IMAGES:
-        raise RunnerError(f"no pinned desktop image for {machine}")
+    if machine not in PLATFORMS:
+        raise RunnerError(f"no desktop image build for {machine}")
     return machine
 
 
@@ -120,62 +127,28 @@ def verify_checkout(cfg: CuaLiteConfig, pinned_commit: str) -> str:
     return head
 
 
-#: Rootfs digests already computed on this node, by the squashfs's sha256
-#: (under ``work_root``): unpacking the image for its digest takes far longer
-#: than hashing the squashfs.
-IMAGE_DIGEST_CACHE = "image_digests.json"
-
-
-def _rootfs_digest(cfg: CuaLiteConfig, sqsh_sha256: str) -> str:
-    """The squashfs's rootfs digest (``image_digest``), cached under its sha256."""
-    cache_path = cfg.work_root / IMAGE_DIGEST_CACHE
-    try:
-        cache = json.loads(cache_path.read_text())
-    except (OSError, ValueError):
-        # No cache yet, or an unreadable one: compute the digest and rewrite it.
-        cache = {}
-    key = f"{image_digest.DIGEST_VERSION}:{sqsh_sha256}"
-    if key not in cache:
-        try:
-            cache[key] = image_digest.squashfs_digest(cfg.image_sqsh, cfg.work_root)
-        except (OSError, RuntimeError) as exc:
-            raise RunnerError(
-                f"cannot compute the rootfs digest of {cfg.image_sqsh}: {exc}"
-            ) from exc
-        cfg.work_root.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(json.dumps(cache, indent=1))
-    return cache[key]
+def image_record(cfg: CuaLiteConfig) -> dict[str, Any]:
+    """The image's ``docker image inspect`` record (``--image-json``)."""
+    record = json.loads(cfg.image_json.read_text())
+    return record[0] if isinstance(record, list) else record
 
 
 def verify_image(cfg: CuaLiteConfig, machine: str) -> str:
-    """Refuse an image that is not the pinned one; return the squashfs's sha256 for the run's records.
-
-    The image record (``--image-json``) must carry the pinned docker image id and
-    the squashfs (``--image-sqsh``) the pinned rootfs digest, which every
-    ``enroot import`` of that image has (``image_digest``). The squashfs's own
-    sha256 differs from import to import, so it is recorded, not pinned.
-    """
-    pin = pins.IMAGES[machine]
-    record = json.loads(cfg.image_json.read_text())
-    record = record[0] if isinstance(record, list) else record
-    if record.get("Id") != pin.docker_image_id:
+    """Refuse an image record for another CPU architecture, or for an image
+    without the service's edits; return the squashfs's sha256 for the run's records."""
+    record = image_record(cfg)
+    if not (record.get("Config", {}).get("Labels") or {}).get(PATCHES_LABEL):
         raise RunnerError(
-            f"{cfg.image_json} describes image {record.get('Id')}; the pin for "
-            f"{machine} is {pin.docker_image_id}"
+            f"{cfg.image_json} describes an image without the {PATCHES_LABEL} "
+            "label: build lite.osworld-modified (docker/README.md)"
         )
-    if pin.rootfs_digest is None:
+    arch = record.get("Architecture")
+    if arch != PLATFORMS[machine]:
         raise RunnerError(
-            f"pins.py has no rootfs digest for {machine}: compute it from the pinned "
-            f"image with `python -m cua_lite_service.image_digest {cfg.image_sqsh}`"
+            f"{cfg.image_json} describes a {arch} image; this node is {machine} "
+            f"({PLATFORMS[machine]})"
         )
-    digest = sha256_file(cfg.image_sqsh)
-    rootfs = _rootfs_digest(cfg, digest)
-    if rootfs != pin.rootfs_digest:
-        raise RunnerError(
-            f"{cfg.image_sqsh} has rootfs digest {rootfs}; the pin for {machine} is "
-            f"{pin.rootfs_digest} (another image, or a modified one)"
-        )
-    return digest
+    return sha256_file(cfg.image_sqsh)
 
 
 def known_tasks(cfg: CuaLiteConfig) -> dict[str, str | None]:
@@ -241,147 +214,86 @@ def srun_has_pyxis() -> bool:
     return "--container-image" in out.stdout + out.stderr
 
 
-def resolve_runtime(
-    requested: str,
+def check_runtime(
     environ: Mapping[str, str] | None = None,
     has_pyxis: Callable[[], bool] = srun_has_pyxis,
-) -> tuple[str, str]:
-    """The desktop runtime this service uses, and why: ``("enroot" | "pyxis", reason)``.
+    has_nsenter: Callable[[], bool] = lambda: shutil.which("nsenter") is not None,
+) -> str:
+    """Check that this node can start desktops, and say why: the runtime's reason.
 
-    ``pyxis`` is refused outside a Slurm job (``SLURM_JOB_ID`` and
-    ``SLURMD_NODENAME`` set), since its desktops are steps of the service's own
-    job, and when this node's ``srun`` has no pyxis plugin, so that a missing
-    plugin stops the service at startup rather than at the first desktop.
+    The service has to run inside a Slurm job (``SLURM_JOB_ID`` and
+    ``SLURMD_NODENAME`` set), since its desktops are steps of that job, and this
+    node's ``srun`` needs the pyxis plugin, so that a missing plugin stops the
+    service at startup rather than at the first desktop.
     """
     env = os.environ if environ is None else environ
-    if requested not in RUNTIMES:
-        raise RunnerError(
-            f"unknown desktop runtime {requested!r}; choose one of {', '.join(RUNTIMES)}"
-        )
-    if requested == "enroot":
-        return "enroot", "each desktop in its own network namespace"
     job = env.get("SLURM_JOB_ID") if env.get("SLURMD_NODENAME") else None
     if not job:
         raise RunnerError(
-            "the pyxis runtime starts each desktop as an srun step of the service's "
-            "Slurm job: run the service inside a job (SLURM_JOB_ID and SLURMD_NODENAME "
-            "are unset here), or use --runtime enroot"
+            "the service starts each desktop as an srun step of its own Slurm "
+            "job: run it inside a job (SLURM_JOB_ID and SLURMD_NODENAME are "
+            "unset here)"
         )
     if not has_pyxis():
         raise RunnerError(
-            "the pyxis runtime needs srun's pyxis plugin, but this node's srun has "
-            "no --container-image option: use --runtime enroot"
+            "the service needs srun's pyxis plugin, but this node's srun has "
+            "no --container-image option"
         )
-    return "pyxis", (
-        f"requested, Slurm job {job}; desktops share the node's network and are "
+    if not has_nsenter():
+        raise RunnerError("the service needs nsenter (util-linux) on this node")
+    return (
+        f"Slurm job {job}; desktops share the node's network and are "
         "not isolated from each other"
     )
 
 
-def prepare_node(cfg: CuaLiteConfig, log: Path, runtime: str) -> dict[str, str]:
-    """Prepare the node's desktop runtime (``pyxis`` or ``enroot``) once; returns the runtime env."""
-    with open(log, "ab") as out:
-        proc = subprocess.run(
-            [
-                "bash",
-                str(RUNTIME_DIR / "prepare_node.sh"),
-                str(cfg.image_sqsh),
-                str(cfg.image_json),
-                str(cfg.work_root),
-            ],
-            stdout=out,
-            stderr=subprocess.STDOUT,
-            env={**os.environ, "CUALITE_RUNTIME": runtime},
-        )
-    if proc.returncode != 0:
-        raise RunnerError(f"prepare_node.sh exited {proc.returncode}; see {log}")
-    env: dict[str, str] = {}
-    for line in (cfg.work_root / "runtime.env").read_text().splitlines():
-        key, _, value = line.partition("=")
-        if key:
-            env[key] = value
-    if env.get("CUALITE_RUNTIME") != runtime:
-        raise RunnerError(
-            f"prepare_node.sh set up {env.get('CUALITE_RUNTIME')!r}, not the {runtime!r} runtime; see {log}"
-        )
-    return env
+def prepare_node(cfg: CuaLiteConfig) -> dict[str, str]:
+    """Set up the node's desktop runtime under ``work_root``, once per service start.
 
-
-def start_pool(
-    runtime_env: dict[str, str], log: Path, *, target: int = 16, par: int = 8
-) -> subprocess.Popen | None:
-    """In ``pool`` rootfs mode (no squashfuse on the node), keep ``target`` desktop
-    rootfs unpacked ahead of use and delete used ones (``runtime/capool.py``)."""
-    if runtime_env.get("CUALITE_ROOTFS_MODE") != "pool":
-        return None
-    base = runtime_env["ARMGP_BASE"]
-    return subprocess.Popen(
-        [
-            "/usr/bin/python3",
-            "-I",
-            str(RUNTIME_DIR / "capool.py"),
-            base,
-            "--image",
-            "desktop",
-            "--target",
-            str(target),
-            "--par",
-            str(par),
-            "--trash-par",
-            "4",
-            "--stop",
-            str(Path(base) / "pool" / "STOP"),
-        ],
-        env={**os.environ, **runtime_env},
-        stdin=subprocess.DEVNULL,
-        stdout=open(log, "ab"),  # noqa: SIM115 - owned by the child for its lifetime
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-
-
-def fill_pool(
-    runtime_env: dict[str, str],
-    ready: int,
-    timeout_s: float,
-    cancelled: Callable[[], bool] = lambda: False,
-) -> dict[str, Any]:
-    """Pool mode: raise the pool's target to ``ready`` and wait (at most
-    ``timeout_s``, and only until ``cancelled()``) until that many rootfs are
-    unpacked, so a run's first wave of desktops all start from the pool."""
-    pdir = Path(runtime_env["ARMGP_BASE"]) / "pool" / "desktop"
-    pdir.mkdir(parents=True, exist_ok=True)
-    set_pool_target(runtime_env, ready)
-    t0 = time.monotonic()
-    count = 0
-    while time.monotonic() - t0 < timeout_s and not cancelled():
-        count = sum(1 for m in pdir.iterdir() if m.name.endswith(".ready"))
-        if count >= ready:
-            break
-        time.sleep(2)
-    return {
-        "ready": count,
-        "wanted": ready,
-        "waited_s": round(time.monotonic() - t0, 1),
+    Recreates the runtime's directories and writes ``base/capshim.json``, the
+    image table the docker shim (``runtime/docker``) answers ``docker run`` and
+    ``docker image inspect`` from. Returns the environment the shim and the
+    desktop agents (``runtime/capagent2.py``) read.
+    """
+    work = cfg.work_root.resolve()
+    base = work / "base"
+    for stale in (base, work / "dtmp"):
+        shutil.rmtree(stale, ignore_errors=True)
+    for d in (
+        base / "ctr",
+        base / "specs",
+        base / "shimstate",
+        work / "dtmp",
+        work / "logs",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    record = image_record(cfg)
+    entry = {
+        "image": "desktop",
+        "id": record.get("Id"),
+        "config": record["Config"],
+        "tags": list(dict.fromkeys([*(record.get("RepoTags") or []), ENV_IMAGE_TAG])),
+        "size": record.get("Size", 0),
+        "architecture": record.get("Architecture"),
     }
-
-
-def set_pool_target(runtime_env: dict[str, str], target: int) -> None:
-    pdir = Path(runtime_env["ARMGP_BASE"]) / "pool" / "desktop"
-    pdir.mkdir(parents=True, exist_ok=True)
-    (pdir / "TARGET").write_text(f"{target}\n")
-
-
-def stop_pool(runtime_env: dict[str, str], pool: subprocess.Popen | None) -> None:
-    if pool is None:
-        return
-    stop = Path(runtime_env["ARMGP_BASE"]) / "pool" / "STOP"
-    stop.parent.mkdir(parents=True, exist_ok=True)
-    stop.touch()
-    try:
-        pool.wait(timeout=120)
-    except subprocess.TimeoutExpired:
-        pool.kill()
+    conf = base / "capshim.json"
+    conf.write_text(
+        json.dumps(
+            {
+                "images": dict.fromkeys(entry["tags"], entry),
+                "agent_dir": str(RUNTIME_DIR),
+            },
+            indent=1,
+        )
+    )
+    return {
+        "ARMGP_BASE": str(base),
+        "CAPSHIM_CONF": str(conf),
+        "CAP_PYXIS_IMAGE": str(cfg.image_sqsh.resolve()),
+        "CAP_PYXIS_TMP": str(work / "dtmp"),
+        "ARMGP_LOGS": str(work / "logs" / "containers"),
+        "CAP_J": str(work / "logs"),
+    }
 
 
 def reap(runtime_env: dict[str, str]) -> str:

@@ -223,9 +223,10 @@ exclude = [
     "src/inference_endpoint/openai/openapi.yaml",
     # Vendored third-party MLCommons evaluator - keep verbatim.
     "src/inference_endpoint/evaluation/legacy_mlperf_deepseek_r1/mlperf_eval/",
-    # Enroot desktop runtime from the CUA-Lite parity work: runs on the hosts'
-    # python3, kept as validated.
+    # CUA-Lite desktop runtime and desktop-image edits from the CUA-Lite parity
+    # work: run on the hosts' and the image's python3, kept as validated.
     "src/inference_endpoint/evaluation/cua_lite_service/cua_lite_service/runtime/",
+    "src/inference_endpoint/evaluation/cua_lite_service/docker/scripts/",
     "datasets/*",
     "datasets/",
 ]

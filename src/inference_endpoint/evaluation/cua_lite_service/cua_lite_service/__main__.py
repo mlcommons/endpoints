@@ -24,7 +24,6 @@ from pathlib import Path
 from aiohttp import web
 
 from .config import CuaLiteConfig, ServiceConfig
-from .cua_lite import DEFAULT_RUNTIME, RUNTIMES
 from .runner import CuaLiteRunner
 from .server import create_app
 
@@ -69,12 +68,12 @@ def main() -> None:
     parser.add_argument(
         "--image-sqsh",
         required=True,
-        help="the lite.osworld desktop image as an Enroot squashfs (docker/README.md)",
+        help="the lite.osworld-modified desktop image as an Enroot squashfs (docker/README.md)",
     )
     parser.add_argument(
         "--image-json",
         required=True,
-        help="the image's `docker image inspect` record (docker/README.md)",
+        help="the image's `docker image inspect` record, written by its build (docker/README.md)",
     )
     parser.add_argument(
         "--hf-home",
@@ -83,17 +82,6 @@ def main() -> None:
     )
     parser.add_argument(
         "--work-root", required=True, help="node-local directory for desktops"
-    )
-    parser.add_argument(
-        "--runtime",
-        choices=RUNTIMES,
-        help=(
-            "how desktops start: 'enroot' with enroot start on this host (with or "
-            "without Slurm), each desktop in its own network namespace; 'pyxis' as "
-            "srun --container-image steps of the service's Slurm job, on the node's "
-            "network, so the desktops are not isolated from each other; default: "
-            "the CUALITE_RUNTIME environment variable, else enroot"
-        ),
     )
     parser.add_argument(
         "--max-desktops-per-process",
@@ -113,7 +101,7 @@ def main() -> None:
     parser.add_argument(
         "--skip-image-hash",
         action="store_true",
-        help="do not hash the image at startup (development only)",
+        help="do not hash the image squashfs at startup (its sha256 goes into the run records)",
     )
     args = parser.parse_args()
     logging.basicConfig(
@@ -126,7 +114,6 @@ def main() -> None:
         image_json=Path(args.image_json).resolve(),
         hf_home=Path(args.hf_home).resolve(),
         work_root=Path(args.work_root).resolve(),
-        runtime=args.runtime or os.environ.get("CUALITE_RUNTIME") or DEFAULT_RUNTIME,
         max_desktops_per_process=args.max_desktops_per_process,
         hf_token=hf_token(args.hf_token),
     )

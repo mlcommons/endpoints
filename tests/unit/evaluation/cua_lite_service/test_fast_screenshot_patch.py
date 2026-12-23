@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""runtime/fast_screenshot_patch.py on a stand-in of the image's exec-stdio server
+"""docker/scripts/fast_screenshot_patch.py on a stand-in of the image's exec-stdio server
 (no X server: the patched module is only loaded, and its fallback exercised)."""
 
 import importlib.util
@@ -24,7 +24,9 @@ import sys
 import pytest
 from inference_endpoint.evaluation.cua_lite_service.cua_lite_service import cua_lite
 
-PATCH = cua_lite.RUNTIME_DIR / "fast_screenshot_patch.py"
+PATCH = (
+    cua_lite.RUNTIME_DIR.parents[1] / "docker" / "scripts" / "fast_screenshot_patch.py"
+)
 
 SERVER = """import os
 DISPLAY = os.environ.get("DISPLAY", ":1")

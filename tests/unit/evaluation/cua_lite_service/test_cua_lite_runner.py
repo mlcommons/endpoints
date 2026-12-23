@@ -5,8 +5,8 @@
 ``.venv/bin/python`` is a shim for this interpreter and whose
 ``scripts/rollout.py`` writes one ``summary.json`` per task under ``--log-root``,
 a fake ``lite.osworld`` eval catalog (``data/eval.jsonl``) listing the known
-tasks, and a fake vLLM server. The node runtime (``prepare_node.sh``,
-Enroot) is never touched: runners are built with ``prepare=False``."""
+tasks, and a fake vLLM server. The node runtime (``prepare_node``, pyxis) is
+never touched: runners are built with ``prepare=False``."""
 
 import dataclasses
 import hashlib
@@ -24,7 +24,6 @@ from inference_endpoint.evaluation.cua_lite_service.cua_lite_service import (
 )
 from inference_endpoint.evaluation.cua_lite_service.cua_lite_service import (
     cua_lite,
-    image_digest,
     pins,
 )
 from inference_endpoint.evaluation.cua_lite_service.cua_lite_service.config import (
@@ -53,18 +52,8 @@ MORE_APPS = ["libreoffice_calc", "vlc"]
 # In the catalog, but one CUA-Lite's own evals leave out.
 EXCLUDED = {"osworld_multi_apps_2c1ebcd7": "upstream_generated_eval_bug"}
 API_KEY = "endpoint-secret"
-IMAGE_ID = "sha256:fake-image-id"
-# A fake squashfs is b"<file tree>|<import>": its rootfs digest covers the tree
-# only, so two imports of one tree differ in sha256 but not in rootfs digest.
-SQUASHFS = b"desktop|import 1"
+SQUASHFS = b"desktop"
 
-
-def _fake_squashfs_digest(image_sqsh, scratch_dir):
-    tree = image_sqsh.read_bytes().split(b"|")[0]
-    return "rootfs-v1:" + hashlib.sha256(tree).hexdigest()
-
-
-ROOTFS_DIGEST = "rootfs-v1:" + hashlib.sha256(b"desktop").hexdigest()
 
 # scripts/rollout.py: one summary.json per task of --prompt-data (reward 1 for
 # calc tasks, 0 otherwise); FAKE_* variables make it record, fail or block.
@@ -190,13 +179,8 @@ def lite_cfg(tmp_path, monkeypatch):
     image = tmp_path / "lite.osworld.sqsh"
     image.write_bytes(SQUASHFS)
     image_json = tmp_path / "lite.osworld.json"
-    image_json.write_text(json.dumps([{"Id": IMAGE_ID}]))
-    monkeypatch.setitem(
-        pins.IMAGES,
-        cua_lite.host_platform(),
-        pins.ImagePin(docker_image_id=IMAGE_ID, rootfs_digest=ROOTFS_DIGEST),
-    )
-    monkeypatch.setattr(image_digest, "squashfs_digest", _fake_squashfs_digest)
+    arch = cua_lite.PLATFORMS[cua_lite.host_platform()]
+    image_json.write_text(json.dumps([_image_record(arch)]))
     work_root = tmp_path / "work"
     work_root.mkdir()
     cfg = CuaLiteConfig(
@@ -207,6 +191,22 @@ def lite_cfg(tmp_path, monkeypatch):
         work_root=work_root,
     )
     return cfg, _git(repo, "rev-parse", "HEAD")
+
+
+def _image_record(arch: str, **labels) -> dict:
+    """A ``docker image inspect`` record of lite.osworld-modified."""
+    labels = {cua_lite.PATCHES_LABEL: "ab" * 32, **labels}
+    return {
+        "Id": "sha256:any",
+        "Architecture": arch,
+        "RepoTags": ["cua-lite/lite.osworld-modified:test"],
+        "Size": 1,
+        "Config": {
+            "Env": ["DISPLAY=:1"],
+            "Cmd": ["/usr/bin/supervisord"],
+            "Labels": labels,
+        },
+    }
 
 
 def _runner(cfg, commit, **kwargs) -> CuaLiteRunner:
@@ -240,13 +240,13 @@ class TestRunnerChecks:
         assert cua_lite.ENV_ID == "lite.osworld"
         assert MODEL in pins.MODELS
         assert pins.MODELS[MODEL].config_path.endswith("/lite.osworld.yaml")
-        assert set(pins.IMAGES) == {"x86_64", "aarch64"}
+        assert set(cua_lite.PLATFORMS) == {"x86_64", "aarch64"}
 
     def test_construction_reads_the_known_tasks(self, lite_cfg):
         cfg, commit = lite_cfg
         runner = _runner(cfg, commit)
         assert runner.commit == commit
-        assert runner.tasks == {t: None for t in TASKS + MORE_TASKS} | EXCLUDED
+        assert runner.tasks == dict.fromkeys(TASKS + MORE_TASKS) | EXCLUDED
         assert runner.image_sha256 == hashlib.sha256(SQUASHFS).hexdigest()
         assert runner.runtime_env == {}
 
@@ -267,51 +267,27 @@ class TestRunnerChecks:
         with pytest.raises(RunnerError, match="create the checkout's .venv"):
             _runner(cfg, commit)
 
-    def test_accepts_another_import_of_the_image_and_records_it(self, lite_cfg):
-        # Each `enroot import` of the pinned image has other bytes (import times).
+    def test_records_the_squashfs_sha256(self, lite_cfg):
         cfg, commit = lite_cfg
-        cfg.image_sqsh.write_bytes(b"desktop|import 2")
+        cfg.image_sqsh.write_bytes(b"another build")
         runner = _runner(cfg, commit)
-        assert runner.image_sha256 == hashlib.sha256(b"desktop|import 2").hexdigest()
+        assert runner.image_sha256 == hashlib.sha256(b"another build").hexdigest()
 
-    def test_refuses_another_file_tree(self, lite_cfg):
+    def test_refuses_an_image_for_another_architecture(self, lite_cfg):
         cfg, commit = lite_cfg
-        cfg.image_sqsh.write_bytes(b"modified desktop|import 1")
-        with pytest.raises(RunnerError, match="has rootfs digest rootfs-v1:"):
+        other = {"amd64": "arm64", "arm64": "amd64"}[
+            cua_lite.PLATFORMS[cua_lite.host_platform()]
+        ]
+        cfg.image_json.write_text(json.dumps(_image_record(other)))
+        with pytest.raises(RunnerError, match=f"describes a {other} image"):
             _runner(cfg, commit)
 
-    def test_rootfs_digest_is_cached_by_squashfs_sha256(self, lite_cfg, monkeypatch):
+    def test_refuses_an_image_without_the_services_edits(self, lite_cfg):
         cfg, commit = lite_cfg
-        calls = []
-
-        def counting(image_sqsh, scratch_dir):
-            calls.append(scratch_dir)
-            return _fake_squashfs_digest(image_sqsh, scratch_dir)
-
-        monkeypatch.setattr(image_digest, "squashfs_digest", counting)
-        _runner(cfg, commit)
-        _runner(cfg, commit)
-        assert calls == [cfg.work_root]
-        cfg.image_sqsh.write_bytes(b"desktop|import 2")
-        _runner(cfg, commit)
-        assert len(calls) == 2
-        cache = json.loads((cfg.work_root / cua_lite.IMAGE_DIGEST_CACHE).read_text())
-        assert set(cache.values()) == {ROOTFS_DIGEST}
-
-    def test_refuses_an_image_without_a_rootfs_pin(self, lite_cfg, monkeypatch):
-        cfg, commit = lite_cfg
-        monkeypatch.setitem(
-            pins.IMAGES,
-            cua_lite.host_platform(),
-            pins.ImagePin(docker_image_id=IMAGE_ID, rootfs_digest=None),
-        )
-        with pytest.raises(RunnerError, match="no rootfs digest"):
-            _runner(cfg, commit)
-
-    def test_refuses_another_docker_image_id(self, lite_cfg):
-        cfg, commit = lite_cfg
-        cfg.image_json.write_text(json.dumps({"Id": "sha256:other"}))
-        with pytest.raises(RunnerError, match="describes image sha256:other"):
+        record = _image_record(cua_lite.PLATFORMS[cua_lite.host_platform()])
+        del record["Config"]["Labels"][cua_lite.PATCHES_LABEL]
+        cfg.image_json.write_text(json.dumps(record))
+        with pytest.raises(RunnerError, match="without the lite.patches.sha256 label"):
             _runner(cfg, commit)
 
     def test_image_check_can_be_skipped(self, lite_cfg):
@@ -335,11 +311,13 @@ class TestRunnerChecks:
         cfg, commit = lite_cfg
         logs: list = []
 
-        def fake_prepare(cfg_, log, runtime):
-            logs.append((log, runtime))
+        def fake_prepare(cfg_):
+            logs.append(cfg_)
             return {"ARMGP_BASE": str(tmp_path / "armgp")}
 
         monkeypatch.setattr(cua_lite, "prepare_node", fake_prepare)
+        # Not inside a Slurm job here.
+        monkeypatch.setattr(cua_lite, "check_runtime", lambda: "test reason")
         # This interpreter has no OSWorld evaluators (desktop_env).
         with pytest.raises(RunnerError, match="desktop_env"):
             CuaLiteRunner(cfg, pinned_commit=commit, log_dir=tmp_path)
@@ -349,14 +327,11 @@ class TestRunnerChecks:
         (evaluators / "__init__.py").write_text("")
         monkeypatch.setenv("PYTHONPATH", str(cfg.cua_lite_dir))
         runner = CuaLiteRunner(cfg, pinned_commit=commit, log_dir=tmp_path)
-        assert logs == [(tmp_path / "prepare_node.log", "enroot")]
+        assert logs == [cfg]
         assert runner.runtime_env == {"ARMGP_BASE": str(tmp_path / "armgp")}
-        # The default runtime is enroot.
-        assert (runner.runtime, runner.runtime_reason) == (
-            "enroot",
-            "each desktop in its own network namespace",
-        )
-        assert runner.health()["runtime"] == "enroot"
+        assert runner.runtime == "pyxis"
+        assert runner.runtime_reason == "test reason"
+        assert runner.health()["runtime"] == "pyxis"
         assert runner.evaluators == "unknown"
 
     def test_health_contacts_nothing(self, lite_cfg, fake_vllm):
@@ -747,46 +722,6 @@ class TestRun:
         second.mkdir()
         assert runner.run(_request(fake_vllm.url), second, CancellationToken(), print)
 
-    def test_a_cancel_during_the_pool_fill_ends_the_run(
-        self, lite_cfg, fake_vllm, tmp_path, monkeypatch
-    ):
-        cfg, commit = lite_cfg
-        monkeypatch.setattr(cua_lite, "reap", lambda runtime_env: "reaped")
-        runner = _runner(cfg, commit)
-        base = tmp_path / "armgp"
-        runner.runtime_env = {"ARMGP_BASE": str(base), "CUALITE_ROOTFS_MODE": "pool"}
-        # A pool that is running but never unpacks a rootfs.
-        runner.pool = object()
-        token = CancellationToken()
-        outcome: dict = {}
-
-        def run() -> None:
-            try:
-                runner.run(_request(fake_vllm.url), _run_dir(tmp_path), token, print)
-            except BaseException as exc:
-                outcome["error"] = exc
-
-        thread = threading.Thread(target=run)
-        thread.start()
-        target = base / "pool" / "desktop" / "TARGET"
-        deadline = time.monotonic() + 30
-        while not target.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert target.read_text() == "2\n"
-
-        token.cancel()
-        thread.join(10)
-
-        assert not thread.is_alive()
-        assert isinstance(outcome.get("error"), RunCancelled)
-        # No rollout started.
-        assert not (tmp_path / "run_args.json").exists()
-
-    def test_fill_pool_stops_waiting_when_cancelled(self, tmp_path):
-        env = {"ARMGP_BASE": str(tmp_path)}
-        filled = cua_lite.fill_pool(env, 4, 1800, cancelled=lambda: True)
-        assert filled["ready"] == 0 and filled["waited_s"] < 5
-
 
 def _sharded(cfg, cap: int):
     return dataclasses.replace(cfg, max_desktops_per_process=cap)
@@ -987,39 +922,28 @@ def _no_srun_call():
 
 
 @pytest.mark.unit
-class TestResolveRuntime:
-    def test_enroot_is_the_default_even_inside_a_slurm_job_with_pyxis(self):
-        assert cua_lite.DEFAULT_RUNTIME == "enroot"
-        assert CuaLiteConfig.runtime == "enroot"
-        assert cua_lite.resolve_runtime("enroot", JOB, _no_srun_call) == (
-            "enroot",
-            "each desktop in its own network namespace",
-        )
-
-    def test_pyxis_is_an_explicit_opt_in_that_says_desktops_share_the_network(
-        self,
-    ):
-        runtime, reason = cua_lite.resolve_runtime("pyxis", JOB, lambda: True)
-        assert runtime == "pyxis"
+class TestCheckRuntime:
+    def test_a_slurm_job_with_the_srun_plugin_says_desktops_share_the_network(self):
+        reason = cua_lite.check_runtime(JOB, lambda: True, lambda: True)
+        assert cua_lite.RUNTIME == "pyxis"
         assert "Slurm job 4242" in reason
         assert "not isolated from each other" in reason
 
-    def test_pyxis_without_the_srun_plugin_is_refused_at_startup(self):
+    def test_without_the_srun_plugin_it_is_refused_at_startup(self):
         with pytest.raises(RunnerError, match="no --container-image option"):
-            cua_lite.resolve_runtime("pyxis", JOB, lambda: False)
+            cua_lite.check_runtime(JOB, lambda: False, lambda: True)
 
-    def test_pyxis_outside_a_slurm_job_is_refused(self):
-        with pytest.raises(RunnerError, match="srun step of the service's"):
-            cua_lite.resolve_runtime("pyxis", {}, _no_srun_call)
+    def test_without_nsenter_it_is_refused_at_startup(self):
+        with pytest.raises(RunnerError, match="needs nsenter"):
+            cua_lite.check_runtime(JOB, lambda: True, lambda: False)
+
+    def test_outside_a_slurm_job_it_is_refused(self):
+        with pytest.raises(RunnerError, match="srun step of its own Slurm"):
+            cua_lite.check_runtime({}, _no_srun_call)
         # An salloc shell on a login node has a job id but no node name.
         login = {"SLURM_JOB_ID": "4242"}
-        with pytest.raises(RunnerError, match="srun step of the service's"):
-            cua_lite.resolve_runtime("pyxis", login, _no_srun_call)
-
-    @pytest.mark.parametrize("requested", ["docker", "auto"])
-    def test_unknown_runtime_is_refused(self, requested):
-        with pytest.raises(RunnerError, match=f"unknown desktop runtime '{requested}'"):
-            cua_lite.resolve_runtime(requested, JOB, _no_srun_call)
+        with pytest.raises(RunnerError, match="srun step of its own Slurm"):
+            cua_lite.check_runtime(login, _no_srun_call)
 
     def test_srun_has_pyxis_reads_srun_help(self, tmp_path, monkeypatch):
         monkeypatch.setenv("PATH", str(tmp_path))
@@ -1033,29 +957,39 @@ class TestResolveRuntime:
         srun.write_text("#!/bin/sh\necho 'Usage: srun [OPTIONS(0)...]'\n")
         assert not cua_lite.srun_has_pyxis()
 
-    def test_prepare_node_passes_the_runtime_and_checks_what_it_set_up(
-        self, tmp_path, monkeypatch
-    ):
-        seen = {}
-
-        def fake_run(argv, **kwargs):
-            seen["runtime"] = kwargs["env"]["CUALITE_RUNTIME"]
-            (tmp_path / "runtime.env").write_text(
-                "ARMGP_BASE=/b\nCUALITE_RUNTIME=enroot\n"
-            )
-            return subprocess.CompletedProcess(argv, 0)
-
-        monkeypatch.setattr(cua_lite.subprocess, "run", fake_run)
+    def test_prepare_node_writes_the_shims_image_table_and_its_env(self, tmp_path):
+        image = tmp_path / "i.sqsh"
+        image.write_bytes(b"desktop")
+        record = _image_record("arm64")
+        (tmp_path / "i.json").write_text(json.dumps([record]))
+        work = tmp_path / "work"
+        (work / "base" / "ctr" / "old").mkdir(
+            parents=True
+        )  # a previous start's leftovers
         cfg = CuaLiteConfig(
             cua_lite_dir=tmp_path,
-            image_sqsh=tmp_path / "i.sqsh",
+            image_sqsh=image,
             image_json=tmp_path / "i.json",
             hf_home=tmp_path,
-            work_root=tmp_path,
+            work_root=work,
         )
-        log = tmp_path / "prepare_node.log"
-        env = cua_lite.prepare_node(cfg, log, "enroot")
-        assert seen["runtime"] == "enroot"
-        assert env["CUALITE_RUNTIME"] == "enroot"
-        with pytest.raises(RunnerError, match="not the 'pyxis' runtime"):
-            cua_lite.prepare_node(cfg, log, "pyxis")
+        env = cua_lite.prepare_node(cfg)
+        base = work.resolve() / "base"
+        assert env == {
+            "ARMGP_BASE": str(base),
+            "CAPSHIM_CONF": str(base / "capshim.json"),
+            "CAP_PYXIS_IMAGE": str(image.resolve()),
+            "CAP_PYXIS_TMP": str(work.resolve() / "dtmp"),
+            "ARMGP_LOGS": str(work.resolve() / "logs" / "containers"),
+            "CAP_J": str(work.resolve() / "logs"),
+        }
+        assert not (base / "ctr" / "old").exists()
+        assert all((base / d).is_dir() for d in ("ctr", "specs", "shimstate"))
+        conf = json.loads((base / "capshim.json").read_text())
+        assert conf["agent_dir"] == str(cua_lite.RUNTIME_DIR)
+        tags = ["cua-lite/lite.osworld-modified:test", cua_lite.ENV_IMAGE_TAG]
+        assert sorted(conf["images"]) == sorted(tags)
+        entry = conf["images"][cua_lite.ENV_IMAGE_TAG]
+        assert entry["config"] == record["Config"]
+        assert entry["architecture"] == "arm64"
+        assert entry["tags"] == tags

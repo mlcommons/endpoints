@@ -42,9 +42,6 @@ class CuaLiteConfig:
     image_json: Path
     hf_home: Path
     work_root: Path
-    # Desktop runtime: "enroot" (each desktop in its own network namespace) or
-    # "pyxis" (srun steps on the node's network; ``cua_lite.resolve_runtime``).
-    runtime: str = "enroot"
     min_max_model_len: int = 131072
     run_timeout_s: int = 12 * 60 * 60
     # Episodes in flight per rollout process; a run's concurrency is split over

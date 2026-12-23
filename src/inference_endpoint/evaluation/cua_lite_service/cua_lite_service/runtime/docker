@@ -20,10 +20,10 @@ THIS node, one container agent per container (no ssh, no slots):
   exec [-i] [-u U] [-w D] N CMD...                                            -> armgp_relay.py (fd passing to the agent)
   rm [-f] [-v] N                                                              -> agent stop
   cp N:PATH DEST, image inspect, inspect, ps, version
---memory / --cpus are recorded but not enforced (no per-container cgroup under unprivileged Enroot).
-Config: $CAPSHIM_CONF (JSON: images {tag: {image, id, config, tags, size, architecture}}, agent_dir, netns, runtime).
+--memory / --cpus are recorded but not enforced (no per-container cgroup under an unprivileged pyxis step).
+Config: $CAPSHIM_CONF (JSON: images {tag: {image, id, config, tags, size, architecture}}, agent_dir).
 Agent:  $CAPSHIM_AGENT in agent_dir (default capagent2.py).
-Node:   $ARMGP_BASE (ctl dirs, pool, images), $ENROOT_DATA_PATH.  State: $ARMGP_SHIM_STATE (one JSON per container).
+Node:   $ARMGP_BASE (ctl dirs, slots).  State: $ARMGP_SHIM_STATE (one JSON per container).
 run:    waits up to $CAPSHIM_RUN_TIMEOUT s (default 180) for the desktop to start; on that limit, or on SIGTERM/SIGINT,
         it stops the agent, so a desktop nobody waits for any more does not come up later.
 cp:     the container's tar stream is untrusted (the model runs commands in the desktop), so it is unpacked with
@@ -60,7 +60,7 @@ def image_rec(ref):
 
 
 def claim_slot(ctl):
-    """Desktops that share the node's network (pyxis runtime): the lowest free slot 0..999, recorded in <ctl>/slot,
+    """Desktops share the node's network: the lowest free slot 0..999, recorded in <ctl>/slot,
     where liblite_portmap.so reads it. A slot is free when its claim is missing or its desktop's ctl dir is gone."""
     d = os.path.join(BASE, 'slots')
     os.makedirs(d, exist_ok=True)
@@ -119,13 +119,12 @@ def cmd_run(a):
     env['HOSTNAME'] = hostname
     cmd = (cfg.get('Entrypoint') or []) + (cfg.get('Cmd') or [])
     spec = {'name': name, 'image': rec['image'], 'hostname': hostname, 'env': env, 'cmd': cmd,
-            'workdir': cfg.get('WorkingDir') or '/', 'netns': bool(CONF.get('netns', True)), 'uid': 1000, 'gid': 1000,
+            'workdir': cfg.get('WorkingDir') or '/', 'netns': False, 'uid': 1000, 'gid': 1000,
             'shm_size': '64m', 'docker_run_argv': sys.argv[1:], 'launcher_python': rec.get('launcher_python', '/usr/bin/python3')}
     ctl = os.path.join(BASE, 'ctr', ctl_id(name))
     os.makedirs(ctl, exist_ok=True)
-    if CONF.get('runtime') == 'pyxis':
-        spec['slot'] = claim_slot(ctl)
-        spec['runtime'] = 'pyxis'
+    spec['slot'] = claim_slot(ctl)
+    spec['runtime'] = 'pyxis'
     os.makedirs(os.path.join(BASE, 'specs'), exist_ok=True)
     sp = os.path.join(BASE, 'specs', ctl_id(name) + '.json')
     json.dump(spec, open(sp, 'w'), indent=1)

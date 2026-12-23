@@ -34,6 +34,9 @@ from inference_endpoint.evaluation.cua_lite_service.cua_lite_service.cua_lite im
     RUNTIME_DIR,
 )
 
+# The image edits (portmap.c among them) live with the image build, not the runtime.
+SCRIPTS_DIR = RUNTIME_DIR.parents[1] / "docker" / "scripts"
+
 pytestmark = pytest.mark.unit
 
 
@@ -343,7 +346,7 @@ def test_portmap_builds_cleanly(tmp_path):
             "-fPIC",
             "-o",
             str(tmp_path / "liblite_portmap.so"),
-            str(RUNTIME_DIR / "portmap.c"),
+            str(SCRIPTS_DIR / "portmap.c"),
             "-ldl",
         ],
         capture_output=True,
@@ -357,7 +360,7 @@ def test_portmap_unmap_stays_in_the_callers_buffer(tmp_path):
     src = tmp_path / "harness.c"
     src.write_text(PORTMAP_HARNESS)
     exe = tmp_path / "harness"
-    base = ["gcc", "-g", "-I", str(RUNTIME_DIR), str(src), "-o", str(exe), "-ldl"]
+    base = ["gcc", "-g", "-I", str(SCRIPTS_DIR), str(src), "-o", str(exe), "-ldl"]
     # AddressSanitizer where the toolchain has it; else the result checks only
     if subprocess.run(base + ["-fsanitize=address"], capture_output=True).returncode:
         subprocess.run(base, check=True, capture_output=True)

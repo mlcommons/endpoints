@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import atexit
 import logging
 import os
 import subprocess
@@ -66,8 +65,8 @@ def _write_json(path: Path, value: Any) -> None:
 class CuaLiteRunner:
     """Runs CUA-Lite rollouts on this node; verified against the pins at construction.
 
-    Construction also prepares the node's desktop runtime (one pre-patched
-    squashfs, ``runtime/prepare_node.sh``), so the first run starts at once.
+    Construction also prepares the node's desktop runtime
+    (``cua_lite.prepare_node``), so the first run starts at once.
     """
 
     def __init__(
@@ -87,40 +86,29 @@ class CuaLiteRunner:
         )
         self.tasks = cua_lite.known_tasks(cfg)
         self.runtime_env: dict[str, str] = {}
-        self.pool: subprocess.Popen | None = None
         self.evaluators: str | None = None
-        # The desktop runtime ("enroot" or "pyxis") and why it was chosen.
+        # The desktop runtime (always pyxis) and its reason, set once the node is prepared.
         self.runtime: str | None = None
         self.runtime_reason: str | None = None
         if prepare:
             self.evaluators = cua_lite.check_evaluators(cfg)
-            self.runtime, self.runtime_reason = cua_lite.resolve_runtime(cfg.runtime)
-            if self.runtime == "pyxis":
-                logger.warning(
-                    "Desktop runtime pyxis: every desktop shares this node's network, "
-                    "so the desktops are not isolated from each other (a command run "
-                    "in one episode can reach another episode's desktop ports)"
-                )
-            log = (log_dir or cfg.work_root) / "prepare_node.log"
-            self.runtime_env = cua_lite.prepare_node(cfg, log, self.runtime)
-        # Pool rootfs mode unpacks desktop root filesystems in the background.
-        # It starts with the first run, not here: the service is started before
-        # the benchmark's performance phase, which it must not slow down.
-        self._pool_log = (log_dir or cfg.work_root) / "rootfs_pool.log"
+            self.runtime, self.runtime_reason = (
+                cua_lite.RUNTIME,
+                cua_lite.check_runtime(),
+            )
+            logger.warning(
+                "Desktop runtime pyxis: every desktop shares this node's network, "
+                "so the desktops are not isolated from each other (a command run "
+                "in one episode can reach another episode's desktop ports)"
+            )
+            self.runtime_env = cua_lite.prepare_node(cfg)
+            logger.info(
+                "Desktop image %s (%s); work root %s",
+                cfg.image_sqsh,
+                cua_lite.image_record(cfg)["Config"]["Labels"][cua_lite.PATCHES_LABEL],
+                cfg.work_root,
+            )
         self._lock = threading.Lock()
-
-    def _ensure_pool(self) -> None:
-        """Start the rootfs pool (pool rootfs mode only) if it is not running yet."""
-        if self.pool is not None or not self.runtime_env:
-            return
-        self.pool = cua_lite.start_pool(
-            self.runtime_env,
-            self._pool_log,
-            target=self.cfg.max_desktops_per_process,
-            par=4,
-        )
-        if self.pool is not None:
-            atexit.register(cua_lite.stop_pool, self.runtime_env, self.pool)
 
     def health(self) -> dict[str, Any]:
         """The service's own state; contacts nothing (``/health`` is public)."""
@@ -136,7 +124,6 @@ class CuaLiteRunner:
             "tasks_scored": sum(1 for r in self.tasks.values() if r is None),
             "runtime": self.runtime,
             "runtime_reason": self.runtime_reason,
-            "rootfs_mode": self.runtime_env.get("CUALITE_ROOTFS_MODE"),
         }
 
     def check_endpoint(self, endpoint_url: str, api_key: str | None) -> dict[str, Any]:
@@ -322,24 +309,6 @@ class CuaLiteRunner:
             )
 
         started = time.time()
-        pool_fill = None
-        self._ensure_pool()
-        if self.pool is not None:
-            # Every desktop of the first wave starts from an unpacked rootfs;
-            # afterwards half the concurrency stays ready (node-local disk).
-            pool_fill = cua_lite.fill_pool(
-                self.runtime_env,
-                request.concurrency,
-                1800,
-                cancelled=cancel_token.is_cancelled,
-            )
-            _write_json(run_dir / "pool_fill.json", pool_fill)
-            if cancel_token.is_cancelled():
-                raise RunCancelled("cancelled")
-            cua_lite.set_pool_target(
-                self.runtime_env,
-                max(2, (request.concurrency + 1) // 2),
-            )
         try:
             outcomes = run_all(shards, shards_root, run_shard)
         finally:
@@ -417,7 +386,6 @@ class CuaLiteRunner:
             "max_desktops_per_process": self.cfg.max_desktops_per_process,
             "max_attempts": self.cfg.max_attempts,
             "runtime": self.runtime,
-            "rootfs_mode": self.runtime_env.get("CUALITE_ROOTFS_MODE"),
             "cua_lite_commit": self.commit,
             "image_sqsh_sha256": self.image_sha256,
             "env_id": cua_lite.ENV_ID,
