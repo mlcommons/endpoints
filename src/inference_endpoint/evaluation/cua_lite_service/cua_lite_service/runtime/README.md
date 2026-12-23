@@ -26,10 +26,10 @@ and `cua-lite/lite.osworld:latest`, the name CUA-Lite's env asks for. The
 rollouts get the paths in their environment (`ARMGP_BASE`, `CAPSHIM_CONF`,
 `CAP_PYXIS_IMAGE`, `CAP_PYXIS_TMP`, `ARMGP_LOGS`, `CAP_J`).
 
-| File              | Role                                                                                                                                                                         |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `docker`          | The shim: `run -d`, `exec [-i] [-u] [-w]`, `rm`, `cp NAME:PATH`, `inspect`, `image inspect`, `ps`, `version`. `--memory` / `--cpus` are recorded, not enforced. `cp` unpacks the container's tar with tarfile's `data` filter. |
-| `capagent2.py`    | One agent per desktop: the `srun --container-image` step with `pyxis_init.py` as PID 1, and the `exec` socket.                                                               |
-| `pyxis_init.py`   | PID 1 of a desktop: its own pid/uts/ipc/mount namespaces, the image's `/run`, hostname, `/dev/shm`, the image's account files and time zone, a nested user namespace for uid 1000, then the image `CMD`. |
-| `armgp_relay.py`  | `docker exec` client side: passes its stdio to the agent (SCM_RIGHTS) and exits with the command's code.                                                                     |
-| `capreap.py`      | Stops this service's desktops after each run: the containers under its `ARMGP_BASE`, then leftover `capagent2.py` agents of the same user with the same `ARMGP_BASE`.       |
+| File             | Role                                                                                                                                                                                                                           |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `docker`         | The shim: `run -d`, `exec [-i] [-u] [-w]`, `rm`, `cp NAME:PATH`, `inspect`, `image inspect`, `ps`, `version`. `--memory` / `--cpus` are recorded, not enforced. `cp` unpacks the container's tar with tarfile's `data` filter. |
+| `capagent2.py`   | One agent per desktop: the `srun --container-image` step with `pyxis_init.py` as PID 1, and the `exec` socket.                                                                                                                 |
+| `pyxis_init.py`  | PID 1 of a desktop: its own pid/uts/ipc/mount namespaces, the image's `/run`, hostname, `/dev/shm`, the image's account files and time zone, a nested user namespace for uid 1000, then the image `CMD`.                       |
+| `armgp_relay.py` | `docker exec` client side: passes its stdio to the agent (SCM_RIGHTS) and exits with the command's code.                                                                                                                       |
+| `capreap.py`     | Stops this service's desktops after each run: the containers under its `ARMGP_BASE`, then leftover `capagent2.py` agents of the same user with the same `ARMGP_BASE`.                                                          |

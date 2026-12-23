@@ -25,9 +25,9 @@ The base is CUA-Lite's published `lite.osworld`, by digest
 
 ## aarch64
 
-CUA-Lite publishes `lite.osworld` for x86_64 only, so on aarch64 the build
-first builds `lite.osworld` from CUA-Lite's source, then adds the edits. On an
-aarch64 host with outbound HTTPS, about 1.5 h on a 72-core node, most of it apt
+CUA-Lite publishes `lite.osworld` for x86_64 only, so on aarch64 the build first
+builds `lite.osworld` from CUA-Lite's source, then adds the edits. On an aarch64
+host with outbound HTTPS, about 1.5 h on a 72-core node, most of it apt
 downloads:
 
 ```bash
@@ -46,9 +46,9 @@ x86_64 image's package versions:
   arm64 `.deb` (`CHROME_DEB_URL`).
 - apt installs from the Ubuntu snapshot `20260908T230000Z` and uv resolves with
   `UV_EXCLUDE_NEWER=2026-09-08T23:00:00Z`, the x86_64 image's creation time. The
-  osworld stage fetches through [`arm64/aptproxy.py`](arm64/aptproxy.py) (indices
-  from the snapshot, `.deb`s from ports.ubuntu.com's same pool path when there;
-  apt checks the snapshot's signature and every hash).
+  osworld stage fetches through [`arm64/aptproxy.py`](arm64/aptproxy.py)
+  (indices from the snapshot, `.deb`s from ports.ubuntu.com's same pool path
+  when there; apt checks the snapshot's signature and every hash).
 - [`arm64/finalize.Dockerfile`](arm64/finalize.Dockerfile) restores the
   ports.ubuntu.com apt sources.
 
@@ -60,14 +60,14 @@ copies `scripts/` to `/opt/lite-patches/`, runs
 [`scripts/apply_patches.sh`](scripts/apply_patches.sh) as root (output in
 `/opt/lite-patches/applied.log`) and preloads the port library.
 
-| Step | File                                                           | Change in the image                                                                                                                                 |
-| ---- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1    | [`armgp_unpriv_patch.py`](scripts/armgp_unpriv_patch.py)        | No supervisord `user=` switches and no dbus `messagebus` user: the container has one uid                                                            |
-| 2    | [`fast_screenshot_patch.py`](scripts/fast_screenshot_patch.py)  | The exec-stdio server reads the screen through libX11 instead of python-xlib (same pixels), PNG level 1                                              |
-| 3    | `apply_patches.sh`                                             | `wait-for-gnome-ready.sh` sends one Shift key event before it reports ready, so GNOME accepts the first key chord (e.g. Ctrl+Alt+T)                 |
+| Step | File                                                           | Change in the image                                                                                                                                  |
+| ---- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1    | [`armgp_unpriv_patch.py`](scripts/armgp_unpriv_patch.py)       | No supervisord `user=` switches and no dbus `messagebus` user: the container has one uid                                                             |
+| 2    | [`fast_screenshot_patch.py`](scripts/fast_screenshot_patch.py) | The exec-stdio server reads the screen through libX11 instead of python-xlib (same pixels), PNG level 1                                              |
+| 3    | `apply_patches.sh`                                             | `wait-for-gnome-ready.sh` sends one Shift key event before it reports ready, so GNOME accepts the first key chord (e.g. Ctrl+Alt+T)                  |
 | 4    | `apply_patches.sh`                                             | The `google-chrome` wrapper adds `--no-zygote` when the kernel page size is larger than 4 KiB (some aarch64 nodes), checked at each Chrome start     |
 | 5    | `apply_patches.sh`                                             | The image's `/etc/passwd`, `group`, `shadow`, `gshadow` and time zone at `/.lite_pristine_etc`, which `runtime/pyxis_init.py` restores at each start |
-| 6    | [`portmap.c`](scripts/portmap.c)                                | `/usr/local/lib/liblite_portmap.so` in `/etc/ld.so.preload`: moves a desktop's fixed ports and X display `:1` to its slot                            |
+| 6    | [`portmap.c`](scripts/portmap.c)                               | `/usr/local/lib/liblite_portmap.so` in `/etc/ld.so.preload`: moves a desktop's fixed ports and X display `:1` to its slot                            |
 
 The image's labels record its provenance: `org.opencontainers.image.base.name`
 (the base and its image id), `lite.patches.sha256` (a sha256 over `scripts/`,

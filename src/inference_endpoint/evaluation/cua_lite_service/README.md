@@ -63,20 +63,20 @@ it (`osworld_os_5812b315`) is not in `cua_lite_osworld_216`.
 
 ## What it needs on the node
 
-| Flag             | What                                                                                                                                         |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Flag             | What                                                                                                                                             |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `--cua-lite-dir` | A CUA-Lite checkout at `pins.CUA_LITE_COMMIT` with its `.venv` and its provisioned `lite.osworld` env (below). Tracked files must be unmodified. |
-| `--image-sqsh`   | The `lite.osworld-modified` desktop image as an Enroot squashfs, on local disk (built as in [`docker/README.md`](docker/README.md)).           |
-| `--image-json`   | Its `docker image inspect` record, written by the same build.                                                                                |
-| `--hf-home`      | An `HF_HOME` for the rollouts (read offline; `lite.osworld` keeps its task assets in the checkout).                                          |
-| `--work-root`    | A node-local directory for the desktops' runtime.                                                                                            |
+| `--image-sqsh`   | The `lite.osworld-modified` desktop image as an Enroot squashfs, on local disk (built as in [`docker/README.md`](docker/README.md)).             |
+| `--image-json`   | Its `docker image inspect` record, written by the same build.                                                                                    |
+| `--hf-home`      | An `HF_HOME` for the rollouts (read offline; `lite.osworld` keeps its task assets in the checkout).                                              |
+| `--work-root`    | A node-local directory for the desktops' runtime.                                                                                                |
 
 The node also needs Slurm with the pyxis plugin, `srun` and `nsenter`, and
 outbound HTTPS: task setup downloads the tasks' files from Hugging Face and the
 tasks' own URLs. With many desktops starting at once, anonymous Hugging Face
 downloads can hit its rate limit (HTTP 429); set `HF_TOKEN` (or
-`HUGGING_FACE_HUB_TOKEN`) in the service's environment, or pass `--hf-token`. The
-service passes the token to CUA-Lite's rollouts on this host only.
+`HUGGING_FACE_HUB_TOKEN`) in the service's environment, or pass `--hf-token`.
+The service passes the token to CUA-Lite's rollouts on this host only.
 
 ### Desktop runtime
 
@@ -134,8 +134,8 @@ uv pip install --python .venv/bin/python --no-deps -e .
 ```
 
 Then build the desktop image for the node's architecture
-([`docker/README.md`](docker/README.md)):
-[x86_64](docker/README.md#x86_64) or [aarch64](docker/README.md#aarch64).
+([`docker/README.md`](docker/README.md)): [x86_64](docker/README.md#x86_64) or
+[aarch64](docker/README.md#aarch64).
 
 ## Start
 
@@ -172,11 +172,11 @@ Then point the benchmark config's `cua_lite_service_url` at
    split evenly), each under `shards/shard-<i>/` with CUA-Lite's own log layout
    (`task/<id>/sample_00/` with `summary.json`, `trajectory.parquet` and the
    per-turn screenshots). CUA-Lite retries a desktop that fails to start (3
-   attempts). A desktop gets `CAPSHIM_RUN_TIMEOUT` seconds to start (default
-   180) and CUA-Lite waits 30 s longer (`LITE_DOCKER_RUN_TIMEOUT_S`); either can
-   be set in the service's environment. An episode that ends in a terminal env
-   error is reported unscored. Cancelling the run stops every shard; after the
-   run every desktop of the node is stopped (`reap.log`).
+   attempts). A desktop gets `CAPSHIM_RUN_TIMEOUT` seconds to start
+   (default 180) and CUA-Lite waits 30 s longer (`LITE_DOCKER_RUN_TIMEOUT_S`);
+   either can be set in the service's environment. An episode that ends in a
+   terminal env error is reported unscored. Cancelling the run stops every
+   shard; after the run every desktop of the node is stopped (`reap.log`).
 4. **Result.** `osworld_results.json` and `trials.tsv`: every resolved episode
    with its reward, turns and seconds (and error, if any), the mean reward over
    the requested tasks (an unscored task counts 0), the success rate (reward
