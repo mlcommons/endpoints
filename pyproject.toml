@@ -205,6 +205,8 @@ bfcl = [
     # Present transitively via openai, but declared explicitly so the import
     # does not depend on another package keeping it.
     "httpx==0.28.1",
+    # bfcl-eval pins numpy==1.26.4, and pyarrow (datasets) 26+ requires numpy 2.
+    "pyarrow>=24,<26",
 ]
 
 [project.scripts]
