@@ -24,12 +24,15 @@ conflicts = [
 # setuptools is pulled in via pbr/torch; 82.0.1 carries PYSEC-2026-3447 (fixed
 # in 83.0.0) and 83.0.0 carries GHSA-xmj3-9gf7-h52w (fixed in 84.1.0).
 # fsspec (datasets) and multidict (aiohttp) require fixes for CVE-2026-104851
-# and CVE-2026-104874, respectively.
+# and CVE-2026-104874, respectively. httpx2 and httpcore2 (huggingface-hub 2.x)
+# require fixes for PYSEC-2026-3846/3848/3849 and PYSEC-2026-3844.
 constraint-dependencies = [
     "click>=8.3.3",
     "setuptools>=84.1.0",
     "fsspec>=2026.6.0",
     "multidict>=6.9.1",
+    "httpx2>=2.12.0",
+    "httpcore2>=2.10.0",
 ]
 
 [tool.uv.build-backend]
@@ -85,13 +88,14 @@ dependencies = [
     # YAML/CLI from Pydantic Schema
     "cyclopts==4.10.0",
     "rich==14.3.3",
-    # Needed for tokenization and OSL reporting
-    "transformers==5.16.1",
+    # Needed for tokenization and OSL reporting. 5.25.0 fixes CVE-2026-145808
+    # and needs huggingface-hub>=2.4, hence datasets>=5.1.0.
+    "transformers==5.25.0",
     "tiktoken==0.13.0",
     # Required by transformers' apply_chat_template
     "jinja2==3.1.6",
     "numpy>=1.26.4",
-    "datasets==5.0.1",
+    "datasets==5.1.0",
     "Pillow==13.0.0",
     "sentencepiece==0.2.1",
     "protobuf==7.34.1",
