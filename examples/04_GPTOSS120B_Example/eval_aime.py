@@ -23,11 +23,14 @@ from inference_endpoint.evaluation.scoring import PassAt1Scorer
 
 
 def main(args):
-    # Load the dataset
     ds = AIME25.load_from_file(args.dataset_path)
+    if ds.dataframe["question"].duplicated().any():
+        raise ValueError(
+            f"Duplicate questions in AIME25 dataset {args.dataset_path}. "
+            "Regenerate the dataset and rerun the benchmark before scoring."
+        )
     ds.load()
 
-    # Create the scorer
     scorer = PassAt1Scorer(
         AIME25.DATASET_ID,
         ds,
@@ -36,7 +39,6 @@ def main(args):
         ground_truth_column="answer",
     )
 
-    # Score the dataset
     score, n_repeats = scorer.score()
     print(f"Pass@1 Score ({n_repeats} repeats): {score}")
 
