@@ -1,0 +1,537 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Everything the service knows about CUA-Lite: checkout, node runtime, rollout command, results.
+
+A run is one or more processes of CUA-Lite's own entry point, ``scripts/rollout.py``
+(the agent loop, the ``lite.osworld`` env and its OSWorld evaluators, unmodified),
+pointed at the benchmark's server through the ``openai`` backend. The env drives
+its desktops through ``docker``; on this node that name is the shim in
+``runtime/``, which starts each desktop as an ``srun --container-image`` step
+of the service's own Slurm job (pyxis; ``runtime/README.md``).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from . import pins
+from .config import CuaLiteConfig
+from .preflight import sha256_file
+from .process import RunnerError
+
+RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
+ENV_ID = "lite.osworld"
+ENV_DIR = Path("lite/gym/envs/lite/osworld")
+# The env's whole config; CUA-Lite reads LITE_OSWORLD_CONFIG instead when set.
+ENV_CONFIG = ENV_DIR / "configs" / "default.yaml"
+CONFIG_ENV_VAR = "LITE_OSWORLD_CONFIG"
+# The env's eval task catalog, generated in the checkout by its install.sh
+# (``provision``) from the pinned OSWorld fork; CUA-Lite itself refuses a catalog
+# whose sha256 differs from its catalog.lock.json.
+EVAL_CATALOG = ENV_DIR / "data" / "eval.jsonl"
+_POST_ACTION_DELAY = re.compile(r"^(\s*post_action_delay:\s*)(\S+)(.*)$", re.MULTILINE)
+# Environment variables a rollout process must not inherit: provider keys (the
+# env's optional LLM judge would call out with them), env-server routing and
+# proxies (the desktops and the server are on this cluster).
+#: How long the runtime's ``docker`` shim waits for a desktop to start
+#: (``CAPSHIM_RUN_TIMEOUT``), and how much longer CUA-Lite waits for that
+#: ``docker run`` (``LITE_DOCKER_RUN_TIMEOUT_S``). Either can be set in the
+#: service's environment or ``extra_env``.
+SHIM_RUN_TIMEOUT_S = 180
+
+#: The one desktop runtime: pyxis. Each desktop is an ``srun --container-image``
+#: step of the service's Slurm job, on the node's network, so the desktops are
+#: not isolated from each other (runtime/README.md).
+RUNTIME = "pyxis"
+DOCKER_RUN_SLACK_S = 30
+
+_DROP_ENV = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GOOGLE_API_KEY",
+    "VLM_API_KEY",
+    "CUA_LITE_ENV_SERVER_URL",
+    "SGLANG_SERVER_URL",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "http_proxy",
+    "https_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+)
+
+
+#: The label ``docker/build_modified.sh`` stamps on lite.osworld-modified: the
+#: sha256 of ``docker/scripts/``, the service's edits to the image.
+PATCHES_LABEL = "lite.patches.sha256"
+#: The image name CUA-Lite's env asks the docker shim for.
+ENV_IMAGE_TAG = "cua-lite/lite.osworld:latest"
+
+#: The CPU architectures the desktop image is built for (docker/README.md), and
+#: the names ``docker image inspect`` gives them.
+PLATFORMS = {"x86_64": "amd64", "aarch64": "arm64"}
+
+
+def host_platform() -> str:
+    machine = platform.machine()
+    if machine not in PLATFORMS:
+        raise RunnerError(f"no desktop image build for {machine}")
+    return machine
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def verify_checkout(cfg: CuaLiteConfig, pinned_commit: str) -> str:
+    """The checkout's HEAD; refuses another commit, modified tracked files or no venv."""
+    try:
+        head = _git(cfg.cua_lite_dir, "rev-parse", "HEAD")
+        dirty = _git(cfg.cua_lite_dir, "status", "--porcelain", "--untracked-files=no")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RunnerError(f"{cfg.cua_lite_dir} is not a git checkout: {exc}") from exc
+    if head != pinned_commit:
+        raise RunnerError(
+            f"cua-lite checkout is at {head}, the service pins {pinned_commit}"
+        )
+    if dirty:
+        raise RunnerError(f"cua-lite checkout has modified files:\n{dirty}")
+    if not cfg.python.is_file():
+        raise RunnerError(f"{cfg.python} missing: create the checkout's .venv")
+    return head
+
+
+def image_record(cfg: CuaLiteConfig) -> dict[str, Any]:
+    """The image's ``docker image inspect`` record (``--image-json``)."""
+    record = json.loads(cfg.image_json.read_text())
+    return record[0] if isinstance(record, list) else record
+
+
+def verify_image(cfg: CuaLiteConfig, machine: str) -> str:
+    """Refuse an image record for another CPU architecture, or for an image
+    without the service's edits; return the squashfs's sha256 for the run's records."""
+    record = image_record(cfg)
+    if not (record.get("Config", {}).get("Labels") or {}).get(PATCHES_LABEL):
+        raise RunnerError(
+            f"{cfg.image_json} describes an image without the {PATCHES_LABEL} "
+            "label: build lite.osworld-modified (docker/README.md)"
+        )
+    arch = record.get("Architecture")
+    if arch != PLATFORMS[machine]:
+        raise RunnerError(
+            f"{cfg.image_json} describes a {arch} image; this node is {machine} "
+            f"({PLATFORMS[machine]})"
+        )
+    return sha256_file(cfg.image_sqsh)
+
+
+def known_tasks(cfg: CuaLiteConfig) -> dict[str, str | None]:
+    """The pinned eval catalog's task ids, each with its ``exclude_reason`` (None
+    for a scored task). Refuses a missing catalog or one that is not the pin."""
+    path = cfg.cua_lite_dir / EVAL_CATALOG
+    if not path.is_file():
+        raise RunnerError(
+            f"{path} missing: provision the checkout's lite.osworld env once "
+            "(README, 'Node setup')"
+        )
+    digest = sha256_file(path)
+    if digest != pins.EVAL_CATALOG_SHA256:
+        raise RunnerError(
+            f"{path} has sha256 {digest}; the pin is {pins.EVAL_CATALOG_SHA256}"
+        )
+    tasks: dict[str, str | None] = {}
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        others = (row.get("metadata") or {}).get("others") or {}
+        tasks[str(row["task_id"])] = others.get("exclude_reason") or None
+    return tasks
+
+
+def check_evaluators(cfg: CuaLiteConfig) -> str:
+    """The pinned OSWorld evaluator package (``desktop_env``) in the checkout's venv,
+    which grades every episode; without it CUA-Lite would refuse each task. Also
+    ``pyarrow`` (CUA-Lite's ``data`` extra): each shard's task list is a parquet
+    file written with that venv, so without it no episode starts."""
+    proc = subprocess.run(
+        [
+            str(cfg.python),
+            "-c",
+            "import desktop_env, pyarrow, importlib.metadata as m\n"
+            "try:\n print(m.version('osworld'))\n"
+            "except m.PackageNotFoundError:\n print('unknown')",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RunnerError(
+            "the checkout's venv lacks the OSWorld evaluators (desktop_env) or "
+            "pyarrow: install CUA-Lite's gym and data extras and provision the "
+            f"lite.osworld env (README, 'Node setup'): {proc.stderr.strip()[-300:]}"
+        )
+    return proc.stdout.strip()
+
+
+def srun_has_pyxis() -> bool:
+    """Whether this node's ``srun`` has the pyxis plugin (its ``--container-image`` option)."""
+    srun = shutil.which("srun")
+    if srun is None:
+        return False
+    try:
+        out = subprocess.run(
+            [srun, "--help"], capture_output=True, text=True, timeout=60, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "--container-image" in out.stdout + out.stderr
+
+
+def check_runtime(
+    environ: Mapping[str, str] | None = None,
+    has_pyxis: Callable[[], bool] = srun_has_pyxis,
+    has_nsenter: Callable[[], bool] = lambda: shutil.which("nsenter") is not None,
+) -> str:
+    """Check that this node can start desktops, and say why: the runtime's reason.
+
+    The service has to run inside a Slurm job (``SLURM_JOB_ID`` and
+    ``SLURMD_NODENAME`` set), since its desktops are steps of that job, and this
+    node's ``srun`` needs the pyxis plugin, so that a missing plugin stops the
+    service at startup rather than at the first desktop.
+    """
+    env = os.environ if environ is None else environ
+    job = env.get("SLURM_JOB_ID") if env.get("SLURMD_NODENAME") else None
+    if not job:
+        raise RunnerError(
+            "the service starts each desktop as an srun step of its own Slurm "
+            "job: run it inside a job (SLURM_JOB_ID and SLURMD_NODENAME are "
+            "unset here)"
+        )
+    if not has_pyxis():
+        raise RunnerError(
+            "the service needs srun's pyxis plugin, but this node's srun has "
+            "no --container-image option"
+        )
+    if not has_nsenter():
+        raise RunnerError("the service needs nsenter (util-linux) on this node")
+    return (
+        f"Slurm job {job}; desktops share the node's network and are "
+        "not isolated from each other"
+    )
+
+
+def prepare_node(cfg: CuaLiteConfig) -> dict[str, str]:
+    """Set up the node's desktop runtime under ``work_root``, once per service start.
+
+    Recreates the runtime's directories and writes ``base/capshim.json``, the
+    image table the docker shim (``runtime/docker``) answers ``docker run`` and
+    ``docker image inspect`` from. Returns the environment the shim and the
+    desktop agents (``runtime/capagent2.py``) read.
+    """
+    work = cfg.work_root.resolve()
+    base = work / "base"
+    for stale in (base, work / "dtmp"):
+        shutil.rmtree(stale, ignore_errors=True)
+    for d in (
+        base / "ctr",
+        base / "specs",
+        base / "shimstate",
+        work / "dtmp",
+        work / "logs",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    record = image_record(cfg)
+    entry = {
+        "image": "desktop",
+        "id": record.get("Id"),
+        "config": record["Config"],
+        "tags": list(dict.fromkeys([*(record.get("RepoTags") or []), ENV_IMAGE_TAG])),
+        "size": record.get("Size", 0),
+        "architecture": record.get("Architecture"),
+    }
+    conf = base / "capshim.json"
+    conf.write_text(
+        json.dumps(
+            {
+                "images": dict.fromkeys(entry["tags"], entry),
+                "agent_dir": str(RUNTIME_DIR),
+            },
+            indent=1,
+        )
+    )
+    return {
+        "ARMGP_BASE": str(base),
+        "CAPSHIM_CONF": str(conf),
+        "CAP_PYXIS_IMAGE": str(cfg.image_sqsh.resolve()),
+        "CAP_PYXIS_TMP": str(work / "dtmp"),
+        "ARMGP_LOGS": str(work / "logs" / "containers"),
+        "CAP_J": str(work / "logs"),
+    }
+
+
+def reap(runtime_env: dict[str, str]) -> str:
+    """Stop every desktop of this node's runtime (after a run, or a cancel)."""
+    proc = subprocess.run(
+        [
+            "/usr/bin/python3",
+            "-I",
+            str(RUNTIME_DIR / "capreap.py"),
+            runtime_env["ARMGP_BASE"],
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    return (proc.stdout + proc.stderr).strip()
+
+
+# The split of every prompt-data row: "eval", as in CUA-Lite's own
+# data/eval_216.prompt_data.parquet. CUA-Lite injects a per-task seed into
+# the env and the sampling of any other split; an eval row keeps the
+# registered task as it is. Episodes are written under <log root>/eval/.
+PROMPT_SPLIT = "eval"
+# A task's one episode: CUA-Lite writes sample_<i> for i < --group-size, which
+# the service sets to 1; a retry (--max-attempts) rewrites the same directory.
+SAMPLE_DIR = "sample_00"
+
+
+def write_prompt_data(cfg: CuaLiteConfig, task_ids: list[str], path: Path) -> None:
+    """The rollout's ``--prompt-data``: one row per task, ``env_key lite.osworld@<id>``."""
+    rows = [{"env_key": f"{ENV_ID}@{t}", "split": PROMPT_SPLIT} for t in task_ids]
+    subprocess.run(
+        [
+            str(cfg.python),
+            "-c",
+            "import sys, json, pandas as pd;"
+            "pd.DataFrame({'metadata': json.loads(sys.argv[1])}).to_parquet(sys.argv[2])",
+            json.dumps(rows),
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def sampling_kwargs(generation_params: dict[str, Any]) -> dict[str, Any]:
+    """The request's sampling as CUA-Lite ``--sampling-kwargs`` (``max_tokens`` -> ``max_new_tokens``)."""
+    out = {k: v for k, v in generation_params.items() if k != "max_tokens"}
+    if "max_tokens" in generation_params:
+        out["max_new_tokens"] = generation_params["max_tokens"]
+    return out
+
+
+def rollout_command(
+    cfg: CuaLiteConfig,
+    *,
+    model: str,
+    server_url: str,
+    generation_params: dict[str, Any],
+    prompt_data: Path,
+    log_root: Path,
+    concurrency: int,
+    max_turns: int,
+    max_attempts: int,
+) -> list[str]:
+    """One ``scripts/rollout.py`` process over ``prompt_data`` (one attempt per task
+    by default; a desktop that fails to start is retried by ``max_attempts``)."""
+    entry = pins.MODELS.get(model)
+    if entry is None:
+        raise RunnerError(
+            f"no CUA-Lite agent for model {model!r}; known: {sorted(pins.MODELS)}"
+        )
+    return [
+        str(cfg.python),
+        "scripts/rollout.py",
+        "--model-id",
+        entry.model_id,
+        "--served-model-name",
+        model,
+        "--backend",
+        "openai",
+        "--server-url",
+        server_url,
+        "--env-id",
+        ENV_ID,
+        "--prompt-data",
+        str(prompt_data),
+        "--config-path",
+        entry.config_path,
+        "--sampling-kwargs",
+        json.dumps(sampling_kwargs(generation_params)),
+        "--env-kwargs",
+        json.dumps({"max_steps": max_turns}),
+        "--log-root",
+        str(log_root),
+        "--concurrency",
+        str(concurrency),
+        "--group-size",
+        "1",
+        "--max-attempts",
+        str(max_attempts),
+        "--save-video",
+        "false",
+        "--save-gif",
+        "false",
+        "--save-data",
+        "true",
+    ]
+
+
+def write_env_config(cfg: CuaLiteConfig, post_action_delay_s: float, out: Path) -> Path:
+    """The env's default.yaml with ``post_action_delay`` set (everything else as pinned)."""
+    text = (cfg.cua_lite_dir / ENV_CONFIG).read_text()
+    new, n = _POST_ACTION_DELAY.subn(
+        lambda m: f"{m.group(1)}{post_action_delay_s:g}{m.group(3)}", text
+    )
+    if n != 1:
+        raise RunnerError(
+            f"{ENV_CONFIG} has {n} post_action_delay lines (expected 1); "
+            "cannot set the post-action delay"
+        )
+    out.write_text(new)
+    return out
+
+
+def post_action_delay(cfg: CuaLiteConfig, env: dict[str, str]) -> float | None:
+    """The post-action delay the rollouts run with (the config ``env`` selects)."""
+    path = Path(env.get(CONFIG_ENV_VAR) or cfg.cua_lite_dir / ENV_CONFIG)
+    try:
+        match = _POST_ACTION_DELAY.search(path.read_text())
+        return float(match.group(2)) if match else None
+    except (OSError, ValueError):
+        return None
+
+
+def rollout_env(
+    cfg: CuaLiteConfig,
+    runtime_env: dict[str, str],
+    *,
+    api_key: str | None,
+    shim_state: Path,
+    env_config: Path | None = None,
+) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _DROP_ENV}
+    env.update(runtime_env)
+    env.update(
+        PATH=f"{RUNTIME_DIR}:{cfg.python.parent}:{env.get('PATH', '/usr/bin:/bin')}",
+        # The checkout is the package (scripts/rollout.py imports ``lite``); it
+        # need not be installed into its venv.
+        PYTHONPATH=str(cfg.cua_lite_dir),
+        ARMGP_SHIM_STATE=str(shim_state),
+        HF_HOME=str(cfg.hf_home),
+        HF_HUB_OFFLINE="1",
+        TRANSFORMERS_OFFLINE="1",
+        PYTHONUNBUFFERED="1",
+        TOKENIZERS_PARALLELISM="false",
+        OMP_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
+        # The graders need no GPU. easyocr (compare_image_text) defaults to
+        # gpu=True and, seeing the GPUs the model server holds, wraps itself in
+        # DataParallel; its cross-GPU broadcast segfaulted rollout.py.
+        CUDA_VISIBLE_DEVICES="",
+        NO_PROXY="127.0.0.1,localhost",
+        no_proxy="127.0.0.1,localhost",
+    )
+    env.update(cfg.extra_env)
+    if cfg.hf_token:
+        env["HF_TOKEN"] = cfg.hf_token
+    # CUA-Lite waits longer for ``docker run`` than the shim waits for the desktop,
+    # so the shim gives up first: it stops the desktop and says why, and a slow
+    # start is not abandoned while it completes.
+    shim_s = float(env.setdefault("CAPSHIM_RUN_TIMEOUT", str(SHIM_RUN_TIMEOUT_S)))
+    env.setdefault("LITE_DOCKER_RUN_TIMEOUT_S", f"{shim_s + DOCKER_RUN_SLACK_S:g}")
+    if env_config is not None:
+        env[CONFIG_ENV_VAR] = str(env_config)
+    if api_key:
+        env["LITE_OPENAI_API_KEY"] = api_key
+    return env
+
+
+def read_episodes(log_root: Path) -> list[dict[str, Any]]:
+    """Every resolved episode under a rollout's log root (``eval/<id>/sample_00/summary.json``)."""
+    out = []
+    for path in sorted(log_root.glob(f"{PROMPT_SPLIT}/*/{SAMPLE_DIR}/summary.json")):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        reward = data.get("episode_return")
+        # A terminal error (the desktop or the task setup failed; CUA-Lite does
+        # not retry it) leaves a summary with ``error``: no score, not a zero.
+        error = data.get("error")
+        out.append(
+            {
+                "task_id": path.parent.parent.name,
+                "sample": path.parent.name,
+                "reward": None
+                if error is not None
+                else (float(reward) if isinstance(reward, int | float) else None),
+                "error": None if error is None else _last_line(error),
+                "turns": data.get("n_turns"),
+                "terminated": data.get("terminated"),
+                "truncated": data.get("truncated"),
+                # CUA-Lite starts this clock before the episode waits for a
+                # rollout slot, so it includes queueing; the model and action
+                # totals below are the episode's own time.
+                "seconds": data.get("duration_seconds"),
+                "model_seconds": _timing(data, "predict_seconds_total"),
+                "action_seconds": _timing(
+                    data, "act_seconds_total", "observe_seconds_total"
+                ),
+                "timing": data.get("timing"),
+            }
+        )
+    return out
+
+
+def _last_line(error: Any) -> str:
+    """The error's last line (a traceback's exception), or a placeholder if blank."""
+    lines = str(error).strip().splitlines()
+    return lines[-1][:300] if lines else "error without a message"
+
+
+def _timing(summary: dict[str, Any], *keys: str) -> float | None:
+    timing = summary.get("timing")
+    if not isinstance(timing, dict):
+        return None
+    total = 0.0
+    for key in keys:
+        value = timing.get(key)
+        if not isinstance(value, int | float):
+            return None
+        total += value
+    return round(total, 2)
+
+
+def finished_episodes(run_dir: Path) -> int:
+    return sum(
+        1 for _ in run_dir.glob(f"shards/*/{PROMPT_SPLIT}/*/{SAMPLE_DIR}/summary.json")
+    )
