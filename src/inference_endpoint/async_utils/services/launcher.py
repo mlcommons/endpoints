@@ -70,6 +70,7 @@ class ServiceLauncher:
     def __init__(self, zmq_context: ManagedZMQContext) -> None:
         self._zmq_ctx = zmq_context
         self._procs: list[subprocess.Popen] = []
+        self._proc_modules: dict[subprocess.Popen, str] = {}
 
     @property
     def procs(self) -> list[subprocess.Popen]:
@@ -121,6 +122,7 @@ class ServiceLauncher:
                     logger.info("Launching service: %s (id=%d)", svc.module, i)
                     proc = subprocess.Popen(cmd)
                     self._procs.append(proc)
+                    self._proc_modules[proc] = svc.module
             finally:
                 signal.signal(signal.SIGINT, previous_sigint)
 
@@ -128,20 +130,14 @@ class ServiceLauncher:
             logger.info("All %d services ready", len(services))
 
         except Exception as e:
-            # Collect all crashed subprocesses for a complete error message
-            crashed = [
-                (proc.pid, exit_code)
-                for proc in self._procs
-                if (exit_code := proc.poll()) is not None and exit_code != 0
-            ]
+            # Collect all crashed subprocesses before kill_all() terminates healthy peers.
+            crashed = self.crashed_services()
 
             self.kill_all()
             receiver.close()
 
             if crashed:
-                details = ", ".join(
-                    f"pid={pid} exit={exit_code}" for pid, exit_code in crashed
-                )
+                details = ", ".join(crashed)
                 raise RuntimeError(
                     f"{len(crashed)} service(s) crashed during startup: {details}"
                 ) from e
@@ -149,6 +145,20 @@ class ServiceLauncher:
             # If for some reason the reason for the exception is not a crashed subprocess,
             # re-raise the exception.
             raise
+
+    def crashed_services(self) -> list[str]:
+        """Describe each managed service that has exited with a non-zero status.
+
+        Running processes (``poll() is None``) and cleanly exited processes
+        (``exit == 0``) are excluded.
+        """
+        crashed: list[str] = []
+        for proc in self._procs:
+            exit_code = proc.poll()
+            if exit_code is not None and exit_code != 0:
+                module = self._proc_modules.get(proc, "unknown")
+                crashed.append(f"{module} (pid={proc.pid} exit={exit_code})")
+        return crashed
 
     def terminate_all(self, timeout: float = 5.0) -> None:
         """Terminate all managed subprocesses: SIGTERM then escalate to SIGKILL.

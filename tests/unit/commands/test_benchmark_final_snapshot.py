@@ -677,3 +677,78 @@ class TestServiceExitBound:
         monkeypatch.setattr(f"{_PIPE}._load_final_snapshot_from_disk", lambda p: None)
         await pipe.drain_and_build_report()
         pipe._launcher.wait_for_exit.assert_called_once_with(None)
+
+
+@pytest.mark.unit
+class TestDrainCrashedServices:
+    """``drain_and_build_report`` records non-zero service exits from the launcher."""
+
+    @pytest.mark.asyncio
+    async def test_records_crashed_services_and_logs_error(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        pipe = _make_pipe(tmp_path)
+        pipe.publisher = MagicMock(buffered_count=0, pending_count=0)
+        pipe._launcher = MagicMock()
+        pipe._launcher.crashed_services.return_value = [
+            "inference_endpoint.async_utils.services.event_logger (pid=42 exit=-9)"
+        ]
+        pipe.subscriber = MagicMock(latest=None)
+        monkeypatch.setattr(f"{_PIPE}._load_final_snapshot_from_disk", lambda p: None)
+
+        with caplog.at_level(logging.WARNING, logger=_PIPE):
+            await pipe.drain_and_build_report()
+
+        assert pipe.crashed_services == [
+            "inference_endpoint.async_utils.services.event_logger (pid=42 exit=-9)"
+        ]
+        assert any(
+            r.levelno == logging.ERROR
+            and "exited abnormally" in r.getMessage()
+            and "event_logger (pid=42 exit=-9)" in r.getMessage()
+            for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_records_empty_when_all_services_exited_cleanly(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        pipe = _make_pipe(tmp_path)
+        pipe.publisher = MagicMock(buffered_count=0, pending_count=0)
+        pipe._launcher = MagicMock()
+        pipe._launcher.crashed_services.return_value = []
+        pipe.subscriber = MagicMock(latest=None)
+        monkeypatch.setattr(f"{_PIPE}._load_final_snapshot_from_disk", lambda p: None)
+
+        with caplog.at_level(logging.WARNING, logger=_PIPE):
+            await pipe.drain_and_build_report()
+
+        assert pipe.crashed_services == []
+        assert not any("exited abnormally" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_logs_warning_rather_than_error_during_abort(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        pipe = _make_pipe(tmp_path)
+        pipe.publisher = MagicMock(buffered_count=0, pending_count=0)
+        pipe._launcher = MagicMock()
+        pipe._launcher.crashed_services.return_value = [
+            "inference_endpoint.async_utils.services.metrics_aggregator (pid=99 exit=-9)"
+        ]
+        pipe.subscriber = MagicMock(latest=None)
+        monkeypatch.setattr(f"{_PIPE}._load_final_snapshot_from_disk", lambda p: None)
+        abort_event = asyncio.Event()
+        abort_event.set()
+
+        with caplog.at_level(logging.WARNING, logger=_PIPE):
+            await pipe.drain_and_build_report(abort_event=abort_event)
+
+        assert pipe.crashed_services == [
+            "inference_endpoint.async_utils.services.metrics_aggregator (pid=99 exit=-9)"
+        ]
+        assert any(
+            r.levelno == logging.WARNING and "during abort" in r.getMessage()
+            for r in caplog.records
+        )
+        assert not any("exited abnormally" in r.getMessage() for r in caplog.records)

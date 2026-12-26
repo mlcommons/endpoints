@@ -198,6 +198,11 @@ def _run_phases(
         # generic phase failure.
         if report.state == "interrupted":
             raise KeyboardInterrupt(f"Audit phase '{spec.label}' interrupted")
+        if bench.crashed_services:
+            raise ExecutionError(
+                f"Audit phase '{spec.label}' had crashed service(s): "
+                f"{', '.join(bench.crashed_services)}"
+            )
         # Compliance must never certify a result built from partial metrics.
         if not report.complete:
             raise ExecutionError(

@@ -27,6 +27,7 @@ import importlib.util
 import logging
 import os
 import signal
+import sys
 from pathlib import Path
 
 from inference_endpoint.async_utils.loop_manager import LoopManager
@@ -65,6 +66,10 @@ class EventLoggerService(ZmqMessageSubscriber[EventRecord]):
     writers and stops the event loop.
     """
 
+    _shutdown_received: bool = False
+    _log_complete: bool = False
+    _write_failed: bool = False
+
     def __init__(
         self,
         log_dir: Path,
@@ -76,6 +81,8 @@ class EventLoggerService(ZmqMessageSubscriber[EventRecord]):
     ):
         super().__init__(EventRecordCodec(), *args, **kwargs)
         self._shutdown_received = False
+        self._log_complete = False
+        self._write_failed = False
         self._shutdown_event = shutdown_event
 
         if not log_dir.exists():
@@ -93,46 +100,105 @@ class EventLoggerService(ZmqMessageSubscriber[EventRecord]):
                 writer_class(log_dir / "events", flush_interval=flush_interval)
             )
 
+    @property
+    def log_complete(self) -> bool:
+        """True iff SessionEventType.ENDED was written and writers flushed cleanly."""
+        return self._log_complete
+
     def _write_record_to_writers(self, record: EventRecord) -> None:
         """Write a single record to all writers (uses write for flush-on-interval)."""
+        first_error: Exception | None = None
         for writer in self.writers:
-            writer.write(record)
+            try:
+                writer.write(record)
+            except Exception as exc:  # noqa: BLE001 — attempt remaining writers
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def _close_writers(self) -> None:
+        """Flush and close every writer, clearing ``self.writers`` even on error."""
+        first_error: Exception | None = None
+        try:
+            for writer in self.writers:
+                try:
+                    writer.flush()
+                except Exception as exc:  # noqa: BLE001 — close remaining writers too
+                    if first_error is None:
+                        first_error = exc
+                try:
+                    writer.close()
+                except Exception as exc:  # noqa: BLE001 — close remaining writers too
+                    if first_error is None:
+                        first_error = exc
+        finally:
+            self.writers.clear()
+        if first_error is not None:
+            raise first_error
 
     def _close_writers_and_stop(self) -> None:
-        """Flush and close all writers, clear the list, then request loop stop."""
-        for writer in self.writers:
-            writer.flush()
-            writer.close()
-        self.writers.clear()
+        """Flush and close all writers, then schedule subscriber shutdown.
+
+        Every writer is attempted even if an earlier flush or close raises, so
+        no writer leaks and shutdown_event is always unblocked.
+        """
+        close_failed = False
+        try:
+            self._close_writers()
+        except Exception:  # noqa: BLE001 — must still unblock shutdown_event on I/O error
+            close_failed = True
+            self._write_failed = True
+            logger.exception("event logger: writer flush/close failed on session.ended")
+        self._log_complete = not self._write_failed and not close_failed
         if self.loop is not None:
             self.loop.call_soon(self._request_stop)
+        else:
+            self._request_stop()
 
     async def process(self, records: list[EventRecord]) -> None:
         saw_shutdown = False
+        write_error: Exception | None = None
         for record in records:
             if self._shutdown_received:
                 continue
             if record.event_type == SessionEventType.ENDED:
                 self._shutdown_received = True
                 saw_shutdown = True
-            self._write_record_to_writers(record)
+            try:
+                self._write_record_to_writers(record)
+            except Exception as exc:  # noqa: BLE001 — record failure and still handle ENDED
+                first_failure = not self._write_failed
+                self._write_failed = True
+                self._log_complete = False
+                if write_error is None:
+                    write_error = exc
+                if saw_shutdown or first_failure:
+                    logger.exception("event logger: write failed")
+                if saw_shutdown:
+                    break
         if saw_shutdown:
             self._close_writers_and_stop()
+        elif write_error is not None:
+            raise write_error
 
     def _request_stop(self) -> None:
         """Close this subscriber and signal shutdown (or stop the loop if no shutdown_event)."""
-        self.close()
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001 — teardown must still unblock shutdown_event
+            logger.exception("event logger: writer close failed during shutdown")
+            self._log_complete = False
         if self._shutdown_event is not None:
             self._shutdown_event.set()
         elif self.loop is not None and self.loop.is_running():
             self.loop.stop()
 
     def close(self) -> None:
-        for writer in self.writers:
-            writer.flush()
-            writer.close()
-        self.writers.clear()
-        super().close()
+        try:
+            self._close_writers()
+        finally:
+            super().close()
 
 
 def _install_signal_handlers(
@@ -149,7 +215,7 @@ def _install_signal_handlers(
     )
 
 
-async def main() -> None:
+async def main() -> int:
     parser = argparse.ArgumentParser(description="Event logger service")
     parser.add_argument("--log-dir", type=Path, required=True, help="Log directory")
     parser.add_argument(
@@ -208,12 +274,28 @@ async def main() -> None:
         _install_signal_handlers(loop, service)
 
         service.start()
+        try:
+            if args.readiness_path:
+                await send_ready_signal(zmq_ctx, args.readiness_path, args.readiness_id)
 
-        if args.readiness_path:
-            await send_ready_signal(zmq_ctx, args.readiness_path, args.readiness_id)
+            await shutdown_event.wait()
+        finally:
+            service.close()
 
-        await shutdown_event.wait()
+    if not service.log_complete:
+        logger.error(
+            "event logger exiting without a complete log "
+            "(session.ended not reached or a write failed)"
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    LoopManager().default_loop.run_until_complete(main())
+    try:
+        sys.exit(LoopManager().default_loop.run_until_complete(main()))
+    except SystemExit:
+        raise
+    except Exception as e:
+        logger.exception("event logger subprocess crashed (%s)", type(e).__name__)
+        raise

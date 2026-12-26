@@ -52,6 +52,7 @@ from transformers.utils import logging as transformers_logging
 from inference_endpoint.async_utils.loop_manager import LoopManager
 from inference_endpoint.commands.benchmark.accuracy import (
     AccuracyConfiguration,
+    clear_accuracy_results,
     effective_external_sample_count,
     score_accuracy,
     write_accuracy_results,
@@ -181,6 +182,8 @@ class BenchmarkResult:
     # Endpoint response idle timeout message when the endpoint stalled; the run still drains
     # and finalizes its artifacts, then run_benchmark fails with this message.
     stall_error: str | None = None
+    # Descriptions of service subprocesses that exited with a non-zero status.
+    crashed_services: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -998,6 +1001,10 @@ async def _run_benchmark_async(
         tmpfs_dir.mkdir(parents=True, exist_ok=True)
         event_log_dir.mkdir(parents=True, exist_ok=True)
         metrics_output_dir.mkdir(parents=True, exist_ok=True)
+        if ctx.eval_configs:
+            # Remove any prior run's accuracy artifact before launching services
+            # so a crash or abort before finalization cannot leave stale scores.
+            clear_accuracy_results(ctx.report_dir)
         # Pre-derive profile URLs (before the run so a bad config — engine set but
         # no endpoints — fails here yet still triggers the tmpfs/pbar cleanup below).
         profiler = ProfileController(
@@ -1124,8 +1131,15 @@ async def _run_benchmark_async(
                             ),
                         )
                         if report is None:
+                            detail = (
+                                "; service(s) crashed: "
+                                + ", ".join(pipe.crashed_services)
+                                if pipe.crashed_services
+                                else ""
+                            )
                             raise ExecutionError(
-                                "Benchmark completed without a usable metrics report"
+                                "Benchmark completed without a usable metrics "
+                                f"report{detail}"
                             )
                     except Exception as e:  # noqa: BLE001
                         # Surface drain/report failures on a clean run. Once the
@@ -1157,7 +1171,15 @@ async def _run_benchmark_async(
                     except Exception as e:  # noqa: BLE001 — best-effort; idempotent
                         logger.warning(f"Client cleanup error: {e}")
     except BaseException as e:
-        # Abnormal unwind: preserve the event log before re-raising.
+        # Abnormal unwind: preserve the event log and clear any stale accuracy
+        # artifact before re-raising.
+        try:
+            clear_accuracy_results(ctx.report_dir)
+        except ExecutionError as clear_err:
+            logger.warning(
+                "Failed to clear stale accuracy results during abort: %s",
+                clear_err,
+            )
         if tmpfs_dir.exists():
             try:
                 _salvage_tmpfs(ctx.report_dir, tmpfs_dir)
@@ -1188,6 +1210,7 @@ async def _run_benchmark_async(
         run_timed_out=watchdog.fired,
         user_interrupted=sigint.interrupted,
         stall_error=stall_error,
+        crashed_services=list(pipe.crashed_services),
     )
 
 
@@ -1356,6 +1379,12 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
     try:
         if aborted:
             logger.warning("Run aborted — skipping accuracy scoring on partial data")
+        elif bench.crashed_services:
+            logger.warning(
+                "Service(s) crashed (%s) — skipping accuracy scoring and "
+                "full-run OSL on potentially incomplete event log",
+                ", ".join(bench.crashed_services),
+            )
         else:
             full_run_osl = full_run_osl_for_report(
                 ctx.report_dir,
@@ -1369,6 +1398,10 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
                 report, complete=False, state="interrupted"
             )
             bench.report = report
+        try:
+            clear_accuracy_results(ctx.report_dir)
+        except ExecutionError as e:
+            logger.warning("Failed to clear stale accuracy results on interrupt: %s", e)
         raise
     finally:
         # Attach the per-dataset accuracy list so result_summary.json, the
@@ -1398,9 +1431,12 @@ def finalize_benchmark(ctx: BenchmarkContext, bench: BenchmarkResult) -> None:
 
     # Emit the accuracy results as a focused artifact under accuracy/. Written
     # after the report artifacts so a write failure here can't discard them.
-    write_accuracy_results(
-        ctx.report_dir, accuracy_scores, token_count_source=ctx.token_count_source
-    )
+    if accuracy_scores:
+        write_accuracy_results(
+            ctx.report_dir, accuracy_scores, token_count_source=ctx.token_count_source
+        )
+    elif aborted or bench.crashed_services or ctx.eval_configs:
+        clear_accuracy_results(ctx.report_dir)
 
 
 def run_benchmark(
@@ -1450,6 +1486,11 @@ def run_benchmark(
             if bench.stall_error is not None:
                 raise ExecutionError(
                     f"{bench.stall_error}; run aborted and report marked INTERRUPTED"
+                )
+            if bench.crashed_services:
+                raise ExecutionError(
+                    "Event log or metrics may be incomplete; service(s) crashed: "
+                    + ", ".join(bench.crashed_services)
                 )
             if bench.report is None:
                 raise ExecutionError("Benchmark produced no usable metrics report")

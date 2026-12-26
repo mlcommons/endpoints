@@ -32,6 +32,7 @@ import cyclopts
 import inference_endpoint.commands.benchmark.execute as execute_mod
 import pandas as pd
 import pytest
+from inference_endpoint.commands.benchmark.accuracy import clear_accuracy_results
 from inference_endpoint.commands.benchmark.cli import (
     _run,
     benchmark_app,
@@ -2143,6 +2144,165 @@ class TestAggregatorArgs:
 
     @pytest.mark.unit
     @pytest.mark.asyncio
+    async def test_no_report_with_crashed_service_names_crashed_service(self, tmp_path):
+        """When draining returns no report after a service crash, name the service
+        and clear any stale accuracy artifact from a prior run in report_dir."""
+        config = OfflineConfig(**_OFFLINE_KWARGS, settings=OfflineSettings())
+        ctx = self._make_ctx(config, tmp_path)
+        stale_acc = tmp_path / "accuracy" / "accuracy_results.json"
+        stale_acc.parent.mkdir(parents=True)
+        stale_acc.write_text('{"accuracy_scores":[{"score":1.0,"complete":true}]}')
+
+        async def _launch_ok(service_configs, *, timeout):
+            return None
+
+        async def _drain_no_report(pipe_self, **kwargs):
+            pipe_self.publisher = None
+            pipe_self.crashed_services = [
+                "inference_endpoint.async_utils.services.metrics_aggregator "
+                "(pid=55 exit=-9)"
+            ]
+            return None
+
+        mock_zmq = MagicMock()
+        mock_zmq.socket_dir = str(tmp_path / "sockets")
+        mock_client = MagicMock()
+        mock_client.shutdown_async = AsyncMock()
+        mock_session = MagicMock()
+        mock_session.run = AsyncMock(return_value=MagicMock())
+        mock_session.stop_requested = False
+
+        loop = asyncio.get_event_loop()
+        with (
+            patch(
+                "inference_endpoint.commands.benchmark.pipeline.ManagedZMQContext"
+            ) as MockZMQ,
+            patch(
+                "inference_endpoint.commands.benchmark.pipeline.EventPublisherService"
+            ) as MockPub,
+            patch(
+                "inference_endpoint.commands.benchmark.pipeline.MetricsSnapshotSubscriber"
+            ) as MockSub,
+            patch(
+                "inference_endpoint.commands.benchmark.pipeline.ServiceLauncher"
+            ) as MockLauncher,
+            patch("inference_endpoint.commands.benchmark.execute.tqdm"),
+            patch(
+                "inference_endpoint.commands.benchmark.execute._create_issuer",
+                new=AsyncMock(return_value=(MagicMock(), mock_client)),
+            ),
+            patch(
+                "inference_endpoint.commands.benchmark.execute._build_agentic_strategy",
+                return_value=None,
+            ),
+            patch(
+                "inference_endpoint.commands.benchmark.execute.BenchmarkSession",
+                return_value=mock_session,
+            ),
+            patch(
+                "inference_endpoint.commands.benchmark.execute._build_phases",
+                return_value=[],
+            ),
+            patch(
+                "inference_endpoint.commands.benchmark.pipeline."
+                "MetricsPipeline.drain_and_build_report",
+                new=_drain_no_report,
+            ),
+        ):
+            MockZMQ.scoped.return_value.__enter__ = MagicMock(return_value=mock_zmq)
+            MockZMQ.scoped.return_value.__exit__ = MagicMock(return_value=False)
+            MockPub.return_value.socket_name = "test_pub"
+            MockSub.return_value.start = MagicMock()
+            MockLauncher.return_value.launch = _launch_ok
+
+            with pytest.raises(
+                ExecutionError,
+                match=(
+                    r"without a usable metrics report; service\(s\) crashed: "
+                    r".*metrics_aggregator \(pid=55 exit=-9\)"
+                ),
+            ):
+                await _run_benchmark_async(ctx, loop, sigint=SigintGovernor())
+
+        assert not stale_acc.exists()
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_crashed_services_propagated_to_benchmark_result(self, tmp_path):
+        """Non-zero service exits from drain_and_build_report propagate to BenchmarkResult."""
+        config = OfflineConfig(**_OFFLINE_KWARGS, settings=OfflineSettings())
+        ctx = self._make_ctx(config, tmp_path)
+        crashed = [
+            "inference_endpoint.async_utils.services.event_logger (pid=77 exit=-9)"
+        ]
+        report = MagicMock()
+
+        async def _launch_ok(service_configs, *, timeout):
+            return None
+
+        async def _drain_with_crash(pipe_self, **kwargs):
+            pipe_self.publisher = None
+            pipe_self.crashed_services = list(crashed)
+            return report
+
+        mock_zmq = MagicMock()
+        mock_zmq.socket_dir = str(tmp_path / "sockets")
+        mock_client = MagicMock()
+        mock_client.shutdown_async = AsyncMock()
+        mock_session = MagicMock()
+        mock_session.run = AsyncMock(return_value=MagicMock())
+        mock_session.stop_requested = False
+
+        loop = asyncio.get_event_loop()
+        with (
+            patch(
+                "inference_endpoint.commands.benchmark.pipeline.ManagedZMQContext"
+            ) as MockZMQ,
+            patch(
+                "inference_endpoint.commands.benchmark.pipeline.EventPublisherService"
+            ) as MockPub,
+            patch(
+                "inference_endpoint.commands.benchmark.pipeline.MetricsSnapshotSubscriber"
+            ) as MockSub,
+            patch(
+                "inference_endpoint.commands.benchmark.pipeline.ServiceLauncher"
+            ) as MockLauncher,
+            patch("inference_endpoint.commands.benchmark.execute.tqdm"),
+            patch(
+                "inference_endpoint.commands.benchmark.execute._create_issuer",
+                new=AsyncMock(return_value=(MagicMock(), mock_client)),
+            ),
+            patch(
+                "inference_endpoint.commands.benchmark.execute._build_agentic_strategy",
+                return_value=None,
+            ),
+            patch(
+                "inference_endpoint.commands.benchmark.execute.BenchmarkSession",
+                return_value=mock_session,
+            ),
+            patch(
+                "inference_endpoint.commands.benchmark.execute._build_phases",
+                return_value=[],
+            ),
+            patch(
+                "inference_endpoint.commands.benchmark.pipeline."
+                "MetricsPipeline.drain_and_build_report",
+                new=_drain_with_crash,
+            ),
+        ):
+            MockZMQ.scoped.return_value.__enter__ = MagicMock(return_value=mock_zmq)
+            MockZMQ.scoped.return_value.__exit__ = MagicMock(return_value=False)
+            MockPub.return_value.socket_name = "test_pub"
+            MockSub.return_value.start = MagicMock()
+            MockLauncher.return_value.launch = _launch_ok
+
+            bench = await _run_benchmark_async(ctx, loop, sigint=SigintGovernor())
+
+        assert bench.report is report
+        assert bench.crashed_services == crashed
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
     async def test_endpoint_response_idle_timeout_error_drains_and_returns_partial_result(
         self, tmp_path
     ):
@@ -3077,6 +3237,117 @@ class TestFinalizeBenchmark:
         assert summary["state"] == "interrupted"
 
     @pytest.mark.unit
+    def test_crashed_services_skips_accuracy_and_full_run_osl_while_writing_perf_report(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """A crashed service must skip accuracy scoring and full-run OSL so
+        partial events.jsonl data never produces a bogus accuracy score, while
+        still writing performance/result_summary.json and salvaging events.jsonl."""
+        config = OfflineConfig(**_OFFLINE_KWARGS)
+        dataset = _make_loaded_dataset()
+        ctx = _make_benchmark_context(
+            config=config,
+            report_dir=tmp_path,
+            test_mode=TestMode.BOTH,
+            dataloader=dataset,
+            eval_configs=[
+                AccuracyConfiguration(
+                    scorer=_OrdinaryAccuracyScorer,
+                    extractor=None,
+                    dataset_name="accuracy",
+                    dataset=dataset,
+                    report_dir=tmp_path,
+                    ground_truth_column=None,
+                    num_repeats=1,
+                    dataset_type=DatasetType.ACCURACY,
+                )
+            ],
+        )
+        bench = _make_benchmark_result(tmp_path)
+        bench.report = self._make_report(state="complete")
+        bench.crashed_services = [
+            "inference_endpoint.async_utils.services.event_logger (pid=123 exit=-9)"
+        ]
+        events_dir = bench.tmpfs_dir / "events"
+        events_dir.mkdir(parents=True)
+        (events_dir / "events.jsonl").write_text('{"event_type":"sample.issued"}\n')
+        stale_acc = tmp_path / "accuracy" / "accuracy_results.json"
+        stale_acc.parent.mkdir(parents=True)
+        stale_acc.write_text('{"accuracy_scores":[{"score":1.0,"complete":true}]}')
+
+        score_accuracy = MagicMock()
+        full_run_osl = MagicMock()
+        monkeypatch.setattr(execute_mod, "score_accuracy", score_accuracy)
+        monkeypatch.setattr(execute_mod, "full_run_osl_for_report", full_run_osl)
+
+        with caplog.at_level(logging.WARNING, logger=execute_mod.__name__):
+            finalize_benchmark(ctx, bench)
+
+        score_accuracy.assert_not_called()
+        full_run_osl.assert_not_called()
+        assert not stale_acc.exists()
+        assert (tmp_path / "events.jsonl").exists()
+        summary = json.loads(
+            (tmp_path / "performance" / "result_summary.json").read_text()
+        )
+        assert summary["output_sequence_lengths_full_run"] is None
+        assert "event_logger (pid=123 exit=-9)" in caplog.text
+
+    @pytest.mark.unit
+    def test_aborted_run_clears_stale_accuracy_results(self, tmp_path):
+        """An aborted run into a reused report_dir must remove stale accuracy results."""
+        config = OfflineConfig(**_OFFLINE_KWARGS)
+        ctx = _make_benchmark_context(config=config, report_dir=tmp_path)
+        bench = _make_benchmark_result(tmp_path)
+        bench.report = self._make_report(state="complete")
+        bench.run_timed_out = True
+        stale_acc = tmp_path / "accuracy" / "accuracy_results.json"
+        stale_acc.parent.mkdir(parents=True)
+        stale_acc.write_text('{"accuracy_scores":[{"score":1.0,"complete":true}]}')
+
+        finalize_benchmark(ctx, bench)
+
+        assert not stale_acc.exists()
+
+    @pytest.mark.unit
+    def test_sigint_during_scoring_clears_stale_accuracy_results(
+        self, tmp_path, monkeypatch
+    ):
+        """Ctrl-C mid-scoring into a reused report_dir must clear stale accuracy results."""
+        config = OfflineConfig(**_OFFLINE_KWARGS)
+        ctx = _make_benchmark_context(config=config, report_dir=tmp_path)
+        bench = _make_benchmark_result(tmp_path)
+        bench.report = self._make_report(state="complete")
+        stale_acc = tmp_path / "accuracy" / "accuracy_results.json"
+        stale_acc.parent.mkdir(parents=True)
+        stale_acc.write_text('{"accuracy_scores":[{"score":1.0,"complete":true}]}')
+        monkeypatch.setattr(
+            execute_mod,
+            "score_accuracy",
+            MagicMock(side_effect=KeyboardInterrupt),
+        )
+
+        with pytest.raises(KeyboardInterrupt):
+            finalize_benchmark(ctx, bench)
+
+        assert not stale_acc.exists()
+
+    @pytest.mark.unit
+    def test_clear_accuracy_results_raises_execution_error_on_oserror(
+        self, tmp_path, monkeypatch
+    ):
+        stale_acc = tmp_path / "accuracy" / "accuracy_results.json"
+        stale_acc.parent.mkdir(parents=True)
+        stale_acc.write_text("{}")
+
+        def _deny(self):
+            raise PermissionError("read-only")
+
+        monkeypatch.setattr(Path, "unlink", _deny)
+        with pytest.raises(ExecutionError, match="Failed to remove stale accuracy"):
+            clear_accuracy_results(tmp_path)
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("source", list(TokenCountSource))
     def test_full_run_osl_gets_the_effective_token_basis(
         self, tmp_path, monkeypatch, source
@@ -3237,6 +3508,73 @@ class TestRunBenchmarkFailurePrecedence:
             token_count_source=TokenCountSource.SERVER, client_token_tasks_pending=4
         )
         assert self._run(tmp_path, monkeypatch, report=report) == tmp_path
+
+    @pytest.mark.unit
+    def test_crashed_services_raises_execution_error_after_finalize(
+        self, tmp_path, monkeypatch
+    ):
+        config = OfflineConfig(**_OFFLINE_KWARGS)
+        ctx = _make_benchmark_context(config, tmp_path)
+        bench = _make_benchmark_result(tmp_path)
+        bench.report = make_report()
+        bench.crashed_services = [
+            "inference_endpoint.async_utils.services.event_logger (pid=88 exit=-9)"
+        ]
+        finalize = MagicMock()
+
+        monkeypatch.setattr(execute_mod, "setup_benchmark", MagicMock(return_value=ctx))
+        monkeypatch.setattr(
+            execute_mod, "run_benchmark_async", MagicMock(return_value=bench)
+        )
+        monkeypatch.setattr(execute_mod, "finalize_benchmark", finalize)
+
+        with pytest.raises(
+            ExecutionError,
+            match=r"service\(s\) crashed: .*event_logger \(pid=88 exit=-9\)",
+        ):
+            execute_mod.run_benchmark(config, TestMode.BOTH)
+
+        finalize.assert_called_once_with(ctx, bench)
+
+    @pytest.mark.unit
+    def test_crashed_services_outranks_incomplete_report(self, tmp_path, monkeypatch):
+        with pytest.raises(
+            ExecutionError,
+            match=r"service\(s\) crashed: .*metrics_aggregator \(pid=91 exit=-9\)",
+        ):
+            self._run(
+                tmp_path,
+                monkeypatch,
+                report=make_report(**_M),
+                crashed_services=[
+                    "inference_endpoint.async_utils.services.metrics_aggregator "
+                    "(pid=91 exit=-9)"
+                ],
+            )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("over", "exc_type", "match"),
+        [
+            ({"user_interrupted": True}, KeyboardInterrupt, None),
+            ({"run_timed_out": True}, ExecutionError, "Run timeout"),
+            ({"stall_error": "endpoint stalled"}, ExecutionError, "endpoint stalled"),
+        ],
+    )
+    def test_abort_reasons_outrank_crashed_services(
+        self, tmp_path, monkeypatch, over, exc_type, match
+    ):
+        crashed = [
+            "inference_endpoint.async_utils.services.event_logger (pid=88 exit=-9)"
+        ]
+        with pytest.raises(exc_type, match=match):
+            self._run(
+                tmp_path,
+                monkeypatch,
+                report=make_report(),
+                crashed_services=crashed,
+                **over,
+            )
 
 
 class TestScorerMethodSync:
