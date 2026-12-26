@@ -425,6 +425,8 @@ def _patch_phase(monkeypatch, *, num_samples, bench):
     # Nonexistent path: tmpfs cleanup is a no-op here (tested separately).
     if isinstance(bench.tmpfs_dir, MagicMock):
         bench.tmpfs_dir = Path("/nonexistent-tmpfs-path-for-tests")
+    if isinstance(bench.crashed_services, MagicMock):
+        bench.crashed_services = []
     monkeypatch.setattr(
         "inference_endpoint.commands.audit.setup_benchmark",
         lambda *a, **k: ctx,
@@ -497,6 +499,47 @@ class TestRunAuditGuards:
             ExecutionError,
             match=r"did not complete cleanly \(Metrics tokenization did not finish\)",
         ):
+            run_audit(config, tmp_path)
+
+    @pytest.mark.unit
+    def test_refuses_result_on_crashed_service(self, tmp_path, monkeypatch):
+        """A phase whose service subprocess crashed must abort with
+        ExecutionError even when the perf report itself looks complete."""
+        config = self._audit_config()
+        complete_report = MagicMock()
+        complete_report.complete = True
+        complete_report.state = "complete"
+        bench = MagicMock()
+        bench.run_timed_out = False
+        bench.crashed_services = [
+            "inference_endpoint.async_utils.services.event_logger (pid=77 exit=-9)"
+        ]
+        bench.report = complete_report
+        self._patch_phase(monkeypatch, num_samples=100, bench=bench)
+
+        with pytest.raises(
+            ExecutionError,
+            match=r"had crashed service\(s\): .*event_logger \(pid=77 exit=-9\)",
+        ):
+            run_audit(config, tmp_path)
+
+    @pytest.mark.unit
+    def test_interrupted_phase_outranks_crashed_service(self, tmp_path, monkeypatch):
+        """Ctrl-C during an audit phase keeps KeyboardInterrupt even if teardown
+        subsequently killed a service subprocess."""
+        config = self._audit_config()
+        interrupted = MagicMock()
+        interrupted.state = "interrupted"
+        interrupted.complete = False
+        bench = MagicMock()
+        bench.run_timed_out = False
+        bench.crashed_services = [
+            "inference_endpoint.async_utils.services.event_logger (pid=77 exit=-9)"
+        ]
+        bench.report = interrupted
+        self._patch_phase(monkeypatch, num_samples=100, bench=bench)
+
+        with pytest.raises(KeyboardInterrupt):
             run_audit(config, tmp_path)
 
     @staticmethod
@@ -733,6 +776,7 @@ class TestRunAuditSpecTestMode:
         )
         bench = MagicMock()
         bench.run_timed_out = False
+        bench.crashed_services = []
         bench.report = None  # abort right after setup, before finalize matters
         bench.tmpfs_dir = Path("/nonexistent-tmpfs-path-for-tests")
         monkeypatch.setattr(

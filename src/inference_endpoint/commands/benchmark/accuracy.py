@@ -571,3 +571,22 @@ def write_accuracy_results(
             f"Failed to write accuracy results to {accuracy_results_path}: {e}"
         ) from e
     logger.info(f"Saved: {accuracy_results_path}")
+
+
+def clear_accuracy_results(report_dir: Path) -> None:
+    """Remove any stale ``accuracy/accuracy_results.json`` from ``report_dir``.
+
+    Raises:
+        ExecutionError: If an existing file cannot be removed, so a failed or
+            re-run benchmark never silently exposes a prior run's accuracy file.
+    """
+    accuracy_results_path = report_dir / "accuracy" / "accuracy_results.json"
+    try:
+        accuracy_results_path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise ExecutionError(
+            f"Failed to remove stale accuracy results at {accuracy_results_path}: {e}"
+        ) from e
+    logger.info("Removed stale accuracy results: %s", accuracy_results_path)

@@ -344,6 +344,7 @@ class MetricsPipeline:
         self._launcher: ServiceLauncher | None = None
         self.publisher: EventPublisherService | None = None
         self.subscriber: MetricsSnapshotSubscriber | None = None
+        self.crashed_services: list[str] = []
 
     async def __aenter__(self) -> MetricsPipeline:
         await self.start()
@@ -500,6 +501,19 @@ class MetricsPipeline:
                 abort_wait.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await abort_wait
+
+        self.crashed_services = list(self._launcher.crashed_services())
+        if self.crashed_services:
+            if abort_event is not None and abort_event.is_set():
+                logger.warning(
+                    "Service subprocess(es) exited non-zero during abort: %s",
+                    ", ".join(self.crashed_services),
+                )
+            else:
+                logger.error(
+                    "Service subprocess(es) exited abnormally: %s",
+                    ", ".join(self.crashed_services),
+                )
 
         snap_dict = _load_final_snapshot_from_disk(
             self._metrics_output_dir / "final_snapshot.json"

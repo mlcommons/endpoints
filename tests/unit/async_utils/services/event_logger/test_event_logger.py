@@ -22,13 +22,17 @@ writer orchestration without ZMQ transport by calling process() directly
 
 import asyncio
 import signal
-from unittest.mock import MagicMock
+import sys
+from unittest.mock import MagicMock, patch
 
 import msgspec
 import pytest
 from inference_endpoint.async_utils.services.event_logger.__main__ import (
     EventLoggerService,
     _install_signal_handlers,
+)
+from inference_endpoint.async_utils.services.event_logger.__main__ import (
+    main as event_logger_main,
 )
 from inference_endpoint.async_utils.services.event_logger.file_writer import JSONLWriter
 from inference_endpoint.async_utils.services.event_logger.sql_writer import (
@@ -86,6 +90,8 @@ class StubEventLoggerService(EventLoggerService):
         # Intentionally skip super().__init__() to avoid ZMQ socket creation.
         # All required attributes are set manually below.
         self._shutdown_received = False
+        self._log_complete = False
+        self._write_failed = False
         self._shutdown_event = shutdown_event
         self.writers: list[RecordWriter] = writers
         self.loop = None  # type: ignore[assignment]
@@ -243,11 +249,234 @@ class TestShutdownBehavior:
 
         handlers[signal.SIGINT]()
         assert not shutdown_event.is_set()
+        assert not service.log_complete
         assert all(not writer.closed for writer in writers)
 
         handlers[signal.SIGTERM]()
         assert shutdown_event.is_set()
+        assert not service.log_complete
         assert all(writer.closed for writer in writers)
+
+    @pytest.mark.asyncio
+    async def test_log_complete_true_after_ended_and_survives_late_sigterm(self):
+        shutdown_event = asyncio.Event()
+        service, _ = _make_stub(shutdown_event=shutdown_event)
+        loop = MagicMock()
+        _install_signal_handlers(loop, service)
+        handlers = {
+            call.args[0]: call.args[1]
+            for call in loop.add_signal_handler.call_args_list
+        }
+
+        await service.process([_record(SampleEventType.ISSUED, uuid="s1", ts=10)])
+        assert not service.log_complete
+
+        await service.process([_record(SessionEventType.ENDED, ts=20)])
+        assert service.log_complete
+
+        # A SIGTERM arriving after ENDED was already flushed must not mark the
+        # completed log as incomplete.
+        handlers[signal.SIGTERM]()
+        assert shutdown_event.is_set()
+        assert service.log_complete
+
+    @pytest.mark.asyncio
+    async def test_log_complete_false_if_prior_write_failed_before_ended(self):
+        class FailOnceWriter(FakeWriter):
+            def __init__(self):
+                super().__init__()
+                self._failed = False
+
+            def _write_record(self, record: EventRecord) -> None:
+                if not self._failed:
+                    self._failed = True
+                    raise OSError("disk full")
+                super()._write_record(record)
+
+        service = StubEventLoggerService([FailOnceWriter()])
+        with pytest.raises(OSError, match="disk full"):
+            await service.process([_record(SampleEventType.ISSUED, uuid="s1")])
+
+        await service.process([_record(SessionEventType.ENDED)])
+        assert not service.log_complete
+
+    @pytest.mark.asyncio
+    async def test_log_complete_false_when_flush_fails_on_ended(self):
+        class FailingFlushWriter(FakeWriter):
+            def flush(self) -> None:
+                raise OSError("flush failed")
+
+        shutdown_event = asyncio.Event()
+        failing = FailingFlushWriter()
+        healthy = FakeWriter()
+        service = StubEventLoggerService(
+            [failing, healthy], shutdown_event=shutdown_event
+        )
+        await service.process([_record(SessionEventType.ENDED)])
+
+        assert shutdown_event.is_set()
+        assert not service.log_complete
+        assert service._write_failed
+        assert failing.closed
+        assert healthy.flush_count == 1
+        assert healthy.closed
+        assert service.writers == []
+
+    @pytest.mark.asyncio
+    async def test_ended_write_failure_closes_writers_and_unblocks_shutdown(self):
+        class FailingWriteWriter(FakeWriter):
+            def _write_record(self, record: EventRecord) -> None:
+                raise OSError("write failed on ENDED")
+
+        shutdown_event = asyncio.Event()
+        failing = FailingWriteWriter()
+        healthy = FakeWriter()
+        service = StubEventLoggerService(
+            [failing, healthy], shutdown_event=shutdown_event
+        )
+        await service.process([_record(SessionEventType.ENDED)])
+
+        assert shutdown_event.is_set()
+        assert not service.log_complete
+        assert service._write_failed
+        assert failing.closed
+        assert healthy.closed
+        assert len(healthy.written) == 1
+        assert service.writers == []
+
+    @pytest.mark.asyncio
+    async def test_ended_close_failure_closes_remaining_writers_and_unblocks_shutdown(
+        self,
+    ):
+        class FailingCloseWriter(FakeWriter):
+            def close(self) -> None:
+                raise OSError("close failed")
+
+        shutdown_event = asyncio.Event()
+        failing = FailingCloseWriter()
+        healthy = FakeWriter()
+        service = StubEventLoggerService(
+            [failing, healthy], shutdown_event=shutdown_event
+        )
+        await service.process([_record(SessionEventType.ENDED)])
+
+        assert shutdown_event.is_set()
+        assert not service.log_complete
+        assert service._write_failed
+        assert healthy.flush_count == 1
+        assert healthy.closed
+        assert service.writers == []
+
+    @pytest.mark.asyncio
+    async def test_write_failure_earlier_in_same_batch_as_ended_still_shuts_down(self):
+        class FailFirstRecordWriter(FakeWriter):
+            def __init__(self):
+                super().__init__()
+                self._failed = False
+
+            def _write_record(self, record: EventRecord) -> None:
+                if not self._failed:
+                    self._failed = True
+                    raise OSError("disk full mid-batch")
+                super()._write_record(record)
+
+        shutdown_event = asyncio.Event()
+        writer = FailFirstRecordWriter()
+        service = StubEventLoggerService([writer], shutdown_event=shutdown_event)
+        await service.process(
+            [
+                _record(SampleEventType.ISSUED, uuid="s1"),
+                _record(SessionEventType.ENDED),
+            ]
+        )
+
+        assert shutdown_event.is_set()
+        assert not service.log_complete
+        assert service._write_failed
+        assert writer.closed
+        assert service.writers == []
+
+    @pytest.mark.asyncio
+    async def test_request_stop_closes_all_writers_and_unblocks_on_flush_error(self):
+        class FailingFlushWriter(FakeWriter):
+            def flush(self) -> None:
+                raise OSError("flush failed")
+
+        shutdown_event = asyncio.Event()
+        failing = FailingFlushWriter()
+        healthy = FakeWriter()
+        service = StubEventLoggerService(
+            [failing, healthy], shutdown_event=shutdown_event
+        )
+
+        service._request_stop()
+
+        assert shutdown_event.is_set()
+        assert not service.log_complete
+        assert failing.closed
+        assert healthy.flush_count == 1
+        assert healthy.closed
+        assert service.writers == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("log_complete", "expected_exit"),
+        [(True, 0), (False, 1)],
+    )
+    async def test_main_exit_code_reflects_log_complete(
+        self, tmp_path, monkeypatch, log_complete, expected_exit
+    ):
+        class _FakeService:
+            def __init__(self, *args, shutdown_event, **kwargs):
+                self._shutdown_event = shutdown_event
+                self.log_complete = log_complete
+                self.closed = False
+
+            def start(self):
+                self._shutdown_event.set()
+
+            def close(self):
+                self.closed = True
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "event_logger",
+                "--log-dir",
+                str(tmp_path),
+                "--socket-dir",
+                str(tmp_path),
+                "--socket-name",
+                "events",
+            ],
+        )
+        loop = asyncio.get_running_loop()
+        fake_loop_mgr = MagicMock(default_loop=loop)
+        fake_zmq_ctx = MagicMock()
+        fake_zmq_ctx.__enter__.return_value = fake_zmq_ctx
+        fake_zmq_ctx.__exit__.return_value = False
+
+        with (
+            patch(
+                "inference_endpoint.async_utils.services.event_logger.__main__.LoopManager",
+                return_value=fake_loop_mgr,
+            ),
+            patch(
+                "inference_endpoint.async_utils.services.event_logger.__main__.ManagedZMQContext.scoped",
+                return_value=fake_zmq_ctx,
+            ),
+            patch(
+                "inference_endpoint.async_utils.services.event_logger.__main__.EventLoggerService",
+                _FakeService,
+            ),
+            patch(
+                "inference_endpoint.async_utils.services.event_logger.__main__._install_signal_handlers"
+            ),
+        ):
+            rc = await event_logger_main()
+
+        assert rc == expected_exit
 
 
 # ---------------------------------------------------------------------------
