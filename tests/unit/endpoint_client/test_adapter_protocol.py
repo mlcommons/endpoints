@@ -24,7 +24,10 @@ import pytest
 from inference_endpoint.config.schema import ModelParams
 from inference_endpoint.core.types import Query
 from inference_endpoint.dataset_manager.transforms import Transform
-from inference_endpoint.endpoint_client.adapter_protocol import HttpRequestAdapter
+from inference_endpoint.endpoint_client.adapter_protocol import (
+    HttpRequestAdapter,
+    StreamErrorEvent,
+)
 from inference_endpoint.endpoint_client.config import ADAPTER_MAP
 from inference_endpoint.openai.completions_adapter import OpenAITextCompletionsAdapter
 from inference_endpoint.openai.openai_adapter import OpenAIAdapter
@@ -149,3 +152,203 @@ def test_parse_sse_chunk_clean_batch_logs_nothing(caplog):
     buffer = _sse(b'{"x":1}', b'{"x":2}')
     assert _StrictAdapter.parse_sse_chunk(buffer, len(buffer)) == [{"x": 1}, {"x": 2}]
     assert caplog.records == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "adapter",
+    [
+        OpenAIMsgspecAdapter,
+        OpenAITextCompletionsAdapter,
+        OpenAIAdapter,
+        SGLangGenerateAdapter,
+    ],
+    ids=lambda a: a.__name__,
+)
+@pytest.mark.parametrize(
+    "error_frame",
+    [
+        b'{"error":{"message":"engine failed","code":500}}',
+        b'{"id":"cmpl-1", "error":{"message":"mid-stream oom","code":500}}',
+        b'{"error":"plain string error"}',
+        b'{"error":500}',
+        b'{"error":true}',
+        b'{"error":["oom"]}',
+        b'{"error":{"message":""}}',
+    ],
+    ids=["dict", "id_prefix", "string", "int", "true", "list", "empty_message_dict"],
+)
+def test_parse_sse_chunk_propagates_stream_error_event(adapter, error_frame):
+    """In-stream truthy error events propagate out of parse_sse_chunk."""
+    buffer = _sse(error_frame)
+    with pytest.raises(StreamErrorEvent):
+        adapter.parse_sse_chunk(buffer, len(buffer))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "adapter, frame",
+    [
+        (
+            OpenAIMsgspecAdapter,
+            b'{"choices":[{"index":0,"delta":{"content":"Hi"}}],"error":{"message":"boom","code":500}}',
+        ),
+        (
+            OpenAITextCompletionsAdapter,
+            b'{"choices":[{"index":0,"text":"Hi"}],"error":{"message":"boom","code":500}}',
+        ),
+        (
+            OpenAIAdapter,
+            b'{"choices":[{"index":0,"delta":{"content":"Hi"}}],"error":{"message":"boom","code":500}}',
+        ),
+        (
+            SGLangGenerateAdapter,
+            b'{"text":"partial","output_ids":[1],"meta_info":{"prompt_tokens":5,"completion_tokens":1},"error":{"message":"boom","code":500}}',
+        ),
+    ],
+    ids=["openai_msgspec", "openai_completions", "openai_legacy", "sglang"],
+)
+def test_adapters_raise_stream_error_alongside_valid_fields(adapter, frame):
+    """Truthy error alongside schema-valid fields still raises StreamErrorEvent."""
+    buffer = _sse(frame)
+    with pytest.raises(StreamErrorEvent, match="boom"):
+        adapter.parse_sse_chunk(buffer, len(buffer))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "adapter, frame",
+    [
+        (
+            OpenAIMsgspecAdapter,
+            b'{"choices":"not-a-list","error":{"message":"boom","code":500}}',
+        ),
+        (
+            OpenAIMsgspecAdapter,
+            b'{"choices":[{"index":0,"finish_reason":123}],"error":{"message":"boom","code":500}}',
+        ),
+        (
+            OpenAITextCompletionsAdapter,
+            b'{"choices":"not-a-list","error":{"message":"boom","code":500}}',
+        ),
+        (
+            OpenAITextCompletionsAdapter,
+            b'{"choices":[{"index":0,"finish_reason":123}],"error":{"message":"boom","code":500}}',
+        ),
+        (
+            OpenAIAdapter,
+            b'{"choices":"not-a-list","error":{"message":"boom","code":500}}',
+        ),
+        (
+            OpenAIAdapter,
+            b'{"choices":[{"index":0,"finish_reason":123}],"error":{"message":"boom","code":500}}',
+        ),
+        (
+            SGLangGenerateAdapter,
+            b'{"text":123,"error":{"message":"boom","code":500}}',
+        ),
+    ],
+    ids=[
+        "msgspec_bad_choices",
+        "msgspec_bad_finish_reason",
+        "completions_bad_choices",
+        "completions_bad_finish_reason",
+        "legacy_bad_choices",
+        "legacy_bad_finish_reason",
+        "sglang_bad_text",
+    ],
+)
+def test_adapters_raise_stream_error_even_on_validation_error(adapter, frame):
+    """Truthy error is not swallowed when another field fails schema validation."""
+    buffer = _sse(frame)
+    with pytest.raises(StreamErrorEvent, match="boom"):
+        adapter.parse_sse_chunk(buffer, len(buffer))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "adapter, prefix",
+    [
+        (
+            OpenAIMsgspecAdapter,
+            b'{"choices":[{"index":0,"delta":{"content":"Hi"}}],"error":',
+        ),
+        (
+            OpenAITextCompletionsAdapter,
+            b'{"choices":[{"index":0,"text":"Hi"}],"error":',
+        ),
+        (
+            OpenAIAdapter,
+            b'{"choices":[{"index":0,"delta":{"content":"Hi"}}],"error":',
+        ),
+        (
+            SGLangGenerateAdapter,
+            b'{"text":"Hi","output_ids":[1],"meta_info":{"prompt_tokens":1,"completion_tokens":1},"error":',
+        ),
+    ],
+    ids=["openai_msgspec", "openai_completions", "openai_legacy", "sglang"],
+)
+@pytest.mark.parametrize(
+    "falsy",
+    [b"null", b"false", b"0", b"0.0", b'""', b"[]", b"{}"],
+    ids=[
+        "null",
+        "false",
+        "zero",
+        "zero_float",
+        "empty_str",
+        "empty_list",
+        "empty_dict",
+    ],
+)
+def test_adapters_allow_falsy_error_values_with_valid_fields(adapter, prefix, falsy):
+    """Falsy error sentinels alongside valid payload fields must not fail the stream."""
+    buffer = _sse(prefix + falsy + b"}")
+    result = adapter.parse_sse_chunk(buffer, len(buffer))
+    assert len(result) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "adapter, prefix",
+    [
+        (OpenAIMsgspecAdapter, b'{"choices":"not-a-list","error":'),
+        (OpenAITextCompletionsAdapter, b'{"choices":"not-a-list","error":'),
+        (OpenAIAdapter, b'{"choices":"not-a-list","error":'),
+        (SGLangGenerateAdapter, b'{"text":123,"error":'),
+    ],
+    ids=["openai_msgspec", "openai_completions", "openai_legacy", "sglang"],
+)
+@pytest.mark.parametrize(
+    "falsy",
+    [b"null", b"false", b"0", b'""', b"[]", b"{}"],
+    ids=["null", "false", "zero", "empty_str", "empty_list", "empty_dict"],
+)
+def test_adapters_skip_validation_error_with_falsy_error_field(
+    adapter, prefix, falsy, caplog
+):
+    """Malformed frames carrying only falsy error sentinels stay skipped."""
+    caplog.set_level(logging.WARNING, logger=_LOGGER)
+    buffer = _sse(prefix + falsy + b"}")
+    assert adapter.parse_sse_chunk(buffer, len(buffer)) == []
+    assert len(caplog.records) == 1
+
+
+@pytest.mark.unit
+def test_parse_sse_chunk_raises_when_error_follows_valid_frame():
+    """An error frame in the same batch as a valid chunk still raises StreamErrorEvent."""
+    buffer = _sse(
+        b'{"choices":[{"delta":{"content":"partial"}}]}',
+        b'{"error":{"message":"engine failed","code":500}}',
+    )
+    with pytest.raises(StreamErrorEvent, match="engine failed"):
+        OpenAIMsgspecAdapter.parse_sse_chunk(buffer, len(buffer))
+
+
+@pytest.mark.unit
+def test_sglang_non_error_validation_error_still_skipped(caplog):
+    """SGLang malformed frames without an error field stay skipped by parse_sse_chunk."""
+    caplog.set_level(logging.WARNING, logger=_LOGGER)
+    buffer = _sse(b'{"text":"missing meta_info"}')
+    assert SGLangGenerateAdapter.parse_sse_chunk(buffer, len(buffer)) == []
+    assert len(caplog.records) == 1

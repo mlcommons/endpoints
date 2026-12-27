@@ -75,6 +75,8 @@ class SGLangGenerateResponse(
     text: str
     output_ids: list[int] = msgspec.field(default_factory=list)
     meta_info: MetaInfo
+    # gc=False stays safe: a JSON-decoded builtin cannot reference this struct.
+    error: object = None  # truthy value indicates an in-stream error event
 
 
 class SGLangSSEDelta(

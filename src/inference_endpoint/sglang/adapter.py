@@ -33,7 +33,11 @@ from ..dataset_manager.transforms import (
     Harmonize,
     Transform,
 )
-from ..endpoint_client.adapter_protocol import HttpRequestAdapter
+from ..endpoint_client.adapter_protocol import (
+    HttpRequestAdapter,
+    raise_if_raw_stream_error,
+    raise_if_stream_error,
+)
 from .types import (
     SamplingParams,
     SGLangGenerateRequest,
@@ -131,7 +135,12 @@ class SGLangGenerateAdapter(HttpRequestAdapter):
     def decode_sse_message(cls, json_bytes: bytes) -> SGLangSSEDelta:
         # SGLang uses the same response format for SSE chunks as with non-streaming so
         # we can use the same decoder, but the meaning of the fields is slightly different
-        resp = cls._response_decoder.decode(json_bytes)
+        try:
+            resp = cls._response_decoder.decode(json_bytes)
+        except msgspec.ValidationError:
+            raise_if_raw_stream_error(json_bytes)
+            raise
+        raise_if_stream_error(resp.error)
 
         # Taken from GPT-OSS MLPerf Inference reference implementation
         total_text = resp.text

@@ -36,7 +36,11 @@ from inference_endpoint.dataset_manager.transforms import (
 )
 
 # Import base class and shared SSE types
-from inference_endpoint.endpoint_client.adapter_protocol import HttpRequestAdapter
+from inference_endpoint.endpoint_client.adapter_protocol import (
+    HttpRequestAdapter,
+    raise_if_raw_stream_error,
+    raise_if_stream_error,
+)
 
 from .types import (
     STREAM_OPTIONS_INCLUDE_USAGE,
@@ -137,7 +141,12 @@ class OpenAIMsgspecAdapter(HttpRequestAdapter):
         case), ``None`` for a frame with neither usage nor choices, and the
         whole ``SSEMessage`` for a frame that carries usage.
         """
-        msg = cls._sse_decoder.decode(json_bytes)
+        try:
+            msg = cls._sse_decoder.decode(json_bytes)
+        except msgspec.ValidationError:
+            raise_if_raw_stream_error(json_bytes)
+            raise
+        raise_if_stream_error(msg.error)
         if msg.usage is None:
             return msg.choices[0] if msg.choices else None
         return msg

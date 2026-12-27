@@ -32,7 +32,11 @@ from inference_endpoint.dataset_manager.transforms import (
     Harmonize,
     Transform,
 )
-from inference_endpoint.endpoint_client.adapter_protocol import HttpRequestAdapter
+from inference_endpoint.endpoint_client.adapter_protocol import (
+    HttpRequestAdapter,
+    raise_if_raw_stream_error,
+    raise_if_stream_error,
+)
 
 from .types import (
     STREAM_OPTIONS_INCLUDE_USAGE,
@@ -144,7 +148,12 @@ class OpenAITextCompletionsAdapter(HttpRequestAdapter):
         choices, and an ``SSEMessage`` carrying every choice and the usage for
         a frame that carries usage.
         """
-        msg = cls._sse_decoder.decode(json_bytes)
+        try:
+            msg = cls._sse_decoder.decode(json_bytes)
+        except msgspec.ValidationError:
+            raise_if_raw_stream_error(json_bytes)
+            raise
+        raise_if_stream_error(msg.error)
         if msg.usage is None:
             if not msg.choices:
                 return None

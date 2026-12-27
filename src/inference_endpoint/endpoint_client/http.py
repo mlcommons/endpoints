@@ -129,6 +129,7 @@ class HttpResponseProtocol(asyncio.Protocol):
         "_stream_event",
         "_headers_complete",
         "_message_complete",
+        "_response_pending",
         "_connection_lost",
         "_exc",
     )
@@ -156,6 +157,7 @@ class HttpResponseProtocol(asyncio.Protocol):
         # Flags
         self._headers_complete: bool = False
         self._message_complete: bool = False
+        self._response_pending: bool = False
         self._connection_lost: bool = False
         self._exc: Exception | None = None
 
@@ -174,6 +176,7 @@ class HttpResponseProtocol(asyncio.Protocol):
         self._stream_event.clear()
         self._headers_complete = False
         self._message_complete = False
+        self._response_pending = False
         self._exc = None
         # NOTE: Don't reset _connection_lost - that's transport state
 
@@ -207,10 +210,12 @@ class HttpResponseProtocol(asyncio.Protocol):
                 self._headers_future.set_exception(e)
             if self._body_future and not self._body_future.done():
                 self._body_future.set_exception(e)
+            self._signal_stream_end()
 
     def connection_lost(self, exc: Exception | None) -> None:
         self._connection_lost = True
-        self._exc = exc
+        if self._exc is None:
+            self._exc = exc
 
         # Complete any pending futures
         if self._headers_future and not self._headers_future.done():
@@ -291,6 +296,7 @@ class HttpResponseProtocol(asyncio.Protocol):
 
     def on_message_complete(self) -> None:
         self._message_complete = True
+        self._response_pending = False
 
         if self._body_future and not self._body_future.done():
             self._body_future.set_result(b"".join(self._body_chunks))
@@ -313,12 +319,22 @@ class HttpResponseProtocol(asyncio.Protocol):
 
     @property
     def should_close(self) -> bool:
-        """Whether connection should be closed after this response."""
-        return self._should_close or self._connection_lost or self._exc is not None
+        """Whether connection should be closed after this response.
+
+        A connection with unread bytes from an aborted response must not be
+        reused, or the next request would parse leftovers as its own response.
+        """
+        return (
+            self._should_close
+            or self._connection_lost
+            or self._response_pending
+            or self._exc is not None
+        )
 
     def write(self, data: bytes) -> None:
         """Write data to transport."""
         if self._transport:
+            self._response_pending = True
             self._transport.write(data)
 
     async def read_headers(self) -> tuple[int, dict[str, str]]:
@@ -337,6 +353,14 @@ class HttpResponseProtocol(asyncio.Protocol):
         self._body_future = self._loop.create_future()
         return await self._body_future
 
+    def _body_end_is_marked(self) -> bool:
+        """Whether response headers specify where the body ends (else EOF ends it)."""
+        te = self._headers.get("transfer-encoding")
+        if te is not None:
+            codings = [part.strip().lower() for part in te.split(",") if part.strip()]
+            return bool(codings) and codings[-1] == "chunked"
+        return "content-length" in self._headers
+
     async def iter_body(self) -> AsyncGenerator[list[bytes], None]:
         """
         Iterate over body chunks as they arrive.
@@ -344,6 +368,8 @@ class HttpResponseProtocol(asyncio.Protocol):
 
         Will drain all available data synchronously before awaiting,
         to reduce event loop yields when data arrives faster than processing.
+
+        Raises the transport or parser error if the body stops before its end.
         """
         self._streaming = True
 
@@ -364,7 +390,13 @@ class HttpResponseProtocol(asyncio.Protocol):
                 self._stream_chunks = []
 
             # Check termination after sync drain
-            if self._message_complete or self._connection_lost:
+            if self._message_complete:
+                return
+            if self._exc is not None:
+                raise self._exc
+            if self._connection_lost:
+                if self._body_end_is_marked():
+                    raise ConnectionResetError("Connection closed before body complete")
                 return
 
             # Only await when no data available
