@@ -77,7 +77,7 @@ class MetricSampler(ABC):
         ``exact=True`` selects the raw-values-driven computation path used
         for the ``COMPLETE`` snapshot (sort + np.percentile/histogram).
         ``exact=False`` selects the cheap HDR-derived path used for ``LIVE``
-        and ``DRAINING`` snapshots.
+        ``DRAINING``, and ``INTERRUPTED`` snapshots.
         """
         raise NotImplementedError
 
@@ -151,6 +151,7 @@ class SeriesSampler(MetricSampler):
         "_max",
         "_warned_clamp",
         "_es_spec",
+        "_hdr_stat_cache",
     )
 
     def __init__(
@@ -196,11 +197,12 @@ class SeriesSampler(MetricSampler):
         self._min: int | float = math.inf
         self._max: int | float = -math.inf
         self._warned_clamp: bool = False
+        self._hdr_stat_cache: tuple[int, SeriesStat] | None = None
 
     # -- hot path ----------------------------------------------------------
 
     def record(self, value: int | float) -> None:
-        # 1. Cheap exact rollups.
+        # Invalidate cached stats before mutating any rollup or histogram.
         self._count += 1
         self._total += value
         self._sum_sq += value * value
@@ -310,6 +312,18 @@ class SeriesSampler(MetricSampler):
         return self._hdr_stat()
 
     def _hdr_stat(self) -> SeriesStat:
+        # Records and snapshots run on the same event loop. record() is the only
+        # writer, so the count versions every input. Consumers must treat the
+        # returned stat (including its histogram and percentiles) as read-only.
+        count = self._count
+        cached = self._hdr_stat_cache
+        if cached is not None and cached[0] == count:
+            return cached[1]
+        stat = self._build_hdr_stat()
+        self._hdr_stat_cache = (count, stat)
+        return stat
+
+    def _build_hdr_stat(self) -> SeriesStat:
         perc_dict: dict[str, float] = {
             str(p): float(self._hdr.get_value_at_percentile(p))
             for p in self._percentiles
@@ -323,9 +337,7 @@ class SeriesSampler(MetricSampler):
         edges = _log_spaced_edges(self._min, self._max, n_buckets)
         counts = [0] * n_buckets
 
-        # Bin HDR sub-bucket counts into the display histogram. Walk the
-        # recorded iterator (length bounded by distinct sub-buckets,
-        # typically hundreds to thousands per series, not millions).
+        # The iterator scans the HDR index range and yields occupied buckets.
         for it in self._hdr.get_recorded_iterator():
             v = it.value_iterated_to
             c = it.count_added_in_this_iter_step

@@ -56,21 +56,22 @@ class TestCounterSampler:
         assert stat.value == 7
 
 
+def make_series_sampler(dtype: type = int) -> SeriesSampler:
+    return SeriesSampler(
+        "s",
+        hdr_low=1,
+        hdr_high=_NS_HIGH,
+        sig_figs=3,
+        n_histogram_buckets=5,
+        percentiles=(50.0, 99.0),
+        dtype=dtype,
+    )
+
+
 @pytest.mark.unit
 class TestSeriesSampler:
-    def _make(self, dtype=int):
-        return SeriesSampler(
-            "s",
-            hdr_low=1,
-            hdr_high=_NS_HIGH,
-            sig_figs=3,
-            n_histogram_buckets=5,
-            percentiles=(50.0, 99.0),
-            dtype=dtype,
-        )
-
     def test_empty_build_stat(self):
-        s = self._make()
+        s = make_series_sampler()
         stat = s.build_stat(exact=False)
         assert isinstance(stat, SeriesStat)
         assert stat.count == 0
@@ -79,7 +80,7 @@ class TestSeriesSampler:
         assert stat.histogram == []
 
     def test_record_and_rollups(self):
-        s = self._make()
+        s = make_series_sampler()
         for v in [10, 20, 30, 40, 50]:
             s.record(v)
         stat = s.build_stat(exact=False)
@@ -90,7 +91,7 @@ class TestSeriesSampler:
         assert stat.sum_sq == 10**2 + 20**2 + 30**2 + 40**2 + 50**2
 
     def test_hdr_percentiles_within_tolerance(self):
-        s = self._make()
+        s = make_series_sampler()
         for v in range(1, 101):  # 1..100
             s.record(v * 1000)  # values: 1000..100000
         stat = s.build_stat(exact=False)
@@ -102,7 +103,7 @@ class TestSeriesSampler:
         assert p99 == pytest.approx(99_000, rel=0.05)
 
     def test_final_exact_percentiles(self):
-        s = self._make()
+        s = make_series_sampler()
         for v in range(1, 101):
             s.record(v * 1000)
         stat = s.build_stat(exact=True)
@@ -113,7 +114,7 @@ class TestSeriesSampler:
         assert p99 == 99_000
 
     def test_final_histogram_is_dense(self):
-        s = self._make()
+        s = make_series_sampler()
         for v in range(1, 11):
             s.record(v)
         stat = s.build_stat(exact=True)
@@ -128,7 +129,7 @@ class TestSeriesSampler:
         """Dynamic edges span [observed_min, observed_max] of the data —
         the histogram auto-zooms instead of using fixed [hdr_low, hdr_high].
         """
-        s = self._make()
+        s = make_series_sampler()
         for v in (1_000_000, 2_000_000, 5_000_000, 10_000_000):
             s.record(v)
         stat = s.build_stat(exact=True)
@@ -146,7 +147,7 @@ class TestSeriesSampler:
         """Sub-clamp raw values (e.g. 0) are clipped into the first bucket,
         not dropped. Total bucket count equals the recorded count.
         """
-        s = self._make()
+        s = make_series_sampler()
         s.record(0)
         s.record(100)
         s.record(1000)
@@ -163,7 +164,7 @@ class TestSeriesSampler:
         single sub-bucket containing ``v``, not a cumulative count, so
         the subtraction is meaningless.
         """
-        s = self._make()
+        s = make_series_sampler()
         for v in range(1, 101):
             s.record(v * 1000)
         stat = s.build_stat(exact=False)
@@ -180,7 +181,7 @@ class TestSeriesSampler:
         """
         # Values clustered into two display buckets so HDR rounding can't
         # significantly redistribute the totals.
-        s = self._make()
+        s = make_series_sampler()
         # 60 values around 1e4, 40 values around 1e8 — far apart, so they
         # end up in clearly distinct display buckets.
         for _ in range(60):
@@ -199,7 +200,7 @@ class TestSeriesSampler:
         assert sum(live_counts) == sum(ended_counts) == 100
 
     def test_float_dtype(self):
-        s = self._make(dtype=float)
+        s = make_series_sampler(dtype=float)
         s.record(1.5)
         s.record(2.5)
         s.record(3.5)
@@ -208,7 +209,7 @@ class TestSeriesSampler:
         assert stat.total == pytest.approx(7.5)
 
     def test_ns_range_sum_sq_is_float(self):
-        s = self._make()
+        s = make_series_sampler()
         s.record(_NS_HIGH)
         s.record(_NS_HIGH)
         assert isinstance(s.build_stat(exact=False).sum_sq, float)
@@ -443,3 +444,58 @@ class TestSeriesSamplerBoundaries:
         s1.record(5)
         assert s1._warned_clamp is True
         assert s2._warned_clamp is False
+
+
+@pytest.mark.unit
+class TestSeriesLiveStatMemo:
+    """The live (HDR) stat is memoized while no record is added (tick CPU)."""
+
+    def test_repeated_build_reuses_unchanged_stat(self):
+        s = make_series_sampler()
+        for v in (10, 2_000, 3_000_000):
+            s.record(v)
+        a = s.build_stat(exact=False)
+        assert s.build_stat(exact=False) is a
+        assert a == s._build_hdr_stat()
+
+    def test_record_invalidates(self):
+        s = make_series_sampler()
+        s.record(5)
+        a = s.build_stat(exact=False)
+        s.record(7_000_000_000)
+        b = s.build_stat(exact=False)
+        assert b is not a
+        assert b.count == 2 and b.max == 7_000_000_000
+        assert b == s._build_hdr_stat()
+
+    @pytest.mark.parametrize(("dtype", "scale"), [(int, 1), (float, 1.5)])
+    def test_matches_uncached_after_every_record(self, dtype, scale):
+        s = make_series_sampler(dtype)
+        for i in (1, 2, 3, 8, 15, 32, 63, 128, 255, 299):
+            s.record(dtype(i * i * 997 * scale))
+            live = s.build_stat(exact=False)
+            assert live == s._build_hdr_stat()
+            assert s.build_stat(exact=False) is live
+
+    def test_registry_snapshot_reuses_only_unchanged_series(self):
+        reg = MetricsRegistry()
+        for name in ("lat", "tokens"):
+            reg.register_series(name, hdr_low=1, hdr_high=_NS_HIGH, dtype=int)
+            reg.record(name, 12_345_678)
+
+        def stats(state):
+            return reg.build_snapshot(state=state, n_pending_tasks=0).metrics
+
+        first = stats(SessionState.LIVE)
+        second = stats(SessionState.LIVE)
+        assert all(a is b for a, b in zip(first, second, strict=True))
+        reg.record("tokens", 42)
+        draining = stats(SessionState.DRAINING)
+        assert draining[0] is first[0]
+        assert draining[1] is not first[1] and draining[1].count == 2
+        interrupted = stats(SessionState.INTERRUPTED)
+        assert all(a is b for a, b in zip(draining, interrupted, strict=True))
+        exact = stats(SessionState.COMPLETE)[0]
+        assert exact is not first[0]
+        assert exact.percentiles["50.0"] == 12_345_678
+        assert first[0].percentiles["50.0"] != exact.percentiles["50.0"]
