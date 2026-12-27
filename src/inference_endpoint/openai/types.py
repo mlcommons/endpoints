@@ -80,6 +80,7 @@ class SSEMessage(
 
     choices: tuple[SSEChoice, ...] = ()
     usage: object = None  # validated by server_usage_counts
+    error: object = None  # truthy value indicates an in-stream error event
 
 
 # ============================================================================
@@ -302,3 +303,4 @@ class TextCompletionSSEMessage(
 
     choices: tuple[TextCompletionSSEChoice, ...] = ()
     usage: object = None  # validated by server_usage_counts
+    error: object = None  # truthy value indicates an in-stream error event

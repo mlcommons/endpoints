@@ -18,7 +18,11 @@ from typing import Any
 
 import msgspec
 from inference_endpoint.core.types import Query, QueryResult, TextModelOutput
-from inference_endpoint.endpoint_client.adapter_protocol import HttpRequestAdapter
+from inference_endpoint.endpoint_client.adapter_protocol import (
+    HttpRequestAdapter,
+    raise_if_raw_stream_error,
+    raise_if_stream_error,
+)
 
 from ..config.schema import ModelParams, StreamingMode
 from ..dataset_manager.transforms import AddStaticColumns, ColumnFilter, Transform
@@ -81,7 +85,12 @@ class OpenAIAdapter(HttpRequestAdapter):
     @classmethod
     def decode_sse_message(cls, json_bytes: bytes) -> SSEChoice | None:
         """Decode SSE message and return SSEChoice (delta + finish_reason)."""
-        msg = msgspec.json.decode(json_bytes, type=SSEMessage)
+        try:
+            msg = msgspec.json.decode(json_bytes, type=SSEMessage)
+        except msgspec.ValidationError:
+            raise_if_raw_stream_error(json_bytes)
+            raise
+        raise_if_stream_error(msg.error)
         if not msg.choices:
             return None
         return msg.choices[0]

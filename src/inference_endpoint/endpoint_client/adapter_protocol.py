@@ -33,6 +33,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class StreamErrorEvent(RuntimeError):
+    """The endpoint reported an error inside a stream that began with HTTP 200."""
+
+
+def raise_if_stream_error(error: object) -> None:
+    """Raise ``StreamErrorEvent`` when an SSE frame's ``error`` field is non-empty.
+
+    Matches OpenAI/vLLM/SGLang streaming error payloads and Issue #606's
+    truthiness contract. Absent, ``None``, ``False``, ``0``, ``0.0``, ``""``,
+    ``[]``, and ``{}`` are treated as non-errors to avoid false positives when
+    servers emit empty/falsy error sentinels alongside valid choices.
+    """
+    if error:
+        raise StreamErrorEvent(error)
+
+
+def raise_if_raw_stream_error(json_bytes: bytes) -> None:
+    """Check raw JSON bytes for a truthy top-level ``error`` after ValidationError."""
+    raw = msgspec.json.decode(json_bytes)
+    if isinstance(raw, dict):
+        raise_if_stream_error(raw.get("error"))
+
+
 class HttpRequestAdapter(ABC):
     """
     Abstract base class for HTTP request adapters.

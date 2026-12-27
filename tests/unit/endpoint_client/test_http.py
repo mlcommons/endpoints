@@ -283,6 +283,173 @@ class TestHttpResponseProtocol:
             all_chunks.extend(batch)
         assert b"hello" in all_chunks
 
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "headers,chunk",
+        [
+            (
+                b"Transfer-Encoding: chunked\r\n",
+                b"5\r\nhello\r\n",
+            ),
+            (
+                b"Content-Length: 100\r\n",
+                b"hello",
+            ),
+            (
+                b"Transfer-Encoding: gzip, chunked\r\n",
+                b"5\r\nhello\r\n",
+            ),
+        ],
+        ids=["chunked", "content_length", "gzip_chunked"],
+    )
+    async def test_iter_body_raises_on_truncated_framed_stream(self, headers, chunk):
+        """iter_body raises ConnectionResetError when EOF cuts a framed stream."""
+        loop = asyncio.get_running_loop()
+        protocol = HttpResponseProtocol(loop)
+        protocol.connection_made(MockTransport())
+        protocol.data_received(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n")
+
+        received = []
+
+        async def consume():
+            async for batch in protocol.iter_body():
+                received.extend(batch)
+
+        task = asyncio.create_task(consume())
+        await asyncio.sleep(0)
+        protocol.data_received(chunk)
+        await asyncio.sleep(0)
+        protocol.eof_received()
+        protocol.connection_lost(None)
+
+        with pytest.raises(ConnectionResetError, match="body complete"):
+            await task
+        assert received
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            b"",
+            b"Transfer-Encoding: identity\r\n",
+            b"Transfer-Encoding: chunked, gzip\r\n",
+        ],
+        ids=["unframed", "te_identity", "te_chunked_not_final"],
+    )
+    async def test_iter_body_allows_eof_for_close_delimited_stream(self, headers):
+        """EOF cleanly ends streams whose headers do not mark body length."""
+        loop = asyncio.get_running_loop()
+        protocol = HttpResponseProtocol(loop)
+        protocol.connection_made(MockTransport())
+        protocol.data_received(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n" + headers + b"\r\n"
+        )
+
+        received = []
+
+        async def consume():
+            async for batch in protocol.iter_body():
+                received.extend(batch)
+
+        task = asyncio.create_task(consume())
+        await asyncio.sleep(0)
+        protocol.data_received(b"hello")
+        await asyncio.sleep(0)
+        protocol.eof_received()
+        protocol.connection_lost(None)
+
+        await task
+        assert b"".join(received) == b"hello"
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_iter_body_allows_eof_after_complete_chunked_message(self):
+        """EOF after the terminating 0-length chunk finishes without error."""
+        loop = asyncio.get_running_loop()
+        protocol = HttpResponseProtocol(loop)
+        protocol.connection_made(MockTransport())
+        protocol.data_received(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+
+        received = []
+
+        async def consume():
+            async for batch in protocol.iter_body():
+                received.extend(batch)
+
+        task = asyncio.create_task(consume())
+        await asyncio.sleep(0)
+        protocol.data_received(b"5\r\nhello\r\n0\r\n\r\n")
+        protocol.eof_received()
+        protocol.connection_lost(None)
+
+        await task
+        assert b"".join(received) == b"hello"
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_iter_body_wakes_and_raises_on_parser_error(self):
+        """HttpParserError wakes iter_body immediately even if connection stays open."""
+        loop = asyncio.get_running_loop()
+        protocol = HttpResponseProtocol(loop)
+        protocol.connection_made(MockTransport())
+        protocol.data_received(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+
+        async def consume():
+            async for _ in protocol.iter_body():
+                pass
+
+        task = asyncio.create_task(consume())
+        await asyncio.sleep(0)
+        protocol.data_received(b"not a chunk size\r\n")
+
+        with pytest.raises(httptools.HttpParserError):
+            await asyncio.wait_for(task, timeout=1.0)
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_iter_body_preserves_parser_error_on_clean_close(self):
+        """A clean connection_lost(None) after HttpParserError does not erase it."""
+        loop = asyncio.get_running_loop()
+        protocol = HttpResponseProtocol(loop)
+        protocol.connection_made(MockTransport())
+        protocol.data_received(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        protocol.data_received(b"not a chunk size\r\n")
+        protocol.connection_lost(None)
+
+        with pytest.raises(httptools.HttpParserError):
+            async for _ in protocol.iter_body():
+                pass
+
+    @pytest.mark.unit
+    def test_should_close_while_response_pending(self):
+        """should_close stays True from write() until message completion or reset()."""
+        loop = asyncio.new_event_loop()
+        try:
+            protocol = HttpResponseProtocol(loop)
+            protocol.write(b"GET / HTTP/1.1\r\n\r\n")
+            assert not protocol.should_close
+
+            protocol.connection_made(MockTransport())
+            assert not protocol.should_close
+
+            protocol.write(b"POST /v1/chat/completions HTTP/1.1\r\n\r\n")
+            assert protocol.should_close
+
+            protocol.data_received(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            assert protocol._message_complete
+            assert not protocol.should_close
+
+            protocol.write(b"POST /v1/chat/completions HTTP/1.1\r\n\r\n")
+            assert protocol.should_close
+            protocol.reset()
+            assert not protocol.should_close
+        finally:
+            loop.close()
+
     def test_reset_clears_state_for_reuse(self):
         """reset() clears state for connection reuse."""
         loop = asyncio.new_event_loop()
@@ -505,6 +672,20 @@ class TestConnectionPool:
         pool.release(conn)
 
         # Should be closed, not pooled
+        assert pool.idle_count == 0
+        assert pool.total_count == 0
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_release_closes_if_response_pending(self, pool):
+        """Pool discards a keep-alive connection aborted before response completion."""
+        conn = await pool.acquire()
+        conn.protocol.write(b"POST /v1/chat/completions HTTP/1.1\r\n\r\n")
+        conn.protocol._headers_complete = True
+        conn.protocol._should_close = False
+
+        pool.release(conn)
+
         assert pool.idle_count == 0
         assert pool.total_count == 0
 
