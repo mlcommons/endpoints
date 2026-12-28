@@ -18,17 +18,26 @@ The endpoint URL in the benchmark config must be reachable from the service
 host. Service mode supports exactly one endpoint URL and follows the
 LiveCodeBench-style external-service convention for heavyweight evaluation work.
 
+Upgrade the SWE-bench service before upgrading the benchmark client. The client
+requires the service to advertise `swebench.routing_headers` in its health
+response.
+
 ## Runtime workflow
 
 ### Common workflow
 
 The benchmark client sends the selected SWE-bench instances, model
-configuration, and endpoint URL to the service. The service first runs
-mini-swe-agent to generate one patch per instance and writes the patches to
-`preds.json`. It then evaluates those predictions with the SWE-bench harness and
-returns the aggregate result and retained run artifacts. The selected runtime
-changes where and how the task containers execute; it does not change the
-benchmark client configuration or the model endpoint request path.
+configuration, endpoint URL, and routing-header names to the service. The
+routing names come from the performance dataset's
+`agentic_inference.routing_headers` setting and default to `X-Session-ID`. An
+explicit empty list disables routing headers. The service generates one routing
+ID per trajectory and sends it in every configured header on every model turn.
+
+The service first runs mini-swe-agent to generate one patch per instance and
+writes the patches to `preds.json`. It then evaluates those predictions with the
+SWE-bench harness and returns the aggregate result and retained run artifacts.
+Both runtimes use the same benchmark client configuration and model endpoint
+request path.
 
 ### Docker runtime
 
