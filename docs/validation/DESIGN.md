@@ -586,20 +586,69 @@ Each formula below is anchored to the Endpoints Policy section it implements.
 
 ## 8. Notable engineering calls (for reviewers)
 
-- **Derivations are exposed as fields `Ref` reads, and that exposure is
-  priced.** The `derived.<name>` names are exactly `_DERIVATION_METHODS`' keys,
-  published as `DERIVATION_NAMES`. The thirteen names are `offline_ordering`,
-  `point_cap`, `point_count`, `point_count_min`, `accuracy_run_count`,
-  `accuracy_run_count_requirement`, `uncovered_regions`, `offline_points`,
-  `agentic`, `unknown_seed_sets`, `seed_adoption_misses`,
-  `seed_runtime_mismatch_points`, and `out_of_range_points`.
-  `Point.point_power_kw` and `Interval.for_accuracy_gate` stay **method-only**:
-  their inputs (provisioned/engaged node counts; the per-model reference score
-  and gate factor) are carried on no fact the rows can reach today, so they
-  price into the rows that need them (the per-point denominator and
-  accuracy-gate rows) together with the carries those rows bring.
+- **Derivations are exposed as fields `Ref` reads.** The `derived.<name>` names
+  are exactly `_DERIVATION_METHODS`' keys, published as `DERIVATION_NAMES`. They
+  are `offline_ordering`, `point_cap`, `point_count`, `point_count_min`,
+  `accuracy_run_count`, `accuracy_run_count_requirement`,
+  `accuracy_uncovered_regions`, `accuracy_gate_misses`,
+  `offline_points_missing_accuracy`, `excess_accuracy_results`,
+  `entryless_accuracy_points`, `uncovered_regions`, `offline_points`, `agentic`,
+  `token_output`, `model_count`, `unknown_seed_sets`, `seed_adoption_misses`,
+  `seed_runtime_mismatch_points`, and `out_of_range_points`. Carrier mappings
+  are method-only inputs to region derivations rather than row values.
+  `Point.point_power_kw` and `Interval.for_accuracy_gate` also stay
+  **method-only**: their inputs (provisioned/engaged node counts; the per-model
+  reference score and gate factor) are carried on no fact the rows can reach
+  today, so they price into the rows that need them (the per-point denominator
+  and accuracy-gate rows) together with the carries those rows bring.
   `Regions.covers`' row use is `regions.by_kind.<kind>` membership (`op: in`) —
   the shape the stub cohort in `tests/assets/cohorts/stub/` writes.
+
+- **Accuracy normalization is explicit.** `core/score_units.py` declares native
+  fraction, percentage, and raw scorer outputs without importing the evaluation
+  stack. Configured datasets supply native identification. Artifact unit
+  declarations must agree with that identification when both exist. No unit is
+  inferred from a score's magnitude. VBench reports percentages. Standalone BFCL
+  multi-turn output declares its percentage strings explicitly.
+
+  Every metric target declares `percent`, `fraction`, or `raw`. Fractional
+  evidence and bounds normalize to percentages once. Raw values and bounds stay
+  on their own scale, and incompatible score and target units are rejected.
+  Lower bounds may scale by `factor`. Bands contain final evaluated bounds and
+  do not accept another factor.
+
+- **Declared datasets control accuracy weights.** For a declared set, the
+  catalog's `unit_samples` controls aggregation, and `num_repeats` determines
+  its minimum issued count. Present artifact unit, repeat, and total counts must
+  agree with the catalog and each other. `num_samples` and `n_repeats` are
+  layout aliases. They must not conflict with their producer spellings. An
+  aggregate without declared sets accepts exactly one entry at each point and
+  enforces `min_queries`.
+
+  `response_counts` is optional for historical documents. `scored` is the only
+  required count in the block. All present counts must be nonnegative integers.
+  Legacy blocks may omit issued, empty, and missing counts. When present, empty
+  and missing counts must be zero. An issued count must equal scored, empty, and
+  missing counts, and scoring must cover the artifact's issued count. Incomplete
+  or inconsistent evidence cannot contribute to a gate or validation-document
+  count. Exact, unique-prefix dataset matching supports explicit catalog
+  aliases. Ambiguity and extra datasets are diagnosed rather than treated as
+  absent or harmless evidence.
+
+- **Accuracy cardinality follows declared point roles.** Each mandatory region
+  has exactly one usable validation result at its declared point. Results at
+  submitter's-choice or mismatched points are rejected. An undeclared accuracy
+  carrier does not satisfy regional coverage. Derived `C_min` excludes a
+  dedicated Offline point. Without an override, the Ultra Low result comes from
+  derived `C_min`; otherwise, the designated point may carry it.
+
+  Dedicated Offline adds a fifth distinct accuracy document but satisfies no
+  concurrency region. Elected Offline keeps its region role and supplies Offline
+  coverage in the same document, so four documents cover both roles. Agentic
+  paretos need four validation documents. Inline-only documents never supply
+  validation results. These derivations are available for cohort rows, while
+  activation remains part of the integration PR. Regional coverage of older
+  files with no `region` declaration preserves positional behavior.
 
 - **One immutable parser supplies configuration and validation.** The shared
   `config/seed_policy.py` module parses the pinned manifest through

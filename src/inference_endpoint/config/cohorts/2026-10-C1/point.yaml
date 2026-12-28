@@ -266,7 +266,11 @@ point_sample_count_floor_deepseek:
   fix: Re-run until the completed sample count reaches the dataset's floor.
   severity: fail
   when:
-    - { left: point.config.dataset_name, op: eq, right: deepseek_r1_accuracy }
+    - {
+        left: point.config.dataset_name,
+        op: in,
+        right: [deepseek_r1_accuracy, legacy_mlperf_deepseek_r1],
+      }
   assert:
     - left: point.result_summary.n_samples_completed
       op: ge
