@@ -133,7 +133,9 @@ def test_exact_numeric_strings_match_without_uint64_float_coercion():
     "field",
     ["scheduler_random_seed", "dataloader_random_seed"],
 )
-@pytest.mark.parametrize("value", [None, True, _OMITTED], ids=["null", "bool", "absent"])
+@pytest.mark.parametrize(
+    "value", [None, True, _OMITTED], ids=["null", "bool", "absent"]
+)
 def test_unusable_or_partial_actual_runtime_seed_pairs_do_not_match(field, value):
     client = _client_config(_SEED_SET)
     if value is _OMITTED:
@@ -145,7 +147,9 @@ def test_unusable_or_partial_actual_runtime_seed_pairs_do_not_match(field, value
 
 
 @pytest.mark.parametrize("field", ["scheduler_rng_seed", "sample_index_rng_seed"])
-@pytest.mark.parametrize("value", [None, True, _OMITTED], ids=["null", "bool", "absent"])
+@pytest.mark.parametrize(
+    "value", [None, True, _OMITTED], ids=["null", "bool", "absent"]
+)
 def test_actual_config_cannot_mask_invalid_declared_seed_pairs(field, value):
     point = _point_config(_SEED_SET)
     if value is _OMITTED:
@@ -157,7 +161,9 @@ def test_actual_config_cannot_mask_invalid_declared_seed_pairs(field, value):
 
 
 @pytest.mark.parametrize("actual", [True, False], ids=["actual", "declared"])
-@pytest.mark.parametrize("value", [None, True, _OMITTED], ids=["null", "bool", "absent"])
+@pytest.mark.parametrize(
+    "value", [None, True, _OMITTED], ids=["null", "bool", "absent"]
+)
 def test_model_seed_is_required_in_actual_config_and_matched_when_declared(
     actual, value
 ):
@@ -237,9 +243,7 @@ def test_warmup_seed_is_required_only_for_enabled_warmup(warmup, expected):
 
 @pytest.mark.parametrize("client_config", [{}, {"settings": None}, {"settings": {}}])
 def test_present_evidence_less_actual_config_has_no_legacy_fallback(client_config):
-    assert not _runtime_seeds_match(
-        _point_config(_SEED_SET), client_config, _SEED_SET
-    )
+    assert not _runtime_seeds_match(_point_config(_SEED_SET), client_config, _SEED_SET)
 
 
 def test_real_client_config_seed_mismatch_reaches_public_validation(tmp_path):
@@ -322,7 +326,9 @@ def test_frame_classified_profile_skips_token_runtime_seed_checks(tmp_path):
 def test_point_load_pattern_prefers_resolved_client_value(
     tmp_path, client_config, declared_pattern, expected
 ):
-    declared = {} if declared_pattern is _OMITTED else {"load_pattern": declared_pattern}
+    declared = (
+        {} if declared_pattern is _OMITTED else {"load_pattern": declared_pattern}
+    )
     run_dir = write_run(
         tmp_path / "run",
         Run(
