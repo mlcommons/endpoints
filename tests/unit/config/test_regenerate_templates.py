@@ -14,6 +14,10 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+from inference_endpoint.commands.benchmark.cli import benchmark_app
+from inference_endpoint.config.schema import BenchmarkConfig, Settings
+from inference_endpoint.endpoint_client.config import HTTPClientConfig
 from pydantic import BaseModel, Field, model_validator
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -30,6 +34,30 @@ def _load_regenerate_templates():
     sys.modules["regenerate_templates"] = module
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.unit
+def test_cli_and_template_share_token_count_help(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("NO_COLOR", "1")
+    comments = _load_regenerate_templates()._collect_comments(BenchmarkConfig)
+    descriptions = {
+        "settings.client.stream_include_usage": HTTPClientConfig.model_fields[
+            "stream_include_usage"
+        ].description,
+        "settings.token_count_source": Settings.model_fields[
+            "token_count_source"
+        ].description,
+    }
+    with pytest.raises(SystemExit) as exc:
+        benchmark_app(["offline", "--help"])
+    assert exc.value.code == 0
+    output = capsys.readouterr().out
+    for path, description in descriptions.items():
+        assert description is not None
+        assert description in comments[path]
+        # Rich may wrap or render markup, so assert a distinctive prefix.
+        assert description.split(":")[0][:55] in output
 
 
 class TestDumpDefaultsSkipsBaseModelFactory:

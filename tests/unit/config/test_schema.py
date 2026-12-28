@@ -15,12 +15,15 @@
 
 """Tests for configuration schema models and validation."""
 
+import inspect
 import random
 import re
 
+import cyclopts
 import pytest
 from inference_endpoint import metrics
 from inference_endpoint.config import ruleset_registry
+from inference_endpoint.config import schema as config_schema
 from inference_endpoint.config.ruleset_registry import register_ruleset
 from inference_endpoint.config.rulesets.mlcommons.rules import RoundRuleset
 from inference_endpoint.config.runtime_settings import RuntimeSettings
@@ -46,8 +49,55 @@ from inference_endpoint.config.schema import (
     TestType,
 )
 from inference_endpoint.core.types import TokenCountSource
+from inference_endpoint.endpoint_client.config import HTTPClientConfig
 from inference_endpoint.exceptions import CLIError
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
+
+
+def _fields_with_parameter_help(model: type[BaseModel]) -> list[str]:
+    return [
+        name
+        for name, field in model.model_fields.items()
+        if any(
+            isinstance(metadata, cyclopts.Parameter) and metadata.help is not None
+            for metadata in field.metadata
+        )
+    ]
+
+
+@pytest.mark.unit
+def test_config_models_use_field_descriptions_for_cli_help():
+    """Avoid drift between cyclopts help and generated YAML comments."""
+    models = [
+        cls
+        for _, cls in inspect.getmembers(config_schema, inspect.isclass)
+        if issubclass(cls, BaseModel) and cls.__module__ == config_schema.__name__
+    ]
+    models.append(HTTPClientConfig)
+    offenders = {
+        model.__name__: fields
+        for model in models
+        if (fields := _fields_with_parameter_help(model))
+    }
+    assert not offenders, f"Move cyclopts.Parameter(help=...) to Field: {offenders}"
+
+
+@pytest.mark.unit
+def test_help_guard_detects_duplicate_and_help_only_fields():
+    from typing import Annotated
+
+    from pydantic import Field
+
+    class Example(BaseModel):
+        duplicate: Annotated[int, cyclopts.Parameter(help="old")] = Field(
+            1, description="new"
+        )
+        help_only: Annotated[int, cyclopts.Parameter(help="old")] = 2
+        description_only: Annotated[int, cyclopts.Parameter(alias="--good")] = Field(
+            3, description="good"
+        )
+
+    assert _fields_with_parameter_help(Example) == ["duplicate", "help_only"]
 
 
 class TestTokenCountSource:

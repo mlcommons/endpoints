@@ -263,8 +263,8 @@ class OSLDistribution(BaseModel):
     std: int | None = Field(None, description="Std deviation (NORMAL)")
     min: Annotated[
         int,
-        cyclopts.Parameter(alias="--min-output-tokens", help="Minimum output length"),
-    ] = 1
+        cyclopts.Parameter(alias="--min-output-tokens"),
+    ] = Field(1, description="Minimum output length")
     max: int = Field(2048, description="Maximum output length")
 
 
@@ -275,13 +275,13 @@ class ModelParams(BaseModel):
 
     name: Annotated[
         str,
-        cyclopts.Parameter(alias="--model", help="Model name", required=True),
-    ] = ""
+        cyclopts.Parameter(alias="--model", required=True),
+    ] = Field("", description="Model name")
     temperature: float | None = Field(None, description="Sampling temperature")
     seed: Annotated[
         int | None,
         cyclopts.Parameter(
-            alias="--seed", help="Random seed for reproducible sampling"
+            alias="--seed",
         ),
     ] = Field(None, description="Random seed for reproducible sampling")
     top_k: int | None = Field(None, description="Top-K sampling")
@@ -293,9 +293,9 @@ class ModelParams(BaseModel):
         None,
         description="Per-request chat-template kwargs forwarded to compatible servers.",
     )
-    max_new_tokens: Annotated[
-        int, cyclopts.Parameter(alias="--max-output-tokens", help="Max output tokens")
-    ] = 1024
+    max_new_tokens: Annotated[int, cyclopts.Parameter(alias="--max-output-tokens")] = (
+        Field(1024, description="Max output tokens")
+    )
     min_new_tokens: int = Field(
         1,
         ge=0,
@@ -312,15 +312,15 @@ class ModelParams(BaseModel):
     )
     streaming: Annotated[
         StreamingMode,
-        cyclopts.Parameter(alias="--streaming", help="Streaming mode: auto/on/off"),
-    ] = StreamingMode.AUTO
+        cyclopts.Parameter(alias="--streaming"),
+    ] = Field(StreamingMode.AUTO, description="Streaming mode: auto/on/off")
     tokenizer_name: Annotated[
         str | None,
-        cyclopts.Parameter(
-            alias="--tokenizer",
-            help="HF repo ID or local path for the tokenizer. Overrides model name for client-side token counting: every token metric when the primary basis is client, the client-basis ISL/OSL/TPOT blocks beside them otherwise.",
-        ),
-    ] = None
+        cyclopts.Parameter(alias="--tokenizer"),
+    ] = Field(
+        None,
+        description="HF repo ID or local path for the tokenizer. Overrides model name for client-side token counting: every token metric when the primary basis is client, the client-basis ISL/OSL/TPOT blocks beside them otherwise.",
+    )
 
     @model_validator(mode="after")
     def _validate_generation_lengths(self) -> Self:
@@ -444,9 +444,9 @@ class Dataset(BaseModel):
     type: DatasetType = Field(
         DatasetType.PERFORMANCE, description="Dataset purpose: performance or accuracy"
     )
-    path: Annotated[
-        str | None, cyclopts.Parameter(alias="--dataset", help="Dataset file path")
-    ] = None
+    path: Annotated[str | None, cyclopts.Parameter(alias="--dataset")] = Field(
+        None, description="Dataset file path"
+    )
     format: str | None = Field(None, description="Dataset format (auto-detected)")
     samples: int | None = Field(None, gt=0, description="Number of samples to use")
     eval_method: EvalMethod | None = Field(
@@ -632,8 +632,8 @@ class RuntimeConfig(BaseModel):
 
     n_samples_to_issue: Annotated[
         int | None,
-        cyclopts.Parameter(alias="--num-samples", help="Sample count override"),
-    ] = Field(None, gt=0)
+        cyclopts.Parameter(alias="--num-samples"),
+    ] = Field(None, gt=0, description="Sample count override")
     scheduler_random_seed: int = Field(42, description="Scheduler RNG seed")
     dataloader_random_seed: int = Field(
         42,
@@ -670,31 +670,31 @@ class LoadPattern(BaseModel):
 
     type: Annotated[
         LoadPatternType,
-        cyclopts.Parameter(name="--load-pattern", help="Load pattern type"),
-    ] = LoadPatternType.MAX_THROUGHPUT
-    target_qps: Annotated[
-        float | None, cyclopts.Parameter(alias="--target-qps", help="Target QPS")
-    ] = Field(None, gt=0)
+        cyclopts.Parameter(name="--load-pattern"),
+    ] = Field(LoadPatternType.MAX_THROUGHPUT, description="Load pattern type")
+    target_qps: Annotated[float | None, cyclopts.Parameter(alias="--target-qps")] = (
+        Field(None, gt=0, description="Target QPS")
+    )
     target_concurrency: Annotated[
         int | None,
-        cyclopts.Parameter(alias="--concurrency", help="Concurrent requests"),
-    ] = Field(None, gt=0)
+        cyclopts.Parameter(alias="--concurrency"),
+    ] = Field(None, gt=0, description="Concurrent requests")
 
     # TODO(vir): remove once the formal tail-cutting mechanism lands.
     use_legacy_loadgen_qps_metrics: Annotated[
         bool,
-        cyclopts.Parameter(
-            negative="--no-use-legacy-loadgen-qps-metrics",
-            help=(
-                "Only applies to the poisson load pattern. Report QPS/TPS using "
-                "the legacy MLPerf LoadGen Server 'completed' definition — (completed-1)/T "
-                "and tokens/T, T = first issued request to completion of the "
-                "last-issued request (see mlcommons/inference loadgen/results.cc). "
-                "--no-... uses endpoints-native completed/duration. Ignored for "
-                "non-poisson patterns."
-            ),
+        cyclopts.Parameter(negative="--no-use-legacy-loadgen-qps-metrics"),
+    ] = Field(
+        True,
+        description=(
+            "Only applies to the poisson load pattern. Report QPS/TPS using "
+            "the legacy MLPerf LoadGen Server 'completed' definition — (completed-1)/T "
+            "and tokens/T, T = first issued request to completion of the "
+            "last-issued request (see mlcommons/inference loadgen/results.cc). "
+            "--no-... uses endpoints-native completed/duration. Ignored for "
+            "non-poisson patterns."
         ),
-    ] = True
+    )
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -749,14 +749,13 @@ class WarmupConfig(BaseModel):
     enabled: Annotated[
         bool,
         cyclopts.Parameter(
-            alias="--warmup", help="Enable warmup phase before performance run"
+            alias="--warmup",
         ),
     ] = Field(False, description="Enable warmup phase before performance run")
     n_requests: Annotated[
         int | None,
         cyclopts.Parameter(
             alias="--warmup-requests",
-            help="Warmup request count (None = full dataset once)",
         ),
     ] = Field(None, gt=0, description="Warmup request count (None = full dataset once)")
     salt: Annotated[
@@ -774,7 +773,6 @@ class WarmupConfig(BaseModel):
         bool,
         cyclopts.Parameter(
             name="--warmup-drain",
-            help="Drain in-flight warmup requests before starting the performance phase",
         ),
     ] = Field(
         False,
@@ -784,7 +782,6 @@ class WarmupConfig(BaseModel):
         int,
         cyclopts.Parameter(
             alias="--warmup-seed",
-            help="RNG seed for warmup scheduling and sample ordering",
         ),
     ] = Field(42, description="RNG seed for warmup scheduling and sample ordering")
 
@@ -884,7 +881,6 @@ class ProfilingConfig(BaseModel):
         ProfilerEngine | None,
         cyclopts.Parameter(
             alias="--profile",
-            help="Profile the named inference engine around the performance phase",
         ),
     ] = Field(
         None,
@@ -894,8 +890,6 @@ class ProfilingConfig(BaseModel):
         list[str] | None,
         cyclopts.Parameter(
             alias="--profile-urls",
-            help="Override URL(s) for profiler triggers; "
-            "defaults to endpoint_config.endpoints",
             negative="",
         ),
     ] = Field(
@@ -938,9 +932,11 @@ class EarlyStoppingConfig(BaseModel):
         bool,
         cyclopts.Parameter(
             alias="--early-stopping",  # --no-early-stopping is the meaningful opt-out
-            help="Report MLPerf early-stopping percentile estimates for TTFT/TPOT/latency",
         ),
-    ] = Field(True, description="Early-stopping percentile estimates (default on)")
+    ] = Field(
+        True,
+        description="Report MLPerf early-stopping percentile estimates for TTFT/TPOT/latency",
+    )
 
 
 @cyclopts.Parameter(name="*")
@@ -967,9 +963,8 @@ class SteadyStateConfig(BaseModel):
         # single-field option models.
         cyclopts.Parameter(
             name="--steady-state",
-            help="Detect the run's steady window and report it",
         ),
-    ] = Field(False, description="Steady-state window detection (default off)")
+    ] = Field(False, description="Detect the run's steady window and report it")
 
 
 @cyclopts.Parameter(name="*")
@@ -1010,22 +1005,14 @@ class Settings(WithUpdatesMixin, BaseModel):
         bool,
         cyclopts.Parameter(
             alias="--metrics-isl",
-            help="Collect input sequence length (ISL) metrics",
         ),
     ] = Field(
         True,
-        description="Collect input sequence length (ISL) metrics (default: true).",
+        description="Collect input sequence length (ISL) metrics.",
     )
     token_count_source: Annotated[
         TokenCountSource,
-        cyclopts.Parameter(
-            alias="--token-count-source",
-            help=(
-                "Primary basis for ISL/OSL/TPS/TPOT: "
-                "server (endpoint usage) or client (tokenizer). "
-                "The other basis is reported beside it"
-            ),
-        ),
+        cyclopts.Parameter(alias="--token-count-source"),
     ] = Field(
         TokenCountSource.CLIENT,
         description=(
@@ -1074,20 +1061,18 @@ class EndpointConfig(BaseModel):
 
     endpoints: Annotated[
         list[str],
-        cyclopts.Parameter(alias="--endpoints", help="Endpoint URL(s)", negative=""),
+        cyclopts.Parameter(alias="--endpoints", negative=""),
     ] = Field(
         min_length=1,
         description="Endpoint URL(s). Must include scheme, e.g. 'http://host:port'.",
     )
-    api_key: Annotated[
-        str | None, cyclopts.Parameter(alias="--api-key", help="API key")
-    ] = None
+    api_key: Annotated[str | None, cyclopts.Parameter(alias="--api-key")] = Field(
+        None, description="API key"
+    )
     api_type: Annotated[
         APIType,
-        cyclopts.Parameter(
-            alias="--api-type", help="API type: openai, sglang, or videogen"
-        ),
-    ] = APIType.OPENAI
+        cyclopts.Parameter(alias="--api-type"),
+    ] = Field(APIType.OPENAI, description="API type: openai, sglang, or videogen")
 
     @field_validator("endpoints", mode="after")
     @classmethod
@@ -1134,19 +1119,16 @@ class BenchmarkConfig(WithUpdatesMixin, BaseModel):
     endpoint_config: EndpointConfig
     report_dir: Annotated[
         Path | None,
-        cyclopts.Parameter(alias="--report-dir", help="Report output directory"),
-    ] = None
+        cyclopts.Parameter(alias="--report-dir"),
+    ] = Field(None, description="Report output directory")
     # verbose is handled by cyclopts meta app (-v flag), not here
     verbose: Annotated[bool, cyclopts.Parameter(show=False)] = Field(
         False, description="Enable verbose logging"
     )
     enable_cpu_affinity: Annotated[
         bool,
-        cyclopts.Parameter(
-            negative="--no-cpu-affinity",
-            help="NUMA-aware CPU pinning",
-        ),
-    ] = True
+        cyclopts.Parameter(negative="--no-cpu-affinity"),
+    ] = Field(True, description="NUMA-aware CPU pinning")
     audit: Annotated[AuditConfig | None, cyclopts.Parameter(show=False)] = Field(
         None,
         description="Compliance audit config (YAML only). When set, runs the audit after the main benchmark.",
