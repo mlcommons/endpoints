@@ -19,6 +19,7 @@ import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import msgspec
 import pytest
 from inference_endpoint.core.types import Query
 from inference_endpoint.endpoint_client import worker as worker_mod
@@ -168,3 +169,53 @@ async def test_encode_failure_is_the_query_error_result(monkeypatch):
     assert error.id == "q0"
     assert error.error.error_type == "ValueError"
     worker._pool.acquire.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_type", ["openai", "openai_completions"])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("n", [1, 2])
+async def test_usage_requires_single_choice_request(api_type, stream, n):
+    """The wire may expose only choice zero even for an n=2 request."""
+    worker = _worker(api_type=api_type)
+    req = worker._prepare_request(
+        Query(
+            id="q", data={"prompt": "hi", "input_tokens": [1], "n": n, "stream": stream}
+        )
+    )
+    req.connection = MagicMock()
+    protocol = req.connection.protocol
+    usage = {"prompt_tokens": 10, "completion_tokens": 42}
+    choice = {"index": 0, "finish_reason": "stop"}
+    if api_type == "openai":
+        choice["delta" if stream else "message"] = {"role": "assistant", "content": "A"}
+    else:
+        choice["text"] = "A"
+    if stream:
+
+        async def body():
+            for frame in ({"choices": [choice]}, {"choices": [], "usage": usage}):
+                yield [b"data: " + msgspec.json.encode(frame) + b"\n\n"]
+            yield [b"data: [DONE]\n\n"]
+
+        protocol.iter_body = body
+        await worker._handle_streaming_body(req)
+    else:
+        protocol.read_body = AsyncMock(
+            return_value=msgspec.json.encode(
+                {
+                    "id": "q",
+                    "created": 1,
+                    "model": "m",
+                    "choices": [choice],
+                    "usage": usage,
+                }
+            )
+        )
+        await worker._handle_non_streaming_body(req)
+    result = worker._responses.send.call_args.args[0]
+    assert result.metadata["finish_reason"] == "stop"
+    assert {k: result.metadata[k] for k in usage if k in result.metadata} == (
+        usage if n == 1 else {}
+    )

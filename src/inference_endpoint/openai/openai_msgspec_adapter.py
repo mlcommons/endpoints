@@ -47,6 +47,7 @@ from .types import (
     ChatMessage,
     SSEChoice,
     SSEMessage,
+    choice_zero,
     requests_multiple_choices,
 )
 
@@ -131,14 +132,9 @@ class OpenAIMsgspecAdapter(HttpRequestAdapter):
 
     @classmethod
     def decode_sse_message(cls, json_bytes: bytes) -> SSEChoice | SSEMessage | None:
-        """Decode an SSE frame to the part of it the accumulator consumes.
-
-        Returns the first ``SSEChoice`` for a frame without usage (the common
-        case), ``None`` for a frame with neither usage nor choices, and the
-        whole ``SSEMessage`` for a frame that carries usage.
-        """
+        """Keep multi-choice and usage frames intact, otherwise unwrap a singleton."""
         msg = cls._sse_decoder.decode(json_bytes)
-        if msg.usage is None:
+        if msg.usage is None and len(msg.choices) <= 1:
             return msg.choices[0] if msg.choices else None
         return msg
 
@@ -231,13 +227,11 @@ class OpenAIMsgspecAdapter(HttpRequestAdapter):
         cls, response: ChatCompletionResponse, result_id: str | None = None
     ) -> QueryResult:
         """Convert an OpenAI response struct to a QueryResult."""
-        if not response.choices:
-            raise ValueError("Response must contain at least one choice")
-
-        message = response.choices[0].message
+        choice = choice_zero(response.choices)
+        message = choice.message
         metadata: dict[str, Any] = {}
-        if response.choices[0].finish_reason:
-            metadata["finish_reason"] = response.choices[0].finish_reason
+        if choice.finish_reason:
+            metadata["finish_reason"] = choice.finish_reason
         if message.tool_calls:
             metadata["tool_calls"] = message.tool_calls
         # Usage sums every choice while only the first is measured.

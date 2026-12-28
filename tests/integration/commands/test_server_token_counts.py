@@ -134,6 +134,36 @@ def _config(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("streaming", [StreamingMode.ON, StreamingMode.OFF])
+def test_client_multi_choice_omits_server_metrics(
+    recording_echo_server_factory, tmp_path, streaming
+):
+    """The echo returns one choice and usage even when n requests two."""
+    server = recording_echo_server_factory()
+    dataset = _rows(tmp_path / "p.jsonl", [{"prompt": p, "n": 2} for p in _PROMPTS])
+    report = tmp_path / "r"
+    run_benchmark(
+        _config(
+            server.url,
+            dataset,
+            report,
+            source=TokenCountSource.CLIENT,
+            streaming=streaming,
+        ),
+        TestMode.PERF,
+    )
+    assert [body["n"] for body in server.bodies] == [2] * 8
+    assert all(body.get("stream_options") is None for body in server.bodies)
+    summary = _summary(report)
+    assert summary["complete"] is True
+    assert summary["n_samples_missing_usage"] == 8
+    assert summary["output_sequence_lengths"]["total"] == 96
+    assert summary["output_sequence_lengths_server"] is None
+    assert summary["tps_server"] is None
+    assert summary["osl_paired"] is None
+
+
+@pytest.mark.integration
 def test_missing_usage_exits_4_and_writes_artifacts(
     recording_echo_server_factory, tmp_path
 ):

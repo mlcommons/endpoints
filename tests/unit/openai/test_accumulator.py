@@ -461,9 +461,37 @@ def test_usage_bearing_frame_with_two_choices_drops_counts(adapter, choice):
             },
         ],
     )
-    # Each frame contributes only its first choice to the output.
+    # Only choice zero contributes to the output.
     assert result.response_output.output == ("a", "b")
     assert _counts(result.metadata) == {}
+
+
+@pytest.mark.unit
+@_WIRE_ADAPTERS
+def test_interleaved_choices_measure_only_index_zero(adapter, choice):
+    acc = OpenAISSEAccumulator("qid", stream_all_chunks=False)
+    frames = [
+        {"choices": [choice("B", index=1)]},
+        {"choices": [choice("A", index=0)]},
+        {
+            "choices": [
+                choice("Y", index=1, finish_reason="length"),
+                choice("X", index=0, finish_reason="stop"),
+            ]
+        },
+        {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 42}},
+    ]
+    chunks = [
+        acc.add_chunk(adapter.decode_sse_message(msgspec.json.encode(f)))
+        for f in frames
+    ]
+    result = acc.get_final_output()
+    assert (result.response_output.output, _counts(result.metadata)) == (("A", "X"), {})
+    assert chunks[0] is None
+    assert chunks[1].metadata["first_chunk"]
+    assert chunks[1].response_chunk == "A"
+    assert result.response_output.as_message_parts_after_first_chunk()[0] == "X"
+    assert result.metadata["finish_reason"] == "stop"
 
 
 @pytest.mark.unit

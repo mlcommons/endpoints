@@ -107,10 +107,10 @@ class HttpRequestAdapter(ABC):
         Decode SSE message and return adapter-specific chunk object.
 
         The OpenAI adapters (chat and completions) return
-        ``SSEChoice | SSEMessage | None``: the first ``SSEChoice`` for a frame
-        without ``usage`` (the common case), ``None`` for a frame with neither
-        usage nor choices, and the whole ``SSEMessage`` for a frame that
-        carries usage. A malformed ``usage`` value never fails the decode;
+        ``SSEChoice | SSEMessage | None``: a single ``SSEChoice`` for a frame
+        with one choice and no usage, ``None`` for an empty frame, and the
+        whole ``SSEMessage`` for multiple choices or any usage.
+        A malformed ``usage`` value never fails the decode;
         counts are validated when the accumulator captures them.
 
         Args:

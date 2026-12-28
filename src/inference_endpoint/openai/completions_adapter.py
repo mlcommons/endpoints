@@ -42,6 +42,7 @@ from .types import (
     TextCompletionRequest,
     TextCompletionResponse,
     TextCompletionSSEMessage,
+    choice_zero,
     requests_multiple_choices,
 )
 
@@ -120,9 +121,7 @@ class OpenAITextCompletionsAdapter(HttpRequestAdapter):
     @classmethod
     def decode_response(cls, response_bytes: bytes, query_id: str) -> QueryResult:
         resp = cls._response_decoder.decode(response_bytes)
-        if not resp.choices:
-            raise ValueError("Response must contain at least one choice")
-        choice = resp.choices[0]
+        choice = choice_zero(resp.choices)
         metadata: dict[str, Any] = {}
         if choice.finish_reason:
             metadata["finish_reason"] = choice.finish_reason
@@ -137,25 +136,24 @@ class OpenAITextCompletionsAdapter(HttpRequestAdapter):
 
     @classmethod
     def decode_sse_message(cls, json_bytes: bytes) -> SSEChoice | SSEMessage | None:
-        """Decode an SSE frame to the chat-shaped part the accumulator consumes.
-
-        Returns an ``SSEChoice`` built from the first choice for a frame without
-        usage (the common case), ``None`` for a frame with neither usage nor
-        choices, and an ``SSEMessage`` carrying every choice and the usage for
-        a frame that carries usage.
-        """
+        """Keep multi-choice and usage frames intact, otherwise unwrap a singleton."""
         msg = cls._sse_decoder.decode(json_bytes)
-        if msg.usage is None:
+        if msg.usage is None and len(msg.choices) <= 1:
             if not msg.choices:
                 return None
             choice = msg.choices[0]
             return SSEChoice(
+                index=choice.index,
                 delta=SSEDelta(content=choice.text),
                 finish_reason=choice.finish_reason,
             )
         return SSEMessage(
             choices=tuple(
-                SSEChoice(delta=SSEDelta(content=c.text), finish_reason=c.finish_reason)
+                SSEChoice(
+                    index=c.index,
+                    delta=SSEDelta(content=c.text),
+                    finish_reason=c.finish_reason,
+                )
                 for c in msg.choices
             ),
             usage=msg.usage,

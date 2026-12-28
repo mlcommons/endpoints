@@ -277,8 +277,8 @@ class TestOpenAITextCompletionsAdapterDecodeResponse:
             "created": 1,
             "model": "m",
             "choices": [
-                {"index": 0, "text": "hi", "finish_reason": "stop"},
                 {"index": 1, "text": "yo", "finish_reason": "stop"},
+                {"index": 0, "text": "hi", "finish_reason": "stop"},
             ],
             "usage": {"prompt_tokens": 4, "completion_tokens": 4, "total_tokens": 8},
         }
@@ -351,12 +351,17 @@ class TestOpenAITextCompletionsAdapterDecodeSSE:
             ),
             pytest.param(
                 {"choices": [{"index": 1, "text": "tok"}]},
-                SSEChoice(delta=SSEDelta(content="tok")),
+                SSEChoice(index=1, delta=SSEDelta(content="tok")),
                 id="second-choice-index-no-usage",
             ),
             pytest.param(
                 {"choices": [{"index": 0, "text": "a"}, {"index": 1, "text": "b"}]},
-                SSEChoice(delta=SSEDelta(content="a")),
+                SSEMessage(
+                    choices=(
+                        SSEChoice(delta=SSEDelta(content="a")),
+                        SSEChoice(index=1, delta=SSEDelta(content="b")),
+                    )
+                ),
                 id="two-choices-no-usage",
             ),
             pytest.param(
@@ -367,7 +372,7 @@ class TestOpenAITextCompletionsAdapterDecodeSSE:
                 SSEMessage(
                     choices=(
                         SSEChoice(delta=SSEDelta(content="a")),
-                        SSEChoice(delta=SSEDelta(content="b")),
+                        SSEChoice(index=1, delta=SSEDelta(content="b")),
                     ),
                     usage={"prompt_tokens": 5, "completion_tokens": 9},
                 ),

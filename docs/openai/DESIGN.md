@@ -90,11 +90,11 @@ its own `try`.
 **Carrier rule.** A frame can hold choices, usage, both or neither, and the
 return value says which:
 
-| Frame                                | Returned               |
-| ------------------------------------ | ---------------------- |
-| choices, no usage (the common frame) | the first `SSEChoice`  |
-| neither usage nor choices            | `None`                 |
-| usage (with or without choices)      | the whole `SSEMessage` |
+| Frame                         | Returned               |
+| ----------------------------- | ---------------------- |
+| one choice, no usage          | the sole `SSEChoice`   |
+| neither usage nor choices     | `None`                 |
+| multiple choices or any usage | the whole `SSEMessage` |
 
 `usage` is typed `object` on `SSEMessage`, `TextCompletionSSEMessage`,
 `ChatCompletionResponse` and `TextCompletionResponse`: msgspec decodes any JSON
@@ -121,22 +121,23 @@ emitted (None otherwise). `get_final_output()` returns the assembled
 `QueryResult` after the stream is complete, so state is isolated per request
 rather than shared across a connection.
 
-`OpenAISSEAccumulator` treats usage as metadata only. A usage frame never
+`OpenAISSEAccumulator` treats usage as metadata only. A usage-only frame never
 creates a `StreamChunk`, sets `first_chunk` or touches the entry-zero TPOT
 boundary. Each count keeps the last well-formed value seen, per field, so a
 later frame with missing, null or malformed counts cannot erase earlier ones.
 `get_final_output()` puts `prompt_tokens` and `completion_tokens` in
 `QueryResult.metadata` when reported, and the non-streaming
 `from_endpoint_response`/`decode_response` paths copy `response.usage` the same
-way. Usage sums the tokens of every choice while only the first choice is
-measured, so a non-streaming response reports counts only with exactly one
-choice, and a stream whose usage-bearing frame holds several choices reports
-none. `n > 1` rows are kept from streaming usage on the request side: the
-adapters omit `stream_options` for them, and a server-primary run rejects them
-at setup. Known limitation: a server that forces usage on every stream (e.g.
-vLLM `--enable-force-include-usage`) still reports summed counts for an `n > 1`
-stream whose frames each carry one choice. The counts are plain ints because
-`QueryResult` is an `array_like` struct that cannot gain fields.
+way. Both paths measure choice index zero regardless of response order. An
+omitted SSE index defaults to zero. Other indices cannot trigger a first chunk
+or contribute content, reasoning, tool calls or a finish reason.
+
+A response with multiple choices or a stream revealing another choice in any
+frame excludes both server counts. For `n > 1` the worker also removes both
+counts before publishing the result, even if the server only returns choice zero
+and forces a usage trailer. The adapters omit `stream_options` for these
+requests, and server-primary runs reject them at setup. The counts are plain
+ints because `QueryResult` is an `array_like` struct that cannot gain fields.
 
 **Requesting usage.** `encode_query(query, *, include_usage=)` receives the
 run's `settings.client.stream_include_usage` (on by default;

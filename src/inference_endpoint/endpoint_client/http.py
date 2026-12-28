@@ -813,9 +813,11 @@ class InFlightRequest:
         http_bytes: Serialized HTTP request for socket.write().
         is_streaming: Whether this is a streaming (SSE) request or not.
         connection: PooledConnection assigned to this request (set once request is fired).
+        multiple_choices: Whether an OpenAI request asks for more than one choice.
     """
 
     query_id: str
     http_bytes: bytes
     is_streaming: bool
     connection: PooledConnection = field(default=None, repr=False)  # type: ignore[assignment]
+    multiple_choices: bool = False
