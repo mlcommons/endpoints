@@ -19,12 +19,16 @@ Core type definitions for the MLPerf Inference Endpoint Benchmarking System.
 This module defines the basic data structures used throughout the system.
 """
 
+import logging
+import reprlib
 import time
 import uuid
 from enum import Enum
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import msgspec
+
+logger = logging.getLogger(__name__)
 
 
 class APIType(str, Enum):
@@ -52,6 +56,43 @@ class APIType(str, Enum):
                 return "v1/videos/generations"
             case _:
                 raise ValueError(f"Invalid API type: {self}")
+
+
+class TokenCountSource(str, Enum):
+    """The basis a token count is measured on.
+
+    - SERVER: the endpoint's per-request ``usage``
+    - CLIENT: the local tokenizer
+
+    A run has one primary basis, whose series and report keys keep their base
+    name; ``other`` names the sibling basis, whose keys are suffixed (see
+    ``basis_key``).
+    """
+
+    SERVER = "server"
+    CLIENT = "client"
+
+    @property
+    def other(self) -> "TokenCountSource":
+        """The opposite basis."""
+        if self is TokenCountSource.SERVER:
+            return TokenCountSource.CLIENT
+        return TokenCountSource.SERVER
+
+
+def basis_key(base: str, basis: TokenCountSource, *, primary: TokenCountSource) -> str:
+    """Name ``base`` on ``basis``: unchanged on the primary basis, else suffixed.
+
+    Setup, registration and report time only; never call this per sample.
+    """
+    return base if basis is primary else f"{base}_{basis.value}"
+
+
+# Bounds of the HDR histogram behind every token-count series. A count above
+# ``TOKEN_HDR_HIGH`` cannot be recorded, so it is also the largest well-formed
+# count (see ``well_formed_count``).
+TOKEN_HDR_LOW: Final[int] = 1
+TOKEN_HDR_HIGH: Final[int] = 10_000_000  # 10M tokens
 
 
 class QueryStatus(Enum):
@@ -122,7 +163,13 @@ class TextModelOutput(
     """Structured output from a text model.
 
     Supports main output, optional reasoning (e.g. chain-of-thought), and tool calls.
-    Each field may be a string (non-streaming) or tuple of strings (streaming chunks).
+    Text fields are strings for non-streaming responses or tuples for streaming.
+    Entry zero in every streamed field belongs to the same first meaningful delta.
+    Fields that start later use an empty first entry ("" for text, () for tools).
+    Remaining entries hold the tail; text entries may be aggregated. Tool calls
+    are a flat tuple for non-streaming or a tuple of delta batches for streaming.
+    A str output beside streamed reasoning is the joined-content layout of
+    existing event logs; all of that output follows the first delta.
 
     AT-RISK (gc=False): Has mutable container field `tool_calls`. Any change that
     mutates `tool_calls` after construction or stores cyclic references in it
@@ -182,38 +229,13 @@ class TextModelOutput(
         For non-streaming (str fields), there is no "first chunk" concept so
         this returns an empty string.
 
-        Streamed tool-call chunks are merged after dropping the first tool-call
-        chunk when the response starts with a pure tool-call delta.
+        All streamed fields exclude entry zero, including tool-call batches.
         """
-        parts: list[str] = []
-        if self.reasoning:
-            if isinstance(self.reasoning, tuple) and len(self.reasoning) > 1:
-                parts.extend(self.reasoning[1:])
-            # str reasoning: single chunk, skip entirely (it IS the first chunk)
-        if self.output:
-            if isinstance(self.output, str):
-                # Non-streaming: if reasoning was present and was the first chunk,
-                # include the full output. Otherwise no first chunk to skip.
-                if parts or (self.reasoning and isinstance(self.reasoning, tuple)):
-                    parts.append(self.output)
-            elif isinstance(self.output, tuple):
-                if parts or self.reasoning:
-                    # First chunk was in reasoning; include all output chunks.
-                    parts.extend(self.output)
-                elif len(self.output) > 1:
-                    # No reasoning; first chunk is output[0], skip it.
-                    parts.extend(self.output[1:])
-        tool_calls = self.tool_calls
-        if (
-            tool_calls
-            and isinstance(tool_calls[0], list | tuple)
-            and not (self.output or self.reasoning)
-        ):
-            tool_calls = tool_calls[1:]
-        merged_tool_calls = merge_tool_calls(tool_calls)
-        if merged_tool_calls:
-            parts.append(msgspec.json.encode(list(merged_tool_calls)).decode())
-        return "".join(parts)
+        content, reasoning, tool_calls = self.as_message_parts_after_first_chunk()
+        text = (reasoning or "") + content
+        if tool_calls:
+            text += msgspec.json.encode(list(tool_calls)).decode()
+        return text
 
     def as_message_parts(
         self,
@@ -236,38 +258,23 @@ class TextModelOutput(
     def as_message_parts_after_first_chunk(
         self,
     ) -> tuple[str, str | None, TOOL_CALLS_TYPE | None]:
-        """Return message parts emitted after the first stream chunk."""
-        reasoning_after: str | None = None
-        if isinstance(self.reasoning, tuple) and len(self.reasoning) > 1:
-            reasoning_after = "".join(self.reasoning[1:])
-
-        # has_reasoning_tail: reasoning[1:] is non-empty (mirrors `parts` logic in text_after_first_chunk)
-        has_reasoning_tail = reasoning_after is not None
-
-        content_after = ""
-        if self.output:
-            if isinstance(self.output, str):
-                # Include if reasoning is any non-empty tuple (it was the first chunk)
-                if has_reasoning_tail or (
-                    self.reasoning and isinstance(self.reasoning, tuple)
-                ):
-                    content_after = self.output
-            elif isinstance(self.output, tuple):
-                if has_reasoning_tail or self.reasoning:
-                    # First chunk was in reasoning; include all output chunks.
-                    content_after = "".join(self.output)
-                elif len(self.output) > 1:
-                    # No reasoning; first chunk is output[0], skip it.
-                    content_after = "".join(self.output[1:])
-
-        tool_calls = self.tool_calls
-        if (
-            tool_calls
-            and isinstance(tool_calls[0], list | tuple)
-            and not (self.output or self.reasoning)
-        ):
-            tool_calls = tool_calls[1:]
-        return content_after, reasoning_after, merge_tool_calls(tool_calls)
+        """Drop the aligned first entry in each streamed field for TPOT."""
+        if isinstance(self.output, tuple):
+            content = "".join(self.output[1:])
+        elif isinstance(self.reasoning, tuple) and self.reasoning:
+            # Joined-content layout of existing event logs (see class docstring).
+            content = self.output
+        else:
+            content = ""
+        reasoning = (
+            "".join(self.reasoning[1:]) or None
+            if isinstance(self.reasoning, tuple)
+            else None
+        )
+        tool_calls = None
+        if self.tool_calls and isinstance(self.tool_calls[0], list | tuple):
+            tool_calls = merge_tool_calls(self.tool_calls[1:])
+        return content, reasoning, tool_calls
 
 
 OUTPUT_TYPE = TextModelOutput
@@ -340,6 +347,52 @@ class ErrorData(
         )
 
 
+class PhaseType(str, Enum):
+    """Phase types control tracking and reporting behavior.
+
+    This lives in core because ``PhaseData`` carries it over the metrics wire.
+    The metrics aggregator and standalone detector need it, and importing it
+    from the load generator would pull that import graph into the metrics
+    subprocess.
+    """
+
+    PERFORMANCE = "performance"
+    ACCURACY = "accuracy"
+    WARMUP = "warmup"
+
+
+class PhaseData(
+    msgspec.Struct,
+    tag=True,
+    kw_only=True,
+    frozen=True,
+    omit_defaults=True,
+    array_like=True,
+    gc=False,
+):  # type: ignore[call-arg]
+    """Data carried by a ``PHASE_START`` event.
+
+    All fields are scalar, so ``gc=False`` is safe.
+
+    ``num_turns`` has the same meaning for single-turn and agentic workloads:
+    turns issued in one pass over the dataset. A turn is a sample. Single-turn
+    workloads report the sample count for a pass. Agentic workloads report every
+    turn across every conversation. ``num_trajectories`` carries the conversation
+    count, so mean turns per trajectory is derivable.
+
+    Attributes:
+        phase_type: Which phase this is.
+        drain_after: Whether in-flight requests are drained before the next phase.
+        num_turns: Turns (samples) issued in one pass over the dataset.
+        num_trajectories: Conversations, for agentic workloads; 0 otherwise.
+    """
+
+    phase_type: PhaseType
+    drain_after: bool
+    num_turns: int
+    num_trajectories: int = 0
+
+
 class Query(
     msgspec.Struct,
     frozen=True,
@@ -376,8 +429,8 @@ class Query(
         instead of {"id": ..., "data": ..., ...}). Provides ~6-50% size reduction and
         ~6-29% ser/des speedup for ZMQ transport depending on payload size.
 
-        omit_defaults=True: Fields with default values are omitted during encoding,
-        further reducing message size for queries with empty headers.
+        omit_defaults=True: Has no effect together with array_like=True, which always
+        encodes every field; kept for intent only.
     """
 
     id: str = msgspec.field(default_factory=lambda: str(uuid.uuid4()))
@@ -425,8 +478,9 @@ class QueryResult(
         gc=False: Safe because metadata contains only scalar key-value pairs.
         Do NOT store cyclic references in metadata or response_output fields.
 
-        omit_defaults=True: Fields with static defaults (ie. those NOT using default_factory)
-        are omitted if value equals default.
+        omit_defaults=True: Has no effect together with array_like=True, which always
+        encodes every field; kept for intent only. Do NOT add fields: carry extra
+        per-response data (e.g. server token counts) in metadata.
 
         array_like=True: Encodes as array instead of object (e.g. ["id", "chunk", false, {}]
         instead of {"id": ..., "response_chunk": ..., ...}). Reduces payload size.
@@ -465,6 +519,86 @@ class QueryResult(
             return "<EMPTY>"
 
 
+# ``QueryResult.metadata`` keys carrying the server's per-request token usage.
+PROMPT_TOKENS_KEY: Final = "prompt_tokens"
+COMPLETION_TOKENS_KEY: Final = "completion_tokens"
+
+
+def well_formed_count(value: object) -> int | None:
+    """Return ``value`` if it is a usable token count, else ``None``.
+
+    Only an exact ``int`` in ``[0, TOKEN_HDR_HIGH]`` qualifies: ``bool`` (an
+    ``int`` subclass), floats, strings, negatives and out-of-range counts do not.
+    """
+    # Exact type check: ``isinstance`` would accept ``bool``.
+    if type(value) is int and 0 <= value <= TOKEN_HDR_HIGH:  # noqa: E721
+        return value
+    return None
+
+
+# A malformed ``usage`` comes from the endpoint, so it recurs on every response:
+# warn on the first one only, once per process (each HTTP worker is its own
+# process), never per frame.
+_malformed_usage_warned = False
+
+
+def _warn_malformed_usage(what: str, value: object) -> None:
+    global _malformed_usage_warned
+    if _malformed_usage_warned:
+        return
+    _malformed_usage_warned = True
+    logger.warning(
+        "Ignoring malformed server usage %s: %s (type '%s'); token counts must be "
+        "ints in [0, %d]. Further malformed usage values are not logged.",
+        what,
+        reprlib.repr(value),
+        type(value).__name__,
+        TOKEN_HDR_HIGH,
+    )
+
+
+def server_usage_count(value: object, key: str) -> int | None:
+    """``well_formed_count`` for a count the server reported under ``key``.
+
+    A non-null value that is not well formed triggers the once-per-process
+    malformed-usage warning; null (absent) does not.
+    """
+    count = well_formed_count(value)
+    if count is None and value is not None:
+        _warn_malformed_usage(f"'{key}'", value)
+    return count
+
+
+def server_usage_counts(usage: object) -> tuple[int | None, int | None]:
+    """Read ``(prompt_tokens, completion_tokens)`` from a JSON ``usage`` object.
+
+    Each count goes through ``server_usage_count``. A non-null ``usage`` that is
+    not a ``dict`` yields ``(None, None)`` and triggers the once-per-process
+    malformed-usage warning.
+    """
+    if usage is None:
+        return None, None
+    if not isinstance(usage, dict):
+        _warn_malformed_usage("object", usage)
+        return None, None
+    return (
+        server_usage_count(usage.get(PROMPT_TOKENS_KEY), PROMPT_TOKENS_KEY),
+        server_usage_count(usage.get(COMPLETION_TOKENS_KEY), COMPLETION_TOKENS_KEY),
+    )
+
+
+def put_server_usage(
+    metadata: dict[str, Any],
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+) -> None:
+    """Write each non-``None`` count into ``metadata`` under its usage key."""
+    if prompt_tokens is not None:
+        metadata[PROMPT_TOKENS_KEY] = prompt_tokens
+    if completion_tokens is not None:
+        metadata[COMPLETION_TOKENS_KEY] = completion_tokens
+
+
 class StreamChunk(
     msgspec.Struct,
     tag="stream_chunk",
@@ -492,8 +626,9 @@ class StreamChunk(
         gc=False: Safe because metadata contains only scalar key-value pairs.
         Do NOT store cyclic references in metadata field.
 
-        omit_defaults=True: Fields with static defaults (ie. those NOT using default_factory)
-        are omitted if value equals default.
+        omit_defaults=True: Has no effect together with array_like=True, which always
+        encodes every field; kept for intent only. Do NOT add fields: carry extra
+        data in metadata.
 
         array_like=True: Encodes as array instead of object (e.g. ["id", "chunk", {}]
         instead of {"id": ..., "response_chunk": ..., ...}). Reduces payload size.

@@ -1,17 +1,28 @@
 # Utils — Design Spec
 
-> Shared helpers (logging setup, version, tokenizer utilities) and a standalone HTTP benchmarking tool. The core helper modules have no dependencies on other project subpackages.
+> Shared helpers (logging setup, version, tokenizer utilities) and a standalone
+> HTTP benchmarking tool. The core helper modules have no dependencies on other
+> project subpackages.
 
-**Component specs:** [async_utils](../async_utils/DESIGN.md) · [commands](../commands/DESIGN.md) · [config](../config/DESIGN.md) · [core](../core/DESIGN.md) · [dataset_manager](../dataset_manager/DESIGN.md) · [endpoint_client](../endpoint_client/DESIGN.md) · [evaluation](../evaluation/DESIGN.md) · [load_generator](../load_generator/DESIGN.md) · [metrics](../metrics/DESIGN.md) · [openai](../openai/DESIGN.md) · [plugins](../plugins/DESIGN.md) · [profiling](../profiling/DESIGN.md) · [sglang](../sglang/DESIGN.md) · [testing](../testing/DESIGN.md) · **utils**
+**Component specs:** [async_utils](../async_utils/DESIGN.md) ·
+[commands](../commands/DESIGN.md) · [config](../config/DESIGN.md) ·
+[core](../core/DESIGN.md) · [dataset_manager](../dataset_manager/DESIGN.md) ·
+[endpoint_client](../endpoint_client/DESIGN.md) ·
+[evaluation](../evaluation/DESIGN.md) ·
+[load_generator](../load_generator/DESIGN.md) · [metrics](../metrics/DESIGN.md)
+· [openai](../openai/DESIGN.md) · [plugins](../plugins/DESIGN.md) ·
+[profiling](../profiling/DESIGN.md) · [sglang](../sglang/DESIGN.md) ·
+[testing](../testing/DESIGN.md) · **utils**
 
 ---
 
 ## Overview
 
-`utils/` contains shared utilities that do not belong to any specific component. The core of this
-package is a set of stateless helper modules with no cross-component dependencies.
-`benchmark_httpclient.py` is a standalone benchmarking tool that lives here for convenience but
-does import from other `inference_endpoint` subpackages.
+`utils/` contains shared utilities that do not belong to any specific component.
+The core of this package is a set of stateless helper modules with no
+cross-component dependencies. `benchmark_httpclient.py` is a standalone
+benchmarking tool that lives here for convenience but does import from other
+`inference_endpoint` subpackages.
 
 ## Files
 
@@ -26,17 +37,22 @@ does import from other `inference_endpoint` subpackages.
 
 **No cross-imports from `utils/` helper modules**
 
-`logging.py` and `dataset_utils.py` stay lightweight and broadly reusable. `version.py` is also
-small, but it intentionally imports `inference_endpoint.__version__` and shells out to `git` to
-report build metadata. `benchmark_httpclient.py` is exempt entirely: it is a standalone tool, not
-a reusable helper.
+`logging.py` and `dataset_utils.py` stay lightweight and broadly reusable.
+`version.py` is also small, but it intentionally imports
+`inference_endpoint.__version__` and resolves the source SHA to report build
+metadata: a live `git` query of its own checkout, or, only outside a git
+checkout, the `ENDPOINTS_GIT_SHA` env var. It is resolved once per process.
+`benchmark_httpclient.py` is exempt entirely: it is a standalone tool, not a
+reusable helper.
 
 **`benchmark_httpclient.py` is a standalone tool**
 
-This module benchmarks the raw HTTP client throughput independent of the load generator and
-scheduler. It is useful for diagnosing whether performance bottlenecks are in the client layer
-or in the scheduling/coordination layer. For broader tuning guidance, see
-[CLIENT_PERFORMANCE_TUNING.md](../CLIENT_PERFORMANCE_TUNING.md). It can be run directly:
+This module benchmarks the raw HTTP client throughput independent of the load
+generator and scheduler. It is useful for diagnosing whether performance
+bottlenecks are in the client layer or in the scheduling/coordination layer. For
+broader tuning guidance, see
+[CLIENT_PERFORMANCE_TUNING.md](../CLIENT_PERFORMANCE_TUNING.md). It can be run
+directly:
 
 ```bash
 uv run python -m inference_endpoint.utils.benchmark_httpclient --endpoint URL --workers 4
@@ -44,7 +60,9 @@ uv run python -m inference_endpoint.utils.benchmark_httpclient --endpoint URL --
 
 ## Integration Points
 
-| Consumer           | Usage                                        |
-| ------------------ | -------------------------------------------- |
-| `main.py`          | Calls `setup_logging()` at startup           |
-| `commands/info.py` | Imports `__version__` for the `info` command |
+| Consumer                        | Usage                                                                                                  |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `main.py`                       | Calls `setup_logging()` at startup                                                                     |
+| `commands/info.py`              | Imports `__version__` for the `info` command                                                           |
+| `commands/benchmark/execute.py` | `setup_benchmark` calls `get_version_info()` first, pinning provenance before the run                  |
+| `metrics/report.py`             | `Report.from_snapshot` calls `get_version_info()` to record `git_sha` / `git_sha_source` in the report |

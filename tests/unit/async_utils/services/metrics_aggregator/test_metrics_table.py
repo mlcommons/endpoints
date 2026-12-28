@@ -306,7 +306,7 @@ class TestOslTriggerToolCalls:
         registry.register_series("osl", hdr_low=1, hdr_high=100_000)
         loop = asyncio.get_running_loop()
         queue = TokenBatchQueue(MockBatchTokenizer(), loop)
-        trigger = OslTrigger(registry, queue)
+        trigger = OslTrigger(registry, queue, metric_name="osl")
 
         tool_calls = (
             {
@@ -342,7 +342,7 @@ class TestOslTriggerToolCalls:
         registry.register_series("osl", hdr_low=1, hdr_high=100_000)
         loop = asyncio.get_running_loop()
         queue = TokenBatchQueue(MockBatchTokenizer(), loop)
-        trigger = OslTrigger(registry, queue)
+        trigger = OslTrigger(registry, queue, metric_name="osl")
 
         tmo = TextModelOutput(output="hello world")
         ev = EventRecord(
@@ -379,7 +379,7 @@ class TestOslTriggerToolCalls:
         registry.register_series("osl", hdr_low=1, hdr_high=100_000)
         tokenizer = CapturingTokenizer()
         queue = TokenBatchQueue(tokenizer, asyncio.get_running_loop())
-        trigger = OslTrigger(registry, queue)
+        trigger = OslTrigger(registry, queue, metric_name="osl")
         output = TextModelOutput(output="answer", reasoning="private reasoning")
 
         trigger.fire(
@@ -402,7 +402,7 @@ class TestOslTriggerToolCalls:
 class TestTpotTriggerToolCalls:
     """TpotTrigger routes to message path when tool_calls are present."""
 
-    async def test_tpot_tool_calls_only_response(self):
+    async def test_tpot_tools_after_first_content_delta(self):
         """TpotTrigger includes tool_calls in TPOT denominator for agentic responses."""
         from inference_endpoint.async_utils.services.metrics_aggregator.metrics_table import (
             SampleField,
@@ -419,7 +419,7 @@ class TestTpotTriggerToolCalls:
         )
         loop = asyncio.get_running_loop()
         queue = TokenBatchQueue(MockBatchTokenizer(), loop)
-        trigger = TpotTrigger(registry, queue)
+        trigger = TpotTrigger(registry, queue, metric_name="tpot_ns", collector=None)
 
         tool_calls = (
             {
@@ -428,7 +428,7 @@ class TestTpotTriggerToolCalls:
                 "function": {"name": "f", "arguments": "{}"},
             },
         )
-        tmo = TextModelOutput(output=[], tool_calls=tool_calls)
+        tmo = TextModelOutput(output=("checking",), tool_calls=((), tool_calls))
         ev = EventRecord(
             event_type=SampleEventType.COMPLETE,
             timestamp_ns=2000,
@@ -459,7 +459,7 @@ class TestTpotTriggerToolCalls:
         )
         loop = asyncio.get_running_loop()
         queue = TokenBatchQueue(MockBatchTokenizer(), loop)
-        trigger = TpotTrigger(registry, queue)
+        trigger = TpotTrigger(registry, queue, metric_name="tpot_ns", collector=None)
 
         tool_call_chunks = (
             (

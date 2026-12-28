@@ -252,16 +252,26 @@ class TestSWEBenchScorerPreflight:
         with pytest.raises(SetupError, match="returned invalid JSON"):
             SWEBenchScorer._http_json("http://service-host:18080/health")
 
-    def test_capability_mismatch_raises(self, monkeypatch):
+    def test_service_without_routing_capability_fails_preflight(self, monkeypatch):
         monkeypatch.setattr(
             SWEBenchScorer,
             "_http_json",
             classmethod(
-                lambda cls, url, **kwargs: {"api_version": "v1", "capabilities": []}
+                lambda cls, url, **kwargs: {
+                    "api_version": "v1",
+                    "capabilities": [
+                        "swebench.run",
+                        "swebench.cancel",
+                        "artifacts.download",
+                    ],
+                }
             ),
         )
 
-        with pytest.raises(SetupError, match="missing required capabilities"):
+        with pytest.raises(
+            SetupError,
+            match=r"missing required capabilities: swebench\.routing_headers",
+        ):
             SWEBenchScorer.preflight({"swebench_service_url": "http://service-host"})
 
     def test_api_version_mismatch_raises(self, monkeypatch):
@@ -327,7 +337,12 @@ class TestSWEBenchScorerScore:
         assert payloads[0]["template"] == "default"
         assert (report_dir / "swe_bench_results.json").exists()
 
-    def test_score_submits_custom_routing_headers(self, report_dir, monkeypatch):
+    @pytest.mark.parametrize(
+        "routing_headers", [("X-Session-ID", "X-SMG-Routing-Key"), ()]
+    )
+    def test_score_submits_routing_headers(
+        self, report_dir, monkeypatch, routing_headers
+    ):
         payloads: list[dict] = []
 
         def fake_http_json(url, *, method="GET", payload=None, **kwargs):
@@ -342,17 +357,11 @@ class TestSWEBenchScorerScore:
             raise AssertionError(f"unexpected GET {url}")
 
         monkeypatch.setattr(SWEBenchScorer, "_http_json", fake_http_json)
-        scorer = _make_scorer(
-            report_dir,
-            routing_headers=("X-Session-ID", "X-SMG-Routing-Key"),
-        )
+        scorer = _make_scorer(report_dir, routing_headers=routing_headers)
 
         scorer.score()
 
-        assert payloads[0]["routing_headers"] == (
-            "X-Session-ID",
-            "X-SMG-Routing-Key",
-        )
+        assert payloads[0]["routing_headers"] == routing_headers
 
     def test_score_polls_until_terminal(self, report_dir, monkeypatch):
         calls: list[str] = []

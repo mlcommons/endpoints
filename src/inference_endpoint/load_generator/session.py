@@ -26,7 +26,6 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Any, Protocol
 
 import msgspec
@@ -39,7 +38,17 @@ from ..core.record import (
     SampleEventType,
     SessionEventType,
 )
-from ..core.types import PromptData, Query, QueryResult, StreamChunk
+from ..core.types import (
+    COMPLETION_TOKENS_KEY,
+    PROMPT_TOKENS_KEY,
+    PhaseData,
+    PhaseType,
+    PromptData,
+    Query,
+    QueryResult,
+    StreamChunk,
+    well_formed_count,
+)
 from ..dataset_manager.dataset import Dataset
 from .sample_order import create_sample_order
 from .strategy import LoadStrategy, create_load_strategy
@@ -54,14 +63,6 @@ class EndpointResponseIdleTimeoutError(RuntimeError):
 # ---------------------------------------------------------------------------
 # Phase configuration
 # ---------------------------------------------------------------------------
-
-
-class PhaseType(str, Enum):
-    """Phase types control tracking and reporting behavior."""
-
-    PERFORMANCE = "performance"
-    ACCURACY = "accuracy"
-    WARMUP = "warmup"
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,6 +405,10 @@ class BenchmarkSession:
         self._drain_event = asyncio.Event()
         self._fatal_error: RuntimeError | None = None
         self._last_response_progress_ns: int | None = None
+        # Handling stamp of each streaming response's latest chunk, so that its
+        # COMPLETE is never earlier than its own chunks. Popped at the result;
+        # stamps of synthetically terminated queries are dropped at phase end.
+        self._last_chunk_ns: dict[str, int] = {}
         # Liveness guard: a single re-arming timer, not a task. It exists only
         # while work is in flight, so the disabled and idle paths cost nothing.
         self._endpoint_response_idle_timeout_ns = (
@@ -485,6 +490,7 @@ class BenchmarkSession:
                 except asyncio.CancelledError:
                     pass
             self._disarm_endpoint_response_idle_timeout()
+            self._last_chunk_ns.clear()
             if self._stop_requested:
                 # Aborted run (Ctrl-C, transport closure, run watchdog): mark
                 # it BEFORE the terminal ENDED so the aggregator's ENDED-driven
@@ -502,6 +508,10 @@ class BenchmarkSession:
 
     async def _run_phase(self, phase: PhaseConfig) -> PhaseResult | None:
         """Run a single phase. Returns PhaseResult or None for warmup."""
+        # Tests key on this log line: tests/integration/commands/test_sigint.py
+        # waits for it as the "workers up, STARTED published" signal, and
+        # tests/integration/commands/test_benchmark_command.py asserts on it.
+        # Update them if the wording changes.
         logger.info("Starting phase: %s (%s)", phase.name, phase.phase_type.value)
         phase_start = time.monotonic_ns()
         # Per-phase stop flag is scoped to this phase; clear any cap left set by
@@ -542,6 +552,29 @@ class BenchmarkSession:
         self._current_phase_type = phase.phase_type
         self._current_strategy = strategy
 
+        # Use getattr instead of isinstance to keep AgenticInferenceDataset out
+        # of the load generator import graph; it imports pandas. None covers
+        # datasets without conversation metadata and the pre-load single-turn
+        # case.
+        conv = getattr(phase.dataset, "conversation_metadata", None)
+        self._publish_session_event(
+            SessionEventType.PHASE_START,
+            PhaseData(
+                phase_type=phase.phase_type,
+                drain_after=phase.drain_after,
+                # One pass is over ``n_samples_from_dataset``, not the dataset's
+                # raw size. The ruleset path sets it from ``ds_subset_size``
+                # without truncating the dataloader, so the dataset count would
+                # create super-passes that do not match issued samples.
+                num_turns=(
+                    len(conv.samples)
+                    if conv is not None
+                    else phase.runtime_settings.n_samples_from_dataset
+                ),
+                num_trajectories=(conv.num_conversations if conv is not None else 0),
+            ),
+        )
+
         # Performance phases get tracking events
         if phase.phase_type == PhaseType.PERFORMANCE:
             self._publish_session_event(SessionEventType.START_PERFORMANCE_TRACKING)
@@ -557,6 +590,12 @@ class BenchmarkSession:
 
         if phase.drain_after:
             await self._drain_inflight(phase_issuer, phase.drain_timeout)
+        # A query terminated without a QueryResult (e.g. a turn timeout after
+        # some chunks) leaves a stamp that nothing else would pop.
+        for query_id in [
+            q for q in self._last_chunk_ns if q in phase_issuer.completed_uuids
+        ]:
+            del self._last_chunk_ns[query_id]
 
         if phase.phase_type == PhaseType.PERFORMANCE:
             phase_issuer.stop_performance_tracking()
@@ -729,6 +768,7 @@ class BenchmarkSession:
 
         if isinstance(resp, QueryResult):
             query_id = resp.id
+            last_chunk_ns = self._last_chunk_ns.pop(query_id, None)
             # Drop late responses for queries already synthetically terminated
             # (e.g. by AgenticInferenceStrategy._handle_timeout). Without this gate,
             # a real response arriving after timeout double-publishes ERROR/COMPLETE
@@ -769,12 +809,19 @@ class BenchmarkSession:
             if self._current_phase_type != PhaseType.WARMUP:
                 finish_reason = resp.metadata.get("finish_reason")
                 worker_id = resp.metadata.get("worker_id")
+                # msgspec does not validate on construction: a non-count here
+                # would encode, then fail the aggregator's typed decode, so the
+                # sample would never complete there.
+                prompt_tokens = well_formed_count(resp.metadata.get(PROMPT_TOKENS_KEY))
+                completion_tokens = well_formed_count(
+                    resp.metadata.get(COMPLETION_TOKENS_KEY)
+                )
                 self._publisher.publish(
                     EventRecord(
                         event_type=SampleEventType.COMPLETE,
-                        timestamp_ns=resp.completed_at
-                        if isinstance(resp.completed_at, int)
-                        else now_ns,
+                        timestamp_ns=self._complete_timestamp_ns(
+                            resp, now_ns, last_chunk_ns
+                        ),
                         sample_uuid=query_id,
                         conversation_id=conv_id_str,
                         turn=turn_num,
@@ -786,6 +833,14 @@ class BenchmarkSession:
                         ),
                         worker_id=(
                             worker_id if isinstance(worker_id, int) else msgspec.UNSET
+                        ),
+                        prompt_tokens=(
+                            msgspec.UNSET if prompt_tokens is None else prompt_tokens
+                        ),
+                        completion_tokens=(
+                            msgspec.UNSET
+                            if completion_tokens is None
+                            else completion_tokens
                         ),
                     )
                 )
@@ -812,6 +867,13 @@ class BenchmarkSession:
                 conv_id_str, turn_num = phase_issuer.uuid_to_conv_info.get(
                     resp.id, ("", None)
                 )
+            if phase_issuer is None or (
+                resp.id in phase_issuer.uuid_to_conv_info
+                and resp.id not in phase_issuer.completed_uuids
+            ):
+                self._last_chunk_ns[resp.id] = now_ns
+            else:
+                self._last_chunk_ns.pop(resp.id, None)
             self._publisher.publish(
                 EventRecord(
                     event_type=event_type,
@@ -821,6 +883,26 @@ class BenchmarkSession:
                     turn=turn_num,
                 )
             )
+
+    @staticmethod
+    def _complete_timestamp_ns(
+        resp: QueryResult, now_ns: int, last_chunk_ns: int | None
+    ) -> int:
+        """COMPLETE stamp: the decode time, but never before the response's chunks.
+
+        `resp.completed_at` is set when the transport decodes the result. The
+        transport decodes a whole drain before the session handles any message,
+        so a result decoded in the same drain as its chunks is older than the
+        chunks' handling stamps (RECV_FIRST/RECV_NON_FIRST), which would give a
+        negative TPOT. Only that case moves COMPLETE, to the last chunk's stamp;
+        a response without chunks keeps its decode time.
+        """
+        completed_ns = (
+            resp.completed_at if isinstance(resp.completed_at, int) else now_ns
+        )
+        if last_chunk_ns is None:
+            return completed_ns
+        return max(completed_ns, last_chunk_ns)
 
     def _make_stop_check(
         self, settings: RuntimeSettings, phase_start_ns: int
@@ -860,16 +942,23 @@ class BenchmarkSession:
 
         return check
 
-    def _publish_session_event(self, event_type: SessionEventType) -> None:
-        """Publish a session event and flush the publisher immediately.
+    def _publish_session_event(
+        self, event_type: SessionEventType, data: PhaseData | None = None
+    ) -> None:
+        """Publish a session event, then flush the publisher.
 
-        Session events are control signals (STARTED, ENDED, START/STOP
-        PERFORMANCE_TRACKING) that subscribers must receive promptly for
-        correct state transitions. Flushing ensures any buffered sample
-        events are sent first, followed by the session event, so ordering
-        is preserved and the signal is not delayed by batching.
+        Session events are control signals (STARTED, ENDED, PHASE_START,
+        START/STOP PERFORMANCE_TRACKING) that subscribers must receive promptly.
+        Flushing sends buffered sample events first, then the session event, so
+        ordering is preserved without waiting for another batch.
+
+        ``data`` carries payloads for events that have them, such as
+        PHASE_START. Routing it through this method preserves the same
+        publish-then-flush ordering.
         """
         self._publisher.publish(
-            EventRecord(event_type=event_type, timestamp_ns=time.monotonic_ns())
+            EventRecord(
+                event_type=event_type, timestamp_ns=time.monotonic_ns(), data=data
+            )
         )
         self._publisher.flush()

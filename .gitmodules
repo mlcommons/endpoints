@@ -1,0 +1,3 @@
+[submodule "src/inference_endpoint/config/policies"]
+	path = src/inference_endpoint/config/policies
+	url = https://github.com/mlcommons/endpoints_policies.git

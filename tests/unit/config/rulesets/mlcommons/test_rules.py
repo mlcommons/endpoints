@@ -13,21 +13,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+
+import inference_endpoint
 import pytest
 from inference_endpoint import metrics
+from inference_endpoint.compliance.checker import _resolve_model
 from inference_endpoint.config.ruleset_registry import (
     get_ruleset,
     list_rulesets,
     register_ruleset,
+)
+from inference_endpoint.config.rulesets.mlcommons import (
+    ENDPOINTS_CURRENT as package_endpoints_current,
 )
 from inference_endpoint.config.rulesets.mlcommons import datasets, models
 from inference_endpoint.config.rulesets.mlcommons.rules import (
     ALL_ROUNDS,
     CURRENT,
     EDGE_CURRENT,
+    ENDPOINTS_ALL,
+    ENDPOINTS_CURRENT,
     OptimizationPriority,
 )
+from inference_endpoint.config.schema import (
+    BenchmarkConfig,
+    SubmissionReference,
+    TestType,
+)
 from inference_endpoint.config.user_config import UserConfig
+from inference_endpoint.validation.catalog import Catalog
 
 
 @pytest.mark.unit
@@ -162,10 +177,18 @@ def test_register_ruleset_rejects_duplicate():
 
 @pytest.mark.unit
 def test_v6_1_latency_targets_match_v5_1():
-    """Only the round seeds rotate; per-model targets are identical."""
+    """The round seeds rotate; v5.1's per-model targets carry over unchanged.
+
+    v6.1 adds the text_to_video model on top (see
+    test_t2v_model_is_in_the_v6_1_round).
+    """
     v5_1 = get_ruleset("mlperf-inference-v5.1")
     v6_1 = get_ruleset("mlperf-inference-v6.1")
-    assert v6_1.benchmark_rulesets == v5_1.benchmark_rulesets
+    carried = {
+        m: r for m, r in v6_1.benchmark_rulesets.items() if m in v5_1.benchmark_rulesets
+    }
+    assert carried == v5_1.benchmark_rulesets
+    assert set(v6_1.benchmark_rulesets) - set(carried) == {models.Wan2_2_T2V_A14B}
     # v6.1 holds an independent copy, not a shared reference to v5.1's dict.
     assert v6_1.benchmark_rulesets is not v5_1.benchmark_rulesets
     # Anchor on a concrete target so the equality above verifies real structure.
@@ -206,6 +229,34 @@ def test_edge_model_accuracy_gate():
 
 
 @pytest.mark.unit
+def test_t2v_model_is_in_the_v6_1_round():
+    ruleset = get_ruleset("mlperf-inference-v6.1")
+    model = _resolve_model(ruleset, "wan-2.2-t2v-a14b")
+    assert model is models.Wan2_2_T2V_A14B
+    assert model.dataset is datasets.Wan22T2VPrompts
+    assert model.dataset.size == 248
+    assert model.dataset.metadata["scorer"] == "vbench"
+    assert model.golden_accuracy[0] == "bf16"
+    rules = ruleset.benchmark_rulesets[model][OptimizationPriority.THROUGHPUT]
+    assert rules.min_sample_count_valid == 50
+
+
+@pytest.mark.unit
+def test_the_checker_catalog_and_the_round_agree_on_the_t2v_gate():
+    # Two copies by necessity (the round's model entry is the client's view of
+    # the model, the cohort catalog the submission checker's); pin them to each
+    # other.
+    cohort = Path(inference_endpoint.__file__).parent / "config" / "cohorts"
+    catalog = Catalog.from_directory(cohort / "2026-10-C1" / "ruleset")
+    _, golden = models.Wan2_2_T2V_A14B.golden_accuracy
+    (settings,) = models.Wan2_2_T2V_A14B.accuracy_target_settings
+    (factor,) = settings["vbench_score"]
+    assert catalog.accuracy_gates("wan-2.2-t2v-a14b") == {
+        "wan22_vbench": pytest.approx(golden["vbench_score"] * factor)
+    }
+
+
+@pytest.mark.unit
 def test_edge_ruleset_model_lookup():
     model = models.Qwen3_6_27B
     assert model in EDGE_CURRENT.benchmark_rulesets
@@ -233,3 +284,134 @@ def test_edge_ruleset_apply_user_config():
     assert rt_settings.min_issue_duration_ms == 0
     assert rt_settings.max_issue_duration_ms == 4 * 60 * 60 * 1000
     assert rt_settings.n_samples_from_dataset == 995
+
+
+# Verbatim from mlcommons/endpoints_policies seedset.yaml, cohort 2026-10-C1 set A.
+_EP_SCHED_SEED = 10487924139932647040
+_EP_SAMPLE_SEED = 586478644936801402
+# Verbatim from mlcommons/endpoints_policies seedset.yaml, cohort 2026-11-C0 set B.
+_EP_B_SCHED_SEED = 17312635550606430962
+_EP_B_SAMPLE_SEED = 6679150691998295617
+# Verbatim from mlcommons/endpoints_policies seedset.yaml, cohort 2026-12-C0 set C.
+_EP_C_SCHED_SEED = 15102648704164468186
+_EP_C_SAMPLE_SEED = 5702721951642215692
+
+
+@pytest.mark.unit
+def test_endpoints_v1_0_official_seeds():
+    """Seeds are the published Endpoints v1.0 cohort 2026-10-C1 set A values.
+
+    A drift here means a run would issue load from seeds MLCommons never
+    published, which the reviewer-side seeded-RNG check would reject.
+    """
+    ep = get_ruleset("mlperf-endpoints-v1.0-2026-10-C1-A")
+    assert ep.scheduler_rng_seed == _EP_SCHED_SEED
+    assert ep.sample_index_rng_seed == _EP_SAMPLE_SEED
+
+
+@pytest.mark.unit
+def test_endpoints_v1_0_set_b_official_seeds():
+    ep = get_ruleset("mlperf-endpoints-v1.0-2026-11-C0-B")
+    assert ep.scheduler_rng_seed == _EP_B_SCHED_SEED
+    assert ep.sample_index_rng_seed == _EP_B_SAMPLE_SEED
+
+
+@pytest.mark.unit
+def test_endpoints_v1_0_set_c_official_seeds():
+    ep = get_ruleset("mlperf-endpoints-v1.0-2026-12-C0-C")
+    assert ep.scheduler_rng_seed == _EP_C_SCHED_SEED
+    assert ep.sample_index_rng_seed == _EP_C_SAMPLE_SEED
+
+
+@pytest.mark.unit
+def test_endpoints_ruleset_registered():
+    assert get_ruleset("mlperf-endpoints-v1.0-2026-10-C1-A") is ENDPOINTS_CURRENT
+    assert get_ruleset("mlperf-endpoints-current") is ENDPOINTS_CURRENT
+    assert "mlperf-endpoints-v1.0-2026-10-C1-A" in list_rulesets()
+    assert ENDPOINTS_CURRENT.version == "endpoints-v1.0-2026-10-C1-A"
+
+
+@pytest.mark.unit
+def test_endpoints_seeds_differ_from_every_other_registered_ruleset():
+    """Endpoints cohorts rotate independently of the other rulesets; a shared
+    value would mean one of the two was transcribed from the wrong source."""
+    for ep in ENDPOINTS_ALL:
+        for other in [*ALL_ROUNDS, EDGE_CURRENT, *ENDPOINTS_ALL]:
+            if other is not ep:
+                assert ep.scheduler_rng_seed != other.scheduler_rng_seed
+                assert ep.sample_index_rng_seed != other.sample_index_rng_seed
+
+
+@pytest.mark.unit
+def test_every_published_endpoints_cohort_stays_registered():
+    """A submission keeps its bound seed set for its full update window, so
+    publishing a newer cohort must not unregister an older one."""
+    names = list_rulesets()
+    for ruleset in ENDPOINTS_ALL:
+        assert f"mlperf-{ruleset.version}" in names
+    assert ENDPOINTS_CURRENT in ENDPOINTS_ALL
+
+
+@pytest.mark.unit
+def test_endpoints_cohort_versions_are_unique():
+    """Duplicate versions would make the registry silently drop a cohort."""
+    assert len(ENDPOINTS_ALL) == len({r.version for r in ENDPOINTS_ALL})
+
+
+@pytest.mark.unit
+def test_endpoints_round_refuses_the_per_model_config_path():
+    """The round declares no per-model rules, so the legacy per-model path must
+    refuse it rather than emit runtime settings with no rules behind them."""
+    with pytest.raises(ValueError, match="not found in rules"):
+        ENDPOINTS_CURRENT.apply_user_config(
+            model=models.Llama3_1_8b, user_config=UserConfig(1.0)
+        )
+
+
+@pytest.mark.unit
+def test_endpoints_current_is_re_exported_from_the_package():
+    assert package_endpoints_current is ENDPOINTS_CURRENT
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "ruleset_name",
+    ["mlperf-endpoints-v1.0-2026-10-C1-A", "mlperf-endpoints-current"],
+)
+def test_binding_the_round_pins_the_published_seeds_on_a_config(ruleset_name):
+    """Closes the loop through the only consumer that matters: the seeds must
+    survive pydantic revalidation in _apply_ruleset_seed_overrides and land on
+    the runtime config. scheduler_rng_seed exceeds int64, so a future bound on
+    that field would break this round while every other test stayed green.
+    """
+    cfg = BenchmarkConfig(
+        type=TestType.OFFLINE,
+        model_params={"name": "test-model"},
+        endpoint_config={"endpoints": ["http://localhost:8000"]},
+        datasets=[{"path": "perf.jsonl"}],
+        submission_ref=SubmissionReference(model="test-model", ruleset=ruleset_name),
+    )
+    assert cfg.settings.runtime.scheduler_random_seed == _EP_SCHED_SEED
+    assert cfg.settings.runtime.dataloader_random_seed == _EP_SAMPLE_SEED
+    # Warmup derives its sample order from the same pinned seed as the perf phase.
+    assert cfg.settings.warmup.warmup_random_seed == _EP_SAMPLE_SEED
+
+
+@pytest.mark.unit
+def test_pinned_seeds_survive_a_yaml_round_trip(tmp_path):
+    """config.yaml in the report dir is the reproducibility record, so it must
+    carry the pinned values rather than the pre-resolution defaults."""
+    cfg = BenchmarkConfig(
+        type=TestType.OFFLINE,
+        model_params={"name": "test-model"},
+        endpoint_config={"endpoints": ["http://localhost:8000"]},
+        datasets=[{"path": "perf.jsonl"}],
+        submission_ref=SubmissionReference(
+            model="test-model", ruleset="mlperf-endpoints-current"
+        ),
+    )
+    out = tmp_path / "config.yaml"
+    cfg.to_yaml_file(out)
+    reloaded = BenchmarkConfig.from_yaml_file(out)
+    assert reloaded.settings.runtime.scheduler_random_seed == _EP_SCHED_SEED
+    assert reloaded.settings.runtime.dataloader_random_seed == _EP_SAMPLE_SEED
