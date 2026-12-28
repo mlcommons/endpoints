@@ -642,6 +642,9 @@ class TestDerivedExposure:
         assert set(DERIVATION_NAMES) == {
             "agentic",
             "model_count",
+            "nodes_used_problems",
+            "maximal_engagement_problems",
+            "tps_per_kw_mismatches",
             "accuracy_band_carriers",
             "accuracy_uncovered_regions",
             "accuracy_gate_misses",
@@ -661,6 +664,10 @@ class TestDerivedExposure:
             "unknown_seed_sets",
             "seed_adoption_misses",
             "seed_runtime_mismatch_points",
+            "tps_per_user_mismatches",
+            "accounting_mismatch_points",
+            "system_tps_mismatch_points",
+            "tps_utilization_mismatch_points",
         }
 
     @pytest.mark.unit
