@@ -219,8 +219,9 @@ running `lcb_serve` as a subprocess on the host.
 
 ## Accuracy Suite Script
 
-`run.py` runs all three accuracy benchmarks (GPQA, AIME25, LiveCodeBench) in
-sequence via SGLang:
+`run.py` imports the removed `MaxThroughputScheduler`. Use the YAML benchmark
+commands above on current versions. On older versions, the suite runs GPQA,
+AIME25, and LiveCodeBench in sequence via SGLang.
 
 ```bash
 cd examples/04_GPTOSS120B_Example
@@ -255,13 +256,16 @@ python eval_gpqa.py \
 
 Benchmark runs automatically rebuild AIME25 caches with duplicate questions. An
 older sampled cache may contain distinct questions all drawn from AIME2025-I. To
-rebuild one, set `generate_params: {force_regenerate: true}` on the AIME25
-dataset entry for one benchmark run. Score the new report with its matching
-parquet.
+rebuild it, delete the cached parquet (default
+`dataset_cache/aime25/aime25.parquet`) or set
+`generate_params: {force_regenerate: true}` on the AIME25 YAML dataset entry for
+one run. For the legacy suite,
+`python run.py --report-dir ./results --force-regenerate` rebuilds all three
+datasets. Score the new report with its matching parquet.
 
 ```bash
 python eval_aime.py \
-    --dataset-path datasets/aime25/aime25.parquet \
+    --dataset-path dataset_cache/aime25/aime25.parquet \
     --report-dir ./results
 ```
 
