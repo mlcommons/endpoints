@@ -33,7 +33,14 @@ from inference_endpoint.async_utils.transport import (
     SenderTransport,
     WorkerConnector,
 )
-from inference_endpoint.core.types import ErrorData, Query, QueryResult
+from inference_endpoint.core.types import (
+    COMPLETION_TOKENS_KEY,
+    PROMPT_TOKENS_KEY,
+    APIType,
+    ErrorData,
+    Query,
+    QueryResult,
+)
 from inference_endpoint.endpoint_client.accumulator_protocol import (
     SSEAccumulatorProtocol,
 )
@@ -45,6 +52,7 @@ from inference_endpoint.endpoint_client.http import (
     InFlightRequest,
     PooledConnection,
 )
+from inference_endpoint.openai.types import requests_multiple_choices
 from inference_endpoint.profiling import profile
 from inference_endpoint.utils.logging import setup_logging
 
@@ -386,6 +394,9 @@ class Worker:
             query_id=query.id,
             http_bytes=http_bytes,
             is_streaming=is_streaming,
+            multiple_choices=requests_multiple_choices(query.data.get("n"))
+            and self.http_config.api_type
+            in (APIType.OPENAI, APIType.OPENAI_COMPLETIONS),
         )
 
         return req
@@ -482,7 +493,7 @@ class Worker:
         self._pool.release(conn)
 
         # Send final complete back to main rank
-        self._responses.send(self._with_worker_id(accumulator.get_final_output()))
+        self._responses.send(self._with_worker_id(accumulator.get_final_output(), req))
 
     @profile
     async def _handle_non_streaming_body(self, req: InFlightRequest) -> None:
@@ -500,7 +511,7 @@ class Worker:
         result = self._adapter.decode_response(response_bytes, query_id)
 
         # Send result back to main rank
-        self._responses.send(self._with_worker_id(result))
+        self._responses.send(self._with_worker_id(result, req))
 
     async def _handle_error(self, query_id: str, error: Exception | str) -> None:
         """Send error response for a query."""
@@ -523,16 +534,21 @@ class Worker:
         )
         self._responses.send(error_response)
 
-    def _with_worker_id(self, result: QueryResult) -> QueryResult:
+    def _with_worker_id(self, result: QueryResult, req: InFlightRequest) -> QueryResult:
         """Rebuild QueryResult with worker_id in metadata (adapters are worker-agnostic)."""
         # Build a new struct with a fresh metadata dict instead of mutating the
         # existing one in place: QueryResult is frozen and gc=False, and its
         # contract requires metadata to stay unmutated after construction (see the
         # AT-RISK note in core/types.py) so gc=False stays safe.
+        metadata = {**result.metadata, "worker_id": self.worker_id}
+        # A server may return only choice zero but still report aggregate usage.
+        if req.multiple_choices:
+            metadata.pop(PROMPT_TOKENS_KEY, None)
+            metadata.pop(COMPLETION_TOKENS_KEY, None)
         return QueryResult(
             id=result.id,
             response_output=result.response_output,
-            metadata={**result.metadata, "worker_id": self.worker_id},
+            metadata=metadata,
             error=result.error,
         )
 

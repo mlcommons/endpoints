@@ -30,6 +30,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import msgspec
 import pytest
 from inference_endpoint.async_utils.services.metrics_aggregator.registry import (
     MetricsRegistry,
@@ -160,8 +161,8 @@ async def _aggregate(
     output: TextModelOutput,
     *,
     primary: TokenCountSource,
-    prompt_tokens: int = _PROMPT,
-    completion_tokens: int = _COMPLETION,
+    prompt_tokens: int | msgspec.UnsetType = _PROMPT,
+    completion_tokens: int | msgspec.UnsetType = _COMPLETION,
 ) -> MetricsRegistry:
     """Run one tracked sample (ISSUED 500, first chunk 1000, COMPLETE 11000)."""
     with ManagedZMQContext.scoped(socket_dir=socket_dir) as ctx:
@@ -332,3 +333,38 @@ async def test_literal_markers_survive_capture_verbatim(
     assert snapshot_series_total(registry, server_osl) == 9
     # Markers are counted as ordinary characters.
     assert snapshot_series_total(registry, client_osl) == 73
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_separate_choices_exclude_server_series_and_pairs(
+    bare_tokenizer, socket_dir
+):
+    acc = OpenAISSEAccumulator("s1", stream_all_chunks=False)
+    for frame in (
+        {"choices": [{"index": 1, "delta": {"tool_calls": [_TOOL]}}]},
+        {"choices": [{"index": 0, "delta": {"content": "A"}}]},
+        {"choices": [{"index": 0, "delta": {"content": "X"}}]},
+        {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 42}},
+    ):
+        acc.add_chunk(
+            OpenAIMsgspecAdapter.decode_sse_message(json.dumps(frame).encode())
+        )
+    result = acc.get_final_output()
+    assert result.response_output.as_message_parts() == ("AX", None, None)
+    registry = await _aggregate(
+        bare_tokenizer,
+        socket_dir,
+        "separate",
+        result.response_output,
+        primary=TokenCountSource.CLIENT,
+        prompt_tokens=result.metadata.get("prompt_tokens", msgspec.UNSET),
+        completion_tokens=result.metadata.get("completion_tokens", msgspec.UNSET),
+    )
+    assert snapshot_series_total(registry, "osl") == 2
+    assert snapshot_series_total(registry, "tpot_ns") == 10_000
+    for series in ("isl_server", "osl_server", "tpot_ns_server"):
+        assert snapshot_series_count(registry, series) == 0
+    counters = snapshot_counters(registry)
+    assert counters["tracked_samples_missing_usage"] == 1
+    assert counters["osl_paired_samples"] == 0

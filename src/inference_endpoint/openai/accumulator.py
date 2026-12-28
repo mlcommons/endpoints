@@ -40,9 +40,7 @@ class OpenAISSEAccumulator(SSEAccumulatorProtocol):
         self._finish_reason: str | None = None
         self._prompt_tokens: int | None = None
         self._completion_tokens: int | None = None
-        # Usage sums the tokens of every choice while only the first choice of
-        # each frame is accumulated, so a stream whose usage-bearing frame holds
-        # several choices reports no counts.
+        # Exclude both usage fields if any frame reveals multiple choices.
         self._multi_choice = False
 
         self._first_delta: SSEDelta | None = None
@@ -51,10 +49,7 @@ class OpenAISSEAccumulator(SSEAccumulatorProtocol):
         self.stream_all_chunks = stream_all_chunks
 
     def _take_message(self, msg: SSEMessage) -> SSEChoice | None:
-        """Record a usage-bearing frame's usage and choice count.
-
-        Returns the frame's first choice to accumulate, or ``None``.
-        """
+        """Merge usage and select choice zero, regardless of wire order."""
         if msg.usage is not None:
             prompt_tokens, completion_tokens = server_usage_counts(msg.usage)
             # Per-field merge: a later frame with a null, missing or malformed
@@ -69,6 +64,7 @@ class OpenAISSEAccumulator(SSEAccumulatorProtocol):
             return None
         if len(choices) > 1:
             self._multi_choice = True
+            return next((choice for choice in choices if choice.index == 0), None)
         return choices[0]
 
     def add_chunk(self, chunk: SSEChoice | SSEMessage | None) -> StreamChunk | None:
@@ -80,6 +76,10 @@ class OpenAISSEAccumulator(SSEAccumulatorProtocol):
                 return None
             choice = message_choice
         else:
+            return None
+
+        if choice.index != 0:
+            self._multi_choice = True
             return None
 
         if choice.finish_reason:

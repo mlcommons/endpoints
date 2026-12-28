@@ -19,7 +19,7 @@ msgspec types for OpenAI API serialization/deserialization.
 
 import builtins
 import numbers
-from typing import Any
+from typing import Any, TypeVar
 
 import msgspec
 
@@ -64,6 +64,7 @@ class SSEChoice(
 ):  # type: ignore[call-arg]
     """SSE choice object containing delta."""
 
+    index: int = 0
     delta: SSEDelta | None = None
     finish_reason: str | None = None
 
@@ -128,7 +129,7 @@ STREAM_OPTIONS_INCLUDE_USAGE = StreamOptions(include_usage=True)
 def requests_multiple_choices(n: object) -> bool:
     """Whether a request's ``n`` asks for more than one choice.
 
-    Server usage then sums the tokens of every choice while only ``choices[0]``
+    Server usage then sums the tokens of every choice while only choice zero
     is measured. ``n`` is whatever the dataset row holds: usually absent, a
     numpy scalar from a parquet or HuggingFace column, a float when the column
     has gaps (NaN compares False), never a bool.
@@ -291,6 +292,7 @@ class TextCompletionSSEChoice(
 ):  # type: ignore[call-arg]
     """SSE choice for text completions streaming (uses text, not delta.content)."""
 
+    index: int = 0
     text: str = ""
     finish_reason: str | None = None
 
@@ -302,3 +304,16 @@ class TextCompletionSSEMessage(
 
     choices: tuple[TextCompletionSSEChoice, ...] = ()
     usage: object = None  # validated by server_usage_counts
+
+
+_Choice = TypeVar("_Choice", ChatCompletionChoice, TextCompletionChoice)
+
+
+def choice_zero(choices: list[_Choice]) -> _Choice:
+    """Select the measured response even when choices arrive out of order."""
+    if not choices:
+        raise ValueError("Response must contain at least one choice")
+    for choice in choices:
+        if choice.index == 0:
+            return choice
+    raise ValueError("Response must contain choice index 0")

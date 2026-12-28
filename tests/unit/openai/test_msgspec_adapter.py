@@ -519,12 +519,12 @@ _HI = SSEChoice(delta=SSEDelta(content="Hi"))
         ),
         pytest.param(
             {"choices": [{"index": 1, "delta": {"content": "Hi"}}]},
-            _HI,
+            SSEChoice(index=1, delta=SSEDelta(content="Hi")),
             id="second-choice-index-no-usage",
         ),
         pytest.param(
             {"choices": [{"delta": {"content": "Hi"}}, {"index": 1, "delta": {}}]},
-            _HI,
+            SSEMessage(choices=(_HI, SSEChoice(index=1, delta=SSEDelta()))),
             id="two-choices-no-usage",
         ),
         pytest.param(
@@ -532,7 +532,9 @@ _HI = SSEChoice(delta=SSEDelta(content="Hi"))
                 "choices": [{"delta": {"content": "Hi"}}, {"index": 1, "delta": {}}],
                 "usage": _USAGE,
             },
-            SSEMessage(choices=(_HI, SSEChoice(delta=SSEDelta())), usage=_USAGE),
+            SSEMessage(
+                choices=(_HI, SSEChoice(index=1, delta=SSEDelta())), usage=_USAGE
+            ),
             id="two-choices-with-usage",
         ),
         pytest.param({"choices": []}, None, id="sglang-empty-choices"),
@@ -575,9 +577,10 @@ def test_non_streaming_malformed_usage_succeeds(usage):
 
 @pytest.mark.unit
 def test_non_streaming_n_gt_1_has_no_counts():
-    result = OpenAIMsgspecAdapter.decode_response(
-        _chat_body_with(_USAGE, n_choices=2), "q1"
-    )
+    body = json.loads(_chat_body_with(_USAGE, n_choices=2))
+    body["choices"][1]["message"]["content"] = "other"
+    body["choices"].reverse()
+    result = OpenAIMsgspecAdapter.decode_response(json.dumps(body).encode(), "q1")
     assert result.response_output.output == "answer"
     assert "prompt_tokens" not in result.metadata
     assert "completion_tokens" not in result.metadata
