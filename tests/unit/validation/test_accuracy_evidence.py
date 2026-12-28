@@ -30,6 +30,7 @@ from inference_endpoint.validation.accuracy import (
     _accuracy_integer,
     _accuracy_score_problem,
     _accuracy_validation_entries,
+    _declared_accuracy_key,
     _decoded_accuracy_score,
     _invalid_accuracy_sample_field,
     _raw_accuracy_scores,
@@ -437,3 +438,29 @@ def test_entry_completion_marker_requires_boolean_true(marker):
     item = ("dataset", {"score": 0.9, "complete": marker}, False)
 
     assert _accuracy_entry_is_usable(item) is False
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        (None, None),
+        ("aime", None),
+        ("aime25hard", None),
+        ("aime25::hard", "aime25"),
+    ],
+    ids=["unnamed", "partial-name", "partial-suffix", "set-prefix"],
+)
+def test_declared_accuracy_key_preserves_name_boundaries(name, expected):
+    assert _declared_accuracy_key(name, {"aime25": {}}) == expected
+
+
+def test_declared_accuracy_key_prefers_exact_identity():
+    declared = {"aime25": {}, "aime25::hard": {}}
+
+    assert _declared_accuracy_key("aime25::hard", declared) == "aime25::hard"
+
+
+def test_declared_accuracy_key_rejects_ambiguous_set_prefixes():
+    declared = {"aime25": {}, "aime25::hard": {}}
+
+    assert _declared_accuracy_key("aime25::hard::repeat-1", declared) is None
