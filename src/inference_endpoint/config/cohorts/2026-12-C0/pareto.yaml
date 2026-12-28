@@ -1,5 +1,5 @@
 # Per-pareto checks (`results/<system>/<model>/`), every row citing the Endpoints
-# Policy section it enforces (pinned at 4ba8224dc746).
+# Policy section it enforces (pinned at aab7b22af6b969d279506dddf334288fbf8d94c9).
 #
 # A pareto row may name `pareto.…` facts, the coarser `system.`/`submission.`
 # namespaces, and the per-pareto `derived.*`/`regions.*` names. Counting over

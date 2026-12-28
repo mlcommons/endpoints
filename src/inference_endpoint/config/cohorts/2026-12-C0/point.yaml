@@ -1,13 +1,14 @@
 # Per-run checks (`results/<system>/<model>/r<N>/`), every row citing the
-# Endpoints Policy section it enforces (pinned at 4ba8224dc746).
+# Endpoints Policy section it enforces (pinned at aab7b22af6b969d279506dddf334288fbf8d94c9).
 #
 # Scope of this first version: the checks a row can decide from one run's own
 # artifacts. Rules that need cross-point arithmetic, catalog-conditional
 # rescaling or the power model are listed in ../README.md under "Not yet
-# expressible" with the reason; the vocabulary-only rules (an `offline` value
+# expressible" with the reason. The vocabulary-only rules (an `offline` value
 # outside §8.3's three, a `region` outside §8.3's six, a steady-state verdict
-# outside §4.4's five, a `load_pattern` outside §6.1's two) are enforced by this
-# cohort's `valid_refs.yaml` notes at collect time, not by rows here.
+# outside §4.4's five, and workload types or value spellings) are enforced by
+# this cohort's `valid_refs.yaml` notes at collect time. The rows below enforce
+# constraints that depend on the point's Offline or media role.
 
 point_disclosure_complete:
   description: Every §8.3 disclosure field is present and non-empty.
@@ -82,6 +83,37 @@ point_offline_load_pattern:
         left: point.config.runtime_settings.load_pattern,
         op: eq,
         right: max_throughput,
+      }
+
+point_non_offline_load_pattern:
+  description: A non-dedicated-Offline point commits to a fixed-concurrency load pattern.
+  rule: "Endpoints Policy §6.1, Load Patterns; §9.1, Load pattern."
+  fix: "Declare `runtime_settings.load_pattern: concurrency` or `agentic_inference` outside the dedicated Offline run."
+  severity: fail
+  when:
+    - { left: point.config.offline, op: ne, right: dedicated }
+    - { left: derived.token_output, op: eq, right: true }
+  assert:
+    - {
+        left: point.config.runtime_settings.load_pattern,
+        op: in,
+        right: [concurrency, agentic_inference],
+      }
+
+point_non_offline_client_load_pattern:
+  description: A non-dedicated-Offline point's client runtime uses a fixed-concurrency pattern.
+  rule: "Endpoints Policy §6.1, Load Patterns; §9.1, Load pattern."
+  fix: "Set `settings.load_pattern.type` in `config.yaml` to `concurrency` or `agentic_inference` outside the dedicated Offline run."
+  severity: fail
+  when:
+    - { left: point.config.offline, op: ne, right: dedicated }
+    - { left: derived.token_output, op: eq, right: true }
+    - { left: point.client_config, op: exists }
+  assert:
+    - {
+        left: point.client_config.settings.load_pattern.type,
+        op: in,
+        right: [concurrency, agentic_inference],
       }
 
 point_warmup_present:

@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from inference_endpoint.config.seed_policy import SeedSet, cohort_ordinal
 from inference_endpoint.validation.point import Point
 from inference_endpoint.validation.refs import decode_number
+from inference_endpoint.validation.sentinels import MISSING
 
 if TYPE_CHECKING:
     from inference_endpoint.validation.pareto import Pareto
@@ -47,15 +48,34 @@ def _point_config(point: Point) -> Mapping[str, Any] | None:
     return document
 
 
+def _client_config(point: Point) -> Mapping[str, Any] | None:
+    """Read optional config.yaml without hiding malformed present artifacts."""
+    if point.node is None:
+        return None
+    document, error = point.node.read("config.yaml")
+    if error is None and (document is MISSING or document is None):
+        return None
+    if error is not None or not isinstance(document, Mapping):
+        return {}
+    return document
+
+
 def _seed_records(
     pareto: Pareto,
-) -> Iterator[tuple[Point, SeedSet, Mapping[str, Any] | None]]:
+) -> Iterator[
+    tuple[
+        Point,
+        SeedSet,
+        Mapping[str, Any] | None,
+        Mapping[str, Any] | None,
+    ]
+]:
     """Points with a published seed id, without hiding invalid ids."""
     policy = pareto.seed_policy()
     for point in pareto.points:
         seed_set = policy.seed_set(point.seed_set)
         if seed_set is not None:
-            yield point, seed_set, _point_config(point)
+            yield point, seed_set, _point_config(point), _client_config(point)
 
 
 def _cohort_target(config: Mapping[str, Any] | None) -> Any:
@@ -91,11 +111,11 @@ def seed_adoption_misses(pareto: Pareto) -> tuple[str, ...]:
     if not valid_targets:
         return tuple(
             _outside_window(seed_set, _cohort_target(config))
-            for _, seed_set, config in records
+            for _, seed_set, config, _ in records
         )
 
     original = min(valid_targets, key=lambda record: _cohort_target(record[2]))
-    _, original_set, original_config = original
+    _, original_set, original_config, _ = original
     original_target = _cohort_target(original_config)
     misses: list[str] = []
     if original_target != initial_cohort:
@@ -109,7 +129,7 @@ def seed_adoption_misses(pareto: Pareto) -> tuple[str, ...]:
     for record in records:
         if record is original:
             continue
-        _, seed_set, config = record
+        _, seed_set, config, _ = record
         target = _cohort_target(config)
         if not _canonical_cohort(target):
             misses.append(_outside_window(seed_set, target))
@@ -127,8 +147,8 @@ def _integer_matches(value: Any, expected: int) -> bool:
     return decode_number(value, "int") == expected
 
 
-def _runtime_seeds_match(config: Mapping[str, Any], seed_set: SeedSet) -> bool:
-    runtime_settings = config.get("runtime_settings")
+def _declared_seeds_match(point_config: Mapping[str, Any], seed_set: SeedSet) -> bool:
+    runtime_settings = point_config.get("runtime_settings")
     if not isinstance(runtime_settings, Mapping):
         return False
     runtime = runtime_settings.get("runtime")
@@ -155,13 +175,65 @@ def _runtime_seeds_match(config: Mapping[str, Any], seed_set: SeedSet) -> bool:
             for name, value in zip(names, expected, strict=True)
         ):
             return False
+    if (
+        seed_set.model_seed is not None
+        and "model_seed" in runtime
+        and not _integer_matches(runtime["model_seed"], seed_set.model_seed)
+    ):
+        return False
     return found_pair
 
 
+def _actual_seeds_match(client_config: Mapping[str, Any], seed_set: SeedSet) -> bool:
+    settings = client_config.get("settings")
+    if not isinstance(settings, Mapping):
+        return False
+    runtime = settings.get("runtime")
+    if not isinstance(runtime, Mapping):
+        return False
+    expected_pairs = (
+        ("scheduler_random_seed", seed_set.scheduler_rng_seed),
+        ("dataloader_random_seed", seed_set.sample_index_rng_seed),
+    )
+    if not all(
+        _integer_matches(runtime.get(name, MISSING), expected)
+        for name, expected in expected_pairs
+    ):
+        return False
+    if seed_set.model_seed is not None:
+        model_params = client_config.get("model_params")
+        if not isinstance(model_params, Mapping) or not _integer_matches(
+            model_params.get("seed", MISSING), seed_set.model_seed
+        ):
+            return False
+    warmup = settings.get("warmup")
+    return not (
+        isinstance(warmup, Mapping)
+        and warmup.get("enabled") is True
+        and not _integer_matches(
+            warmup.get("warmup_random_seed", MISSING),
+            seed_set.sample_index_rng_seed,
+        )
+    )
+
+
+def _runtime_seeds_match(
+    point_config: Mapping[str, Any] | None,
+    client_config: Mapping[str, Any] | None,
+    seed_set: SeedSet,
+) -> bool:
+    """Whether declared seeds and any resolved config agree with the selected set."""
+    if point_config is None or not _declared_seeds_match(point_config, seed_set):
+        return False
+    return client_config is None or _actual_seeds_match(client_config, seed_set)
+
+
 def seed_runtime_mismatch_points(pareto: Pareto) -> tuple[int, ...]:
-    """Concurrencies whose runtime seeds differ from the selected published set."""
+    """Concurrencies whose token-runtime seeds differ from the selected set."""
+    if not pareto.token_output():
+        return ()
     return tuple(
         point.concurrency
-        for point, seed_set, config in _seed_records(pareto)
-        if config is None or not _runtime_seeds_match(config, seed_set)
+        for point, seed_set, point_config, client_config in _seed_records(pareto)
+        if not _runtime_seeds_match(point_config, client_config, seed_set)
     )

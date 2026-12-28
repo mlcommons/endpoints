@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 import yaml
+from inference_endpoint.config import seed_policy as seed_policy_module
 from inference_endpoint.config.seed_policy import (
     SeedPolicy,
     SeedSet,
@@ -122,7 +123,8 @@ def test_global_policy_version_does_not_rename_published_sets():
 
 
 @pytest.mark.unit
-def test_missing_seed_policy_gives_checkout_and_installation_recovery(tmp_path):
+def test_missing_custom_seed_policy_names_the_requested_file(tmp_path: Path):
+    """An explicit invalid path does not imply a broken checkout or install."""
     source = tmp_path / "missing-policy" / "seedset.yaml"
 
     with pytest.raises(FileNotFoundError) as caught:
@@ -130,8 +132,36 @@ def test_missing_seed_policy_gives_checkout_and_installation_recovery(tmp_path):
 
     message = str(caught.value)
     assert str(source) in message
+    assert "git submodule update" not in message
+    assert "reinstall" not in message
+
+
+@pytest.mark.unit
+def test_missing_packaged_seed_policy_gives_relevant_recovery(
+    tmp_path: Path, monkeypatch
+):
+    source = tmp_path / "defaults" / "seedset.yaml"
+    monkeypatch.setattr(seed_policy_module, "POLICY_MANIFEST_PATH", source)
+
+    with pytest.raises(FileNotFoundError) as caught:
+        load_seedset(source)
+
+    message = str(caught.value)
+    assert str(source) in message
     assert "git submodule update --init --recursive" in message
-    assert "For a pip installation, reinstall `inference-endpoint`" in message
+    assert "For a pip installation, reinstall `inference-endpoint`." in message
+
+
+@pytest.mark.unit
+def test_malformed_seed_policy_reports_its_source(tmp_path: Path):
+    source = _write_manifest(tmp_path / "seedset.yaml", {"cohort": {}})
+
+    with pytest.raises(ValueError) as caught:
+        load_seedset(source)
+
+    message = str(caught.value)
+    assert str(source) in message
+    assert "cohort-id" in message
 
 
 @pytest.mark.unit

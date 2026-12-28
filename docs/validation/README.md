@@ -42,8 +42,13 @@ integers, including when a document contains both policy-shaped and
 client-shaped seed keys. An explicit `null` is not an unset seed. Omit an unset
 field instead.
 
-The checks cover the scheduler and sample-index seeds. The optional `model_seed`
-remains policy metadata. Validation does not compare it with client artifacts.
+The scheduler and sample-index settings must match the selected set. When
+`config.yaml` is present, its `settings.runtime` values must match as well.
+Older artifacts without that file retain the `point.yaml` comparison. If the
+selected set declares `model_seed`, `model_params.seed` must record that value.
+A declared point `model_seed` is checked when present. An enabled warmup must
+use the selected sample-index seed. Video profiles do not require token-runtime
+seed evidence.
 
 See [`DESIGN.md`](DESIGN.md) for policy-loading and validation mechanics.
 
@@ -105,9 +110,13 @@ The submission argument is the directory containing `results/`, with
 `results/<system>/<model>/r<N>/` below it. Do not pass `results/<system>` or a
 single model directory: they contain no submission-level `results/` tree.
 
-Select the cohort directory matching every curve point's declared
-`target_cohort`. Provide every point in the curve. Point counts, concurrency
-regions, and seed adoption span the entire curve.
+Select the earliest cohort that adopts every point's declared seed set. Later
+`target_cohort` values must retain the original set. For example, a curve with
+targets `2026-10-C1` and `2026-11-C0` uses `2026-11-C0`. Provide every point in
+the curve. Point counts, concurrency regions, and seed adoption span the curve.
+Outside the dedicated Offline run, both declared and available client load
+patterns must be `concurrency` or `agentic_inference`. Frame-classified video
+points are exempt from this token-runtime constraint.
 
 ### Validate an existing submission directory
 

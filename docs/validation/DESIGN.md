@@ -512,35 +512,38 @@ Each formula below is anchored to the Endpoints Policy section it implements.
 
 - **`Pareto.unknown_seed_sets()`** — Section 4.6's published-set membership. It
   returns one entry per point whose declaration names no published set, without
-  deduplication. An absent or falsey declaration reads as `<missing>`. This
-  derivation does not use `initial_cohort`. Adoption and runtime checking skip
-  unknown IDs because no published adoption window or seed pair exists.
+  deduplication. An absent or falsey declaration reads as `<missing>`. Adoption
+  and runtime checking skip unknown IDs because no published adoption window or
+  seed pair exists. Every seed derivation requires a catalog and its declared
+  cohort identity. Missing either raises `ValueError`.
 
 - **`Pareto.seed_adoption_misses()`** — Section 4.6's original-submission
-  binding. It requires `pareto.catalog.initial_cohort` and raises `ValueError`
-  when that identity is absent. This requirement applies only to adoption, not
-  to membership or runtime checking. Among points with published set IDs, the
-  earliest canonical `target_cohort` selects the original set. That target must
-  equal `initial_cohort` and lie in the original set's four-cohort adoption
-  window. Every later amendment must retain the original set ID, but may move
-  beyond that window rather than restart adoption with a new set or cohort. If
-  no canonical target exists, every published-set record is an adoption miss. If
-  an original target exists, malformed targets on other points remain misses. An
-  absent target reads as `<missing>`. A malformed submission target produces an
-  adoption miss such as `A at not-an-adoptable-cohort`, not a seed policy
-  parsing failure.
+  binding. It requires `pareto._catalog().initial_cohort` and raises
+  `ValueError` when that identity is absent. Among points with published set
+  IDs, the earliest canonical `target_cohort` selects the original set. That
+  target must equal `initial_cohort` and lie in the original set's four-cohort
+  adoption window. Every later amendment must retain the original set ID, but
+  may move beyond that window rather than restart adoption with a new set or
+  cohort. If no canonical target exists, every published-set record is an
+  adoption miss. If an original target exists, malformed targets on other points
+  remain misses. An absent target reads as `<missing>`. A malformed submission
+  target produces an adoption miss such as `A at not-an-adoptable-cohort`, not a
+  seed policy parsing failure.
 
-- **`Pareto.seed_runtime_mismatch_points()`** — Section 4.6's runtime check. For
-  each point with a published set ID, it reads `runtime_settings.runtime` in
-  `point.yaml`. The policy pair is `scheduler_rng_seed` with
-  `sample_index_rng_seed`. The client pair is `scheduler_random_seed` with
-  `dataloader_random_seed`. At least one complete pair must be present, and
-  every present pair must independently match the selected set. A partial pair,
-  a missing runtime mapping, or disagreement under either spelling fails the
-  point. Agreement under one spelling cannot hide disagreement under the other.
-  Values use exact integer decoding, reject booleans, and preserve uint64
-  strings without float conversion. The result contains failing point
-  concurrencies. Unknown set IDs produce no runtime mismatch.
+- **`Pareto.seed_runtime_mismatch_points()`** — Section 4.6's runtime check.
+  `point.yaml` declares the seed pair under `runtime_settings.runtime`. A
+  complete matching pair is required under either supported spelling. Every
+  present pair must match the chosen set. A missing, partial, null, boolean, or
+  disagreeing pair fails. Agreement under one spelling cannot hide disagreement
+  under the other. Exact integer decoding preserves uint64 strings without float
+  coercion. When `config.yaml` is present,
+  `settings.runtime.scheduler_random_seed` and `dataloader_random_seed` must
+  also match. If the selected set declares a model seed, `model_params.seed`
+  must record that value. A declared point `model_seed` is checked when present.
+  The schema defaults `warmup_random_seed` to the sample-index seed, so enabled
+  warmup must retain that value. Frame-classified profiles require no
+  token-runtime seed evidence. The result contains failing point concurrencies.
+  Unknown set IDs produce no additional runtime mismatch.
 
 - **`Pareto.out_of_range_points(regions)`** —
   `tuple(p for p in points if p.offline != "dedicated" and p.concurrency not in regions.coverage())`,
@@ -559,15 +562,15 @@ Each formula below is anchored to the Endpoints Policy section it implements.
 - **Fact names are cohort data; the namespaces are code.** What a row may name
   under `submission`/`system`/`pareto`/`point` is declared per cohort in its
   `valid_refs.yaml` (the shipped declarations draw on the policy's field tables,
-  pinned `4ba8224dc746`), so a misspelled row dies at cohort load instead of
-  silently gating a check off by omission. The namespaces themselves stay the
-  checker's — the four scope names and the checker-owned ones — as do `derived`
-  names (`DERIVATION_NAMES`), `regions` paths and `ruleset` keys. The price: a
-  rule over a brand-new field first needs that field declared in the cohort's
-  ref table, and a brand-new namespace or derivation still needs code. One
-  caveat on the mapping form: a mapping is the annotated-leaf form when its
-  `type` value is a type name and every key is reserved
-  (`type`/`required`/`default`/`allowlist`/`nullable`), so
+  pinned `aab7b22af6b969d279506dddf334288fbf8d94c9`), so a misspelled row dies
+  at cohort load instead of silently gating a check off by omission. The
+  namespaces themselves stay the checker's — the four scope names and the
+  checker-owned ones — as do `derived` names (`DERIVATION_NAMES`), `regions`
+  paths and `ruleset` keys. The price: a rule over a brand-new field first needs
+  that field declared in the cohort's ref table, and a brand-new namespace or
+  derivation still needs code. One caveat on the mapping form: a mapping is the
+  annotated-leaf form when its `type` value is a type name and every key is
+  reserved (`type`/`required`/`default`/`allowlist`/`nullable`), so
   `field: { type: int }` is a leaf while `field: { type: { ... } }` is a block
   (its `type` value is itself a mapping, not a type name).
 
@@ -604,12 +607,16 @@ Each formula below is anchored to the Endpoints Policy section it implements.
   exact numeric version spelling and canonical adoption cohorts. Every present
   seed must be a nonzero uint64 integer. Endpoint ruleset constructors and
   validation use this same `load_seedset()` parser. `model_seed` remains policy
-  metadata rather than a `RoundRuleset` field, and no client-artifact check
-  requires it.
+  metadata rather than a `RoundRuleset` field. Validation compares it with the
+  client model parameters only when the chosen set declares it.
 
   The wheel ships only `config/policies/seedset.yaml` from the policy checkout.
   It excludes other policy payloads and checkout metadata. Installed validation
-  reads the packaged manifest without a source-tree fallback.
+  reads the packaged manifest without a source-tree fallback. After initializing
+  the submodule, run `pytest tests/unit/config/test_packaged_resources.py` to
+  build and inspect the wheel. The test discovers each shipped cohort, compares
+  every required file with the checkout, and requires regular-file wheel
+  members.
 
 - **Published registry identities do not follow the global policy version.**
   `SeedPolicy.registry_version()` keys `_PUBLISHED_REGISTRY_VERSIONS` by set ID

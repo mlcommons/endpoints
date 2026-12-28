@@ -15,6 +15,8 @@
 
 """Verify that validation's static policy and cohort data ship in the wheel."""
 
+import shutil
+import stat
 import subprocess
 import zipfile
 from pathlib import Path
@@ -23,7 +25,8 @@ import pytest
 from inference_endpoint.config.seed_policy import POLICY_MANIFEST_PATH
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
-_COHORT_IDS = ("2026-10-C1", "2026-11-C0", "2026-11-C1", "2026-12-C0")
+_COHORT_ROOT = _PROJECT_ROOT / "src" / "inference_endpoint/config/cohorts"
+_COHORT_DIRS = tuple(sorted(_COHORT_ROOT.glob("*/cohort.yaml")))
 _COHORT_FILES = (
     "cohort.yaml",
     "pareto.yaml",
@@ -35,9 +38,11 @@ _COHORT_FILES = (
 )
 
 
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is required to build wheels")
 @pytest.mark.unit
 def test_wheel_packages_the_exact_seed_and_cohort_data(tmp_path: Path) -> None:
-    """The wheel contains every static validation file without modifying it."""
+    """The wheel carries every static validation file as a regular file."""
+    assert _COHORT_DIRS
     result = subprocess.run(
         ["uv", "build", "--wheel", "--out-dir", str(tmp_path)],
         cwd=_PROJECT_ROOT,
@@ -48,13 +53,22 @@ def test_wheel_packages_the_exact_seed_and_cohort_data(tmp_path: Path) -> None:
     wheels = tuple(tmp_path.glob("*.whl"))
     assert len(wheels) == 1
 
+    expected = {"inference_endpoint/config/policies/seedset.yaml": POLICY_MANIFEST_PATH}
+    for manifest in _COHORT_DIRS:
+        cohort_dir = manifest.parent
+        for filename in _COHORT_FILES:
+            member = f"inference_endpoint/config/cohorts/{cohort_dir.name}/{filename}"
+            expected[member] = cohort_dir / filename
+
     with zipfile.ZipFile(wheels[0]) as package:
-        policy_member = "inference_endpoint/config/policies/seedset.yaml"
-        assert package.read(policy_member) == POLICY_MANIFEST_PATH.read_bytes()
-        for cohort_id in _COHORT_IDS:
-            cohort_dir = (
-                _PROJECT_ROOT / "src" / "inference_endpoint/config/cohorts" / cohort_id
-            )
-            for filename in _COHORT_FILES:
-                member = f"inference_endpoint/config/cohorts/{cohort_id}/{filename}"
-                assert package.read(member) == (cohort_dir / filename).read_bytes()
+        policy_prefix = "inference_endpoint/config/policies/"
+        policy_payload = {
+            name
+            for name in package.namelist()
+            if name.startswith(policy_prefix) and not name.endswith("/")
+        }
+        assert policy_payload == {"inference_endpoint/config/policies/seedset.yaml"}
+        for member, source in expected.items():
+            info = package.getinfo(member)
+            assert stat.S_ISREG(info.external_attr >> 16), member
+            assert package.read(member) == source.read_bytes(), member

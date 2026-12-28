@@ -159,11 +159,19 @@ def test_runtime_seed_comparison_preserves_exact_uint64_numeric_strings(tmp_path
     runtime["scheduler_rng_seed"] = str(_POLICY.seed_sets[0].scheduler_rng_seed)
     runtime["sample_index_rng_seed"] = str(_POLICY.seed_sets[0].sample_index_rng_seed)
 
-    spelled = _pareto(tmp_path / "spelled", config, initial_cohort=None)
+    spelled = _pareto(
+        tmp_path / "spelled",
+        config,
+        initial_cohort=_POLICY.seed_sets[0].cohorts[0],
+    )
     assert spelled.seed_runtime_mismatch_points() == ()
 
     runtime["scheduler_rng_seed"] = True
-    boolean = _pareto(tmp_path / "boolean", config, initial_cohort=None)
+    boolean = _pareto(
+        tmp_path / "boolean",
+        config,
+        initial_cohort=_POLICY.seed_sets[0].cohorts[0],
+    )
     assert boolean.seed_runtime_mismatch_points() == (16,)
 
 
@@ -191,7 +199,11 @@ def test_missing_runtime_blocks_identify_the_point(
 ) -> None:
     config = _config(_POLICY.seed_sets[0])
     config["runtime_settings"] = runtime_settings
-    pareto = _pareto(tmp_path, config, initial_cohort=None)
+    pareto = _pareto(
+        tmp_path,
+        config,
+        initial_cohort=_POLICY.seed_sets[0].cohorts[0],
+    )
 
     assert pareto.seed_runtime_mismatch_points() == (16,)
 
@@ -204,8 +216,21 @@ def test_seed_derivations_refuse_a_tree_without_a_catalog(tmp_path: Path) -> Non
         initial_cohort=_POLICY.seed_sets[0].cohorts[0],
     )
     without_catalog = Pareto(system_desc=valid.system_desc, points=valid.points)
-    with pytest.raises(ValueError, match="config/policies/seedset.yaml"):
+    with pytest.raises(ValueError, match="catalog or declared cohort identity"):
         without_catalog.unknown_seed_sets()
+
+
+@pytest.mark.unit
+def test_seed_policy_requires_declared_cohort_identity(tmp_path: Path) -> None:
+    """A catalog without a cohort cannot bind a set's adoption window."""
+    pareto = _pareto(
+        tmp_path,
+        _config(_POLICY.seed_sets[0]),
+        initial_cohort=None,
+    )
+
+    with pytest.raises(ValueError, match="declared cohort identity"):
+        pareto.seed_policy()
 
 
 @pytest.mark.unit
@@ -217,7 +242,7 @@ def test_client_runtime_seed_spellings_validate(tmp_path):
         "dataloader_random_seed": seed_set.sample_index_rng_seed,
     }
 
-    pareto = _pareto(tmp_path, config, initial_cohort=None)
+    pareto = _pareto(tmp_path, config, initial_cohort=seed_set.cohorts[0])
     assert pareto.seed_runtime_mismatch_points() == ()
 
 
@@ -231,7 +256,11 @@ def test_agreeing_policy_and_client_seed_pairs_validate(tmp_path):
         }
     )
 
-    pareto = _pareto(tmp_path, config, initial_cohort=None)
+    pareto = _pareto(
+        tmp_path,
+        config,
+        initial_cohort=_POLICY.seed_sets[0].cohorts[0],
+    )
     assert pareto.seed_runtime_mismatch_points() == ()
 
 
@@ -250,7 +279,7 @@ def test_policy_seed_pair_does_not_mask_client_disagreement(tmp_path, client_key
         }
     )
 
-    pareto = _pareto(tmp_path, config, initial_cohort=None)
+    pareto = _pareto(tmp_path, config, initial_cohort=seed_set.cohorts[0])
     assert pareto.seed_runtime_mismatch_points() == (16,)
 
 
@@ -337,7 +366,11 @@ def test_plain_catalog_construction_defers_policy_io(monkeypatch):
 
 @pytest.mark.unit
 def test_seed_derivation_reports_an_unavailable_policy(tmp_path, monkeypatch):
-    pareto = _pareto(tmp_path, _config(_POLICY.seed_sets[0]), initial_cohort=None)
+    pareto = _pareto(
+        tmp_path,
+        _config(_POLICY.seed_sets[0]),
+        initial_cohort=_POLICY.seed_sets[0].cohorts[0],
+    )
 
     def _missing_policy():
         raise FileNotFoundError("initialize the pinned endpoint policy")
@@ -351,19 +384,17 @@ def test_seed_derivation_reports_an_unavailable_policy(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
-def test_seed_adoption_requires_identity_while_other_seed_derivations_do_not(
-    tmp_path,
-):
+def test_all_seed_derivations_refuse_an_unbound_policy(tmp_path):
     seed_set = _POLICY.seed_sets[0]
     pareto = _pareto(tmp_path, _config(seed_set), initial_cohort=None)
 
-    catalog = pareto._catalog()
-    assert catalog is not None
-    assert catalog.initial_cohort is None
-    assert pareto.unknown_seed_sets() == ()
-    assert pareto.seed_runtime_mismatch_points() == ()
-    with pytest.raises(ValueError, match="declared cohort identity"):
-        pareto.seed_adoption_misses()
+    for derivation in (
+        pareto.unknown_seed_sets,
+        pareto.seed_adoption_misses,
+        pareto.seed_runtime_mismatch_points,
+    ):
+        with pytest.raises(ValueError, match="declared cohort identity"):
+            derivation()
 
 
 @pytest.mark.unit

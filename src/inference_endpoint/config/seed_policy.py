@@ -195,11 +195,14 @@ def _document(source: Path) -> tuple[Mapping[str, Any], str | None]:
     try:
         text = source.read_text(encoding="utf-8")
     except FileNotFoundError as error:
-        raise FileNotFoundError(
-            f"{source} is unavailable. For a source checkout, run "
+        recovery = (
+            "For a source checkout, run "
             f"`{_MISSING_MANIFEST_COMMAND}`. For a pip installation, reinstall "
             "`inference-endpoint`."
-        ) from error
+            if source == POLICY_MANIFEST_PATH
+            else "Supply an existing seedset manifest path."
+        )
+        raise FileNotFoundError(f"{source} is unavailable. {recovery}") from error
     loader = StrictLoader(text)
     try:
         root = loader.get_single_node()
@@ -209,7 +212,7 @@ def _document(source: Path) -> tuple[Mapping[str, Any], str | None]:
         raise ValueError(f"{source} is not valid YAML: {error}") from error
     finally:
         loader.dispose()
-    return _mapping(document, "root"), version_spelling
+    return _mapping(document, f"{source} root"), version_spelling
 
 
 def _seed_sets(document: Mapping[str, Any]) -> tuple[SeedSet, ...]:
@@ -240,16 +243,19 @@ def load_seedset(source: Path = POLICY_MANIFEST_PATH) -> SeedPolicy:
         ValueError: The manifest's required policy structure is not valid.
     """
     document, version_spelling = _document(source)
-    cohort = _mapping(document.get("cohort"), "cohort")
-    cohort_id = _text(cohort, "cohort-id", "cohort")
-    _cohort_ordinals((cohort_id,))
-    seed_sets = _seed_sets(cohort)
-    if seed_sets[-1].cohorts[0] != cohort_id:
-        raise ValueError(
-            "seedset manifest cohort-id must name the newest set's first cohort"
+    try:
+        cohort = _mapping(document.get("cohort"), "cohort")
+        cohort_id = _text(cohort, "cohort-id", "cohort")
+        _cohort_ordinals((cohort_id,))
+        seed_sets = _seed_sets(cohort)
+        if seed_sets[-1].cohorts[0] != cohort_id:
+            raise ValueError(
+                "seedset manifest cohort-id must name the newest set's first cohort"
+            )
+        return SeedPolicy(
+            version=_version(cohort, version_spelling),
+            cohort_id=cohort_id,
+            seed_sets=seed_sets,
         )
-    return SeedPolicy(
-        version=_version(cohort, version_spelling),
-        cohort_id=cohort_id,
-        seed_sets=seed_sets,
-    )
+    except ValueError as error:
+        raise ValueError(f"{source}: {error}") from error

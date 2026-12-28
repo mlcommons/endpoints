@@ -41,6 +41,7 @@ from inference_endpoint.validation.__main__ import main
 from inference_endpoint.validation.refs import RefTable
 
 from tests.test_helpers import DEFAULT_SOURCE
+from tests.unit.validation.submission_helpers import Run, write_run
 
 COHORT_ROOT = Path(inference_endpoint.__file__).parent / "config" / "cohorts"
 COHORT = COHORT_ROOT / "2026-10-C1"
@@ -179,16 +180,37 @@ def _point_yaml(
     )
 
 
-def _config_yaml(path: Path) -> None:
+def _config_yaml(
+    path: Path, *, model_name: str, concurrency: int, offline: bool
+) -> None:
     """Write `config.yaml` through the client's own serializer."""
+    load_pattern: dict[str, Any] = (
+        {"type": "max_throughput"}
+        if offline
+        else {"type": "concurrency", "target_concurrency": concurrency}
+    )
     BenchmarkConfig(
-        type=BenchmarkTestType.OFFLINE,
-        model_params={"name": MODEL, "max_new_tokens": 1024},
+        type=BenchmarkTestType.OFFLINE if offline else BenchmarkTestType.ONLINE,
+        model_params={
+            "name": model_name,
+            "seed": _PUBLISHED_SEED.model_seed,
+            "max_new_tokens": 1024,
+        },
         endpoint_config={
             "endpoints": ["http://localhost:8000"],
             "api_type": "openai",
         },
         datasets=[{"name": "perf", "type": "performance", "path": "dataset.jsonl"}],
+        settings={
+            "runtime": dict(_RUNTIME_SEEDS),
+            "load_pattern": load_pattern,
+            "warmup": {
+                "enabled": True,
+                "n_requests": 160,
+                "salt": True,
+                "warmup_random_seed": _PUBLISHED_SEED.sample_index_rng_seed,
+            },
+        },
     ).to_yaml_file(path)
 
 
@@ -241,7 +263,12 @@ def _build_upload(
             failed=1 if concurrency == FAILED_SAMPLE_POINT else 0,
             with_tpot=offline is None,
         )
-        _config_yaml(run_dir / "config.yaml")
+        _config_yaml(
+            run_dir / "config.yaml",
+            model_name=MODEL,
+            concurrency=concurrency,
+            offline=offline is not None,
+        )
         if concurrency in ACCURACY_POINTS:
             _accuracy(run_dir)
     (results / "system_power.json").write_text(
@@ -254,6 +281,20 @@ def _build_upload(
         ),
         encoding="utf-8",
     )
+
+
+@pytest.mark.unit
+def test_client_config_output_is_explicitly_opted_in(tmp_path):
+    legacy_dir = write_run(tmp_path / "legacy", Run())
+    assert not (legacy_dir / "config.yaml").exists()
+
+    client_config = {
+        "model_params": {"name": MODEL},
+        "settings": {"runtime": dict(_RUNTIME_SEEDS)},
+    }
+    run_dir = write_run(tmp_path / "configured", Run(client_config=client_config))
+
+    assert yaml.safe_load((run_dir / "config.yaml").read_text()) == client_config
 
 
 class TestShippedCohortGolden:
@@ -269,6 +310,44 @@ class TestShippedCohortGolden:
         root = tmp_path / "upload"
         _build_upload(root, target_cohort=cohort_id)
         assert main([str(COHORT_ROOT / cohort_id), str(root)]) == 0
+
+    @pytest.mark.unit
+    def test_client_configs_record_the_curated_runtime(self, tmp_path):
+        root = tmp_path / "upload"
+        _build_upload(root)
+
+        paths = sorted(root.glob("results/*/*/r*/config.yaml"))
+        assert len(paths) == len(FIXED_POINTS) + 1
+        for path in paths:
+            concurrency = int(path.parent.name.removeprefix("r"))
+            offline = concurrency == OFFLINE_CONCURRENCY
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            assert document["model_params"]["name"] == MODEL
+            assert document["model_params"]["seed"] == _PUBLISHED_SEED.model_seed
+            runtime = document["settings"]["runtime"]
+            assert (
+                runtime["scheduler_random_seed"] == _PUBLISHED_SEED.scheduler_rng_seed
+            )
+            assert (
+                runtime["dataloader_random_seed"]
+                == _PUBLISHED_SEED.sample_index_rng_seed
+            )
+            for key in ("scheduler_random_seed", "dataloader_random_seed"):
+                assert isinstance(runtime[key], int) and not isinstance(
+                    runtime[key], bool
+                )
+            load_pattern = document["settings"]["load_pattern"]
+            assert load_pattern["type"] == (
+                "max_throughput" if offline else "concurrency"
+            )
+            if not offline:
+                assert load_pattern["target_concurrency"] == concurrency
+            warmup = document["settings"]["warmup"]
+            assert warmup["enabled"] is True
+            assert warmup["n_requests"] == 160
+            assert warmup["salt"] is True
+            assert warmup["warmup_random_seed"] == _PUBLISHED_SEED.sample_index_rng_seed
+            BenchmarkConfig.from_yaml_file(path)
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -452,6 +531,12 @@ def _to_t2v(root: Path, *, score: float) -> None:
         point["dataset_name"] = "wan22_perf"
         point["fixed_latent_sha256"] = T2V_LATENT
         (run_dir / "point.yaml").write_text(yaml.safe_dump(point))
+        _config_yaml(
+            run_dir / "config.yaml",
+            model_name=T2V_MODEL,
+            concurrency=point["concurrency"],
+            offline=point.get("offline") is not None,
+        )
         accuracy = run_dir / "accuracy_results.json"
         if accuracy.exists():
             doc = json.loads(accuracy.read_text())
@@ -607,6 +692,13 @@ class TestShippedCohortVideo:
         assert "point_latency_p90_positive ran at 8 instance(s)" in out
         assert "point_accuracy_gate ran at 5 instance(s)" in out
         assert "point_fixed_latent_declared ran at 8 instance(s)" in out
+
+    def test_video_client_configs_name_the_video_model(self, tmp_path):
+        root = self._video_upload(tmp_path)
+        for path in root.glob("results/*/*/r*/config.yaml"):
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            assert document["model_params"]["name"] == T2V_MODEL
+            BenchmarkConfig.from_yaml_file(path)
 
     @pytest.mark.parametrize(("run", "edits", "row", "ok"), VIDEO_EDITS)
     def test_an_edited_video_upload(self, tmp_path, capsys, run, edits, row, ok):

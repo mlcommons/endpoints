@@ -160,8 +160,9 @@ class Point:
         model_name (str | None): The declared `model_name` (§8.3): the key the
             catalog's agentic flag is looked up by. `None` when the artifact omits it
             or spells another type. (Default: None)
-        load_pattern (str | None): The declared `runtime_settings.load_pattern`,
-            defaulted to `concurrency` where the block omits it. (Default: None)
+        load_pattern (str | None): The resolved client load-pattern type, falling
+            back to declared `runtime_settings.load_pattern` and then `concurrency`.
+            (Default: None)
         dataset (str | None): The declared `dataset` id. (Default: None)
         seed_set (str | None): The declared `seed_set` id. (Default: None)
         region (str | None): The declared `region` (§8.3) verbatim. `None` when
@@ -238,6 +239,21 @@ class Point:
         runtime_settings = config.get("runtime_settings")
         settings = runtime_settings if isinstance(runtime_settings, Mapping) else {}
         pattern = settings.get("load_pattern", _LOAD_PATTERN_DEFAULT)
+        client, client_error = node.read("config.yaml")
+        client_settings = (
+            client.get("settings")
+            if client_error is None and isinstance(client, Mapping)
+            else None
+        )
+        client_load_pattern = (
+            client_settings.get("load_pattern")
+            if isinstance(client_settings, Mapping)
+            else None
+        )
+        if isinstance(client_load_pattern, Mapping) and isinstance(
+            client_load_pattern.get("type"), str
+        ):
+            pattern = client_load_pattern["type"]
         nodes_used = config.get("nodes_used")
         if nodes_used is not None and not isinstance(nodes_used, list):
             raise ValueError(f"{node.dir}/point.yaml nodes_used needs a list")

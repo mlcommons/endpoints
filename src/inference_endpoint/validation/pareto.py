@@ -308,11 +308,13 @@ class Pareto:
         return self.node.root().ruleset
 
     def seed_policy(self) -> SeedPolicy:
-        """The official policy, loaded on first use, or a refusal without a catalog."""
+        """The official policy, or a refusal without a catalog and cohort identity."""
         catalog = self._catalog()
-        if catalog is None:
+        if catalog is None or catalog.initial_cohort is None:
             raise ValueError(
-                "seed checks require a catalog backed by config/policies/seedset.yaml"
+                "seed-policy checks without a catalog or declared cohort identity "
+                "are refused. Use Cohort.from_directory() with a cohort manifest "
+                "and catalog."
             )
         return catalog.seed_policy
 

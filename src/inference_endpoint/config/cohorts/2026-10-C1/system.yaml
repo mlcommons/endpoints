@@ -1,5 +1,5 @@
 # Per-system checks (`results/<system>/`), every row citing the Endpoints Policy
-# section it enforces (pinned at 4ba8224dc746).
+# section it enforces (pinned at aab7b22af6b969d279506dddf334288fbf8d94c9).
 #
 # The §4.5.2 power descriptor and Appendix E's arithmetic, the per-point node
 # declarations and the tps_utilization reconciliation are listed in

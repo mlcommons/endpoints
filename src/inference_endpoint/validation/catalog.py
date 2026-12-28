@@ -87,8 +87,8 @@ class Catalog:
 
         Args:
             name (str): A registered ruleset name (`config/ruleset_registry.py`).
-            initial_cohort (str | None): The cohort directory identity used to bind
-                initial seed declarations. (Default: None)
+            initial_cohort (str | None): The cohort manifest's declared identity used
+                to bind initial seed declarations. (Default: None)
         Returns:
             Catalog: The ruleset's `models` and `datasets` mappings, values as
                 plain dictionaries.
@@ -119,8 +119,8 @@ class Catalog:
 
         Args:
             root (Path): The ruleset directory holding both catalog files.
-            initial_cohort (str | None): The cohort directory identity used to bind
-                initial seed declarations. (Default: None)
+            initial_cohort (str | None): The cohort manifest's declared identity used
+                to bind initial seed declarations. (Default: None)
         Returns:
             Catalog: The loaded `models` and `datasets` mappings.
         Raises:
