@@ -39,7 +39,7 @@
 #         unit_samples: 30
 #         num_repeats: 8
 #         targets:
-#           exact_match: { lower: <published reference>, factor: 0.99 }
+#           exact_match: { lower: <published reference>, factor: 0.99, unit: percent }
 #
 # Only a published number may go there. A model whose per-set thresholds the
 # reference does not publish omits `targets` (the cumulative gate still
@@ -52,13 +52,14 @@ llama3_1-8b:
   reference_sha: 0e9e39f249a16976918f6564b8830bc894c89659
   reference_source: bench_suite_draft
   accuracy_targets:
-    rouge1: { lower: 38.7792, factor: 0.99 }
-    rouge2: { lower: 15.9075, factor: 0.99 }
-    rougel: { lower: 24.4957, factor: 0.99 }
-    rougelsum: { lower: 35.793, factor: 0.99 }
-    gen_len: { band: [7350879.6, 8984408.4], factor: 0.9 }
+    rouge1: { lower: 38.7792, factor: 0.99, unit: percent }
+    rouge2: { lower: 15.9075, factor: 0.99, unit: percent }
+    rougel: { lower: 24.4957, factor: 0.99, unit: percent }
+    rougelsum: { lower: 35.793, factor: 0.99, unit: percent }
+    gen_len: { band: [7350879.6, 8984408.4], unit: raw }
   min_queries: 13368
-  accuracy_datasets: {}
+  accuracy_datasets:
+    cnn_dailymail: { unit_samples: 13368, num_repeats: 1 }
 
 gpt-oss-120b:
   name: gpt-oss-120b
@@ -67,7 +68,7 @@ gpt-oss-120b:
   reference_sha: b5c939de8f754692c1647ca79fbf85e8c1e70f8a
   reference_source: bench_suite_draft
   accuracy_targets:
-    exact_match: { lower: 83.13, factor: 0.99 }
+    exact_match: { lower: 83.13, factor: 0.99, unit: percent }
   min_queries: 4395
   agentic: false
   accuracy_datasets:
@@ -87,11 +88,14 @@ deepseek-r1:
   reference_sha: 4236a6af538feda4548eca9ab308586007567f52
   reference_source: bench_suite_draft
   accuracy_targets:
-    exact_match: { lower: 81.3582, factor: 0.99 }
+    exact_match: { lower: 81.3582, factor: 0.99, unit: percent }
   min_queries: 4388
   accuracy_datasets:
     # One set: the gate is that single score (`scale: percent` in the source).
-    deepseek_r1_accuracy: { unit_samples: 4388, num_repeats: 1 }
+    deepseek_r1_accuracy:
+      unit_samples: 4388
+      num_repeats: 1
+      aliases: [legacy_mlperf_deepseek_r1]
 
 kimi-k3:
   name: kimi-k3

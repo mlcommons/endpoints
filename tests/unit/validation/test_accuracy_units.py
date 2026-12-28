@@ -23,9 +23,12 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import yaml
 from inference_endpoint.config.schema import ScorerMethod
-from inference_endpoint.evaluation.score_units import SCORER_SCORE_UNITS, ScoreUnit
+from inference_endpoint.core.score_units import SCORER_SCORE_UNITS, ScoreUnit
 from inference_endpoint.validation.accuracy import (
+    _accuracy_bounds,
+    _declared_accuracy_key,
     _weighted_mean,
     load_accuracy_document_entries,
 )
@@ -38,7 +41,10 @@ pytestmark = pytest.mark.unit
 SYSTEM = ("sys", "model")
 MODEL = "test-model"
 DEFAULT_MODEL: dict[str, Any] = {
-    "accuracy_targets": {"exact_match": {"lower": 50.0}},
+    "accuracy_targets": {
+        "exact_match": {"lower": 50.0, "unit": "percent"},
+    },
+    "min_queries": 1,
 }
 
 
@@ -87,7 +93,10 @@ def _pareto(
     client_config: Mapping[str, Any] | None = None,
 ) -> Pareto:
     """Write real run artifacts and walk the resulting one-point upload."""
-    run = Run(concurrency=16, config_extra={"model_name": MODEL})
+    run = Run(
+        concurrency=16,
+        config_extra={"model_name": MODEL, "region": "low_latency"},
+    )
     upload = root / "upload"
     run_dir = upload / "results" / SYSTEM[0] / SYSTEM[1] / run.name()
     write_run(run_dir, run)
@@ -124,7 +133,13 @@ def test_mixed_units_weighted_toward_fraction_pass(tmp_path):
         _entry("fraction", 0.9, weight=9, units={"score": "fraction"}),
         _entry("percent", 80.0, weight=1, units={"score": "percent"}),
     ]
-    model = {"accuracy_targets": {"exact_match": {"lower": 85.0}}}
+    model = {
+        "accuracy_targets": {"exact_match": {"lower": 85.0, "unit": "percent"}},
+        "accuracy_datasets": {
+            "fraction": {"unit_samples": 9},
+            "percent": {"unit_samples": 1},
+        },
+    }
 
     pareto = _pareto(tmp_path, _document(*entries), model=model)
 
@@ -136,7 +151,13 @@ def test_mixed_units_weighted_toward_percent_fail_at_actual_mean(tmp_path):
         _entry("fraction", 0.9, weight=1, units={"score": "fraction"}),
         _entry("percent", 70.0, weight=9, units={"score": "percent"}),
     ]
-    model = {"accuracy_targets": {"exact_match": {"lower": 85.0}}}
+    model = {
+        "accuracy_targets": {"exact_match": {"lower": 85.0, "unit": "percent"}},
+        "accuracy_datasets": {
+            "fraction": {"unit_samples": 1},
+            "percent": {"unit_samples": 9},
+        },
+    }
 
     pareto = _pareto(tmp_path, _document(*entries), model=model)
 
@@ -151,7 +172,12 @@ def test_mixed_units_weighted_toward_percent_fail_at_actual_mean(tmp_path):
     ids=["fraction", "percent"],
 )
 def test_equivalent_fraction_and_percent_pass_at_shared_floor(tmp_path, score, unit):
-    model = {"accuracy_targets": {"exact_match": {"lower": 29.0}}}
+    model = {
+        "accuracy_targets": {
+            "exact_match": {"lower": 29.0, "unit": "percent"},
+        },
+        "min_queries": 1,
+    }
     entry = _entry(score=score, weight=1, units={"score": unit})
 
     pareto = _pareto(tmp_path, _document(entry), model=model)
@@ -159,10 +185,11 @@ def test_equivalent_fraction_and_percent_pass_at_shared_floor(tmp_path, score, u
     assert pareto.accuracy_gate_misses() == ()
 
 
-def test_cumulative_min_queries_is_not_an_accuracy_gate_input(tmp_path):
+def test_declared_dataset_counts_supersede_cumulative_min_queries(tmp_path):
     model = {
-        "accuracy_targets": {"exact_match": {"lower": 50.0}},
+        "accuracy_targets": {"exact_match": {"lower": 50.0, "unit": "percent"}},
         "min_queries": 100000,
+        "accuracy_datasets": {"dataset": {"unit_samples": 1}},
     }
     entry = _entry(weight=1, units={"score": "fraction"})
 
@@ -193,7 +220,10 @@ def test_cumulative_min_queries_is_not_an_accuracy_gate_input(tmp_path):
 def test_native_scalar_units_do_not_depend_on_magnitude(
     tmp_path, eval_method, score, lower, expected
 ):
-    model = {"accuracy_targets": {"exact_match": {"lower": lower}}}
+    model = {
+        "accuracy_targets": {"exact_match": {"lower": lower, "unit": "percent"}},
+        "min_queries": 1,
+    }
     config = {"datasets": [_dataset("dataset", eval_method)]}
 
     pareto = _pareto(
@@ -217,13 +247,14 @@ def test_rouge_preserves_percent_and_raw_count_metrics(tmp_path):
     }
     model = {
         "accuracy_targets": {
-            "rouge1": {"lower": 50.0},
-            "rouge2": {"lower": 20.0},
-            "rougel": {"lower": 30.0},
-            "rougelsum": {"lower": 40.0},
-            "gen_len": {"band": [90.0, 110.0], "factor": 1.0},
-            "gen_num": {"band": [1.5, 2.5], "factor": 1.0},
+            "rouge1": {"lower": 50.0, "unit": "percent"},
+            "rouge2": {"lower": 20.0, "unit": "percent"},
+            "rougel": {"lower": 30.0, "unit": "percent"},
+            "rougelsum": {"lower": 40.0, "unit": "percent"},
+            "gen_len": {"band": [90.0, 110.0], "unit": "raw"},
+            "gen_num": {"band": [1.5, 2.5], "unit": "raw"},
         },
+        "min_queries": 1,
     }
     config = {"datasets": [_dataset("dataset", "rouge")]}
 
@@ -240,9 +271,10 @@ def test_rouge_preserves_percent_and_raw_count_metrics(tmp_path):
 def test_raw_count_never_acquires_percentage_conversion(tmp_path):
     model = {
         "accuracy_targets": {
-            "rouge1": {"lower": 40.0},
-            "gen_len": {"lower": 50.0},
+            "rouge1": {"lower": 40.0, "unit": "percent"},
+            "gen_len": {"lower": 50.0, "unit": "raw"},
         },
+        "min_queries": 1,
     }
     config = {"datasets": [_dataset("dataset", "rouge")]}
 
@@ -272,9 +304,10 @@ def test_raw_count_never_acquires_percentage_conversion(tmp_path):
 def test_explicit_raw_metric_missing_unit_fails_only_that_metric(tmp_path):
     model = {
         "accuracy_targets": {
-            "rouge1": {"lower": 40.0},
-            "gen_len": {"lower": 50.0},
+            "rouge1": {"lower": 40.0, "unit": "percent"},
+            "gen_len": {"lower": 50.0, "unit": "raw"},
         },
+        "min_queries": 1,
     }
     entry = _entry(
         score={"rouge1": 50.0, "gen_len": 100.0},
@@ -324,21 +357,23 @@ def test_outer_complete_false_suppresses_all_score_and_unit_evidence(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("units", "eval_method", "expected"),
+    ("units", "eval_method", "expected", "dataset_level"),
     [
-        (OMITTED, None, "no declared accuracy score unit"),
-        ("fraction", None, "malformed accuracy score_units declaration"),
-        ({"score": "ratio"}, None, "unsupported accuracy score unit 'ratio'"),
-        (OMITTED, "unknown_scorer", "unsupported native accuracy scorer"),
+        (OMITTED, None, "no declared accuracy score unit", False),
+        ("fraction", None, "malformed accuracy score_units declaration", True),
+        ({"score": "ratio"}, None, "unsupported accuracy score unit 'ratio'", True),
+        (OMITTED, "unknown_scorer", "unsupported native accuracy scorer", True),
         (
             {"score": "fraction", "SCORE": "percent"},
             None,
             "conflicting accuracy score unit declarations",
+            True,
         ),
         (
             {"score": "fraction"},
             "legacy_mlperf_deepseek_r1",
             "conflicting accuracy score unit declarations",
+            False,
         ),
     ],
     ids=[
@@ -351,7 +386,7 @@ def test_outer_complete_false_suppresses_all_score_and_unit_evidence(tmp_path):
     ],
 )
 def test_missing_unknown_and_conflicting_provenance_fail_closed(
-    tmp_path, units, eval_method, expected
+    tmp_path, units, eval_method, expected, dataset_level
 ):
     config = (
         None
@@ -366,7 +401,8 @@ def test_missing_unknown_and_conflicting_provenance_fail_closed(
     ).accuracy_gate_misses()
 
     assert len(misses) == 1
-    assert misses[0].startswith("c16: dataset.exact_match ")
+    subject = "dataset" if dataset_level else "dataset.exact_match"
+    assert misses[0].startswith(f"c16: {subject} ")
     assert expected in misses[0]
     assert "outside" not in misses[0]
 
@@ -383,9 +419,7 @@ def test_duplicate_dataset_config_cannot_choose_a_unit(tmp_path):
         tmp_path, _document(_entry()), client_config=config
     ).accuracy_gate_misses()
 
-    assert misses == (
-        "c16: dataset.exact_match conflicting native accuracy scorer declarations",
-    )
+    assert misses == ("c16: dataset conflicting native accuracy scorer declarations",)
 
 
 def test_matching_dataset_without_eval_method_has_no_native_unit(tmp_path):
@@ -395,13 +429,17 @@ def test_matching_dataset_without_eval_method_has_no_native_unit(tmp_path):
         tmp_path, _document(_entry()), client_config=config
     ).accuracy_gate_misses()
 
-    assert misses == (
-        "c16: dataset.exact_match missing native accuracy scorer declaration",
-    )
+    assert misses == ("c16: dataset missing native accuracy scorer declaration",)
 
 
-def test_raw_and_proportional_values_share_no_aggregate_metric(tmp_path):
-    model = {"accuracy_targets": {"shared": {"lower": 0.0}}}
+def test_catalog_binds_shared_metrics_to_their_declared_unit_family(tmp_path):
+    model = {
+        "accuracy_targets": {"shared": {"lower": 0.0, "unit": "raw"}},
+        "accuracy_datasets": {
+            "raw": {"unit_samples": 1},
+            "fraction": {"unit_samples": 1},
+        },
+    }
     entries = [
         _entry("raw", {"shared": 1.0}, weight=1, units={"shared": "raw"}),
         _entry(
@@ -415,7 +453,7 @@ def test_raw_and_proportional_values_share_no_aggregate_metric(tmp_path):
     misses = _pareto(tmp_path, _document(*entries), model=model).accuracy_gate_misses()
 
     assert misses == (
-        "c16: shared has conflicting raw and proportional accuracy score units",
+        "c16: fraction.shared fraction score unit conflicts with catalog raw bounds",
     )
 
 
@@ -452,24 +490,31 @@ def _target_model(
     metric: str, target: Mapping[str, Any], *, per_set: bool = False
 ) -> dict[str, Any]:
     """Put one target in the model or its declared dataset."""
+    target_with_unit = {"unit": "percent", **target}
     if per_set:
         return {
             "accuracy_targets": {},
             "accuracy_datasets": {
-                "dataset": {"targets": {metric: dict(target)}},
+                "dataset": {
+                    "unit_samples": 1,
+                    "targets": {metric: target_with_unit},
+                },
             },
         }
-    return {"accuracy_targets": {metric: dict(target)}}
+    return {
+        "accuracy_targets": {metric: target_with_unit},
+        "min_queries": 1,
+    }
 
 
 @pytest.mark.parametrize("per_set", [False, True], ids=["cumulative", "per-set"])
 @pytest.mark.parametrize(
     ("unit", "score", "lower", "domain_upper"),
     [
-        ("fraction", 1.01, 100.0, 1),
-        ("fraction", -0.01, -100.0, 1),
-        ("percent", 100.01, 100.0, 100),
-        ("percent", -0.01, -100.0, 100),
+        ("fraction", 1.01, 0.0, 1),
+        ("fraction", -0.01, 0.0, 1),
+        ("percent", 100.01, 0.0, 100),
+        ("percent", -0.01, 0.0, 100),
     ],
 )
 def test_score_values_must_stay_in_their_declared_unit_domain(
@@ -489,7 +534,7 @@ def test_score_values_must_stay_in_their_declared_unit_domain(
 @pytest.mark.parametrize("per_set", [False, True], ids=["cumulative", "per-set"])
 @pytest.mark.parametrize("score", [-1000.0, 1000.0])
 def test_raw_scores_retain_their_unbounded_domain(tmp_path, per_set, score):
-    model = _target_model("gen_len", {"lower": -2000.0}, per_set=per_set)
+    model = _target_model("gen_len", {"lower": -2000.0, "unit": "raw"}, per_set=per_set)
     entry = _entry(
         score={"gen_len": score},
         weight=1,
@@ -503,10 +548,13 @@ def test_raw_scores_retain_their_unbounded_domain(tmp_path, per_set, score):
 
 def test_declared_set_below_its_floor_cannot_hide_in_a_passing_mean(tmp_path):
     model = {
-        "accuracy_targets": {"exact_match": {"lower": 85.0}},
+        "accuracy_targets": {"exact_match": {"lower": 85.0, "unit": "percent"}},
         "accuracy_datasets": {
-            "low": {"targets": {"exact_match": {"lower": 85.0}}},
-            "high": {},
+            "low": {
+                "unit_samples": 1,
+                "targets": {"exact_match": {"lower": 85.0, "unit": "percent"}},
+            },
+            "high": {"unit_samples": 9},
         },
     }
     entries = [
@@ -525,11 +573,11 @@ def test_exact_declared_dataset_controls_targets_and_sample_minimum(tmp_path):
         "accuracy_datasets": {
             "aime25": {
                 "unit_samples": 20,
-                "targets": {"exact_match": {"lower": 95.0}},
+                "targets": {"exact_match": {"lower": 95.0, "unit": "percent"}},
             },
             "aime25::hard": {
                 "unit_samples": 2,
-                "targets": {"exact_match": {"lower": 85.0}},
+                "targets": {"exact_match": {"lower": 85.0, "unit": "percent"}},
             },
         },
     }
@@ -566,15 +614,20 @@ def test_per_set_targets_apply_without_cumulative_targets(tmp_path, score, expec
     [
         (
             0.7,
-            ("c16: dataset.exact_match 70.0000 outside [72.0000, 99.0000]",),
+            ("c16: dataset.exact_match 70.0000 outside [80.0000, 90.0000]",),
         ),
-        (0.95, ()),
+        (
+            0.91,
+            ("c16: dataset.exact_match 91.0000 outside [80.0000, 90.0000]",),
+        ),
+        (0.8, ()),
+        (0.9, ()),
     ],
 )
-def test_per_set_band_uses_cumulative_factor_semantics(tmp_path, score, expected):
+def test_per_set_band_uses_its_final_evaluated_window(tmp_path, score, expected):
     model = _target_model(
         "exact_match",
-        {"band": [80.0, 90.0], "factor": 0.9},
+        {"band": [80.0, 90.0]},
         per_set=True,
     )
     entry = _entry(score=score, weight=1, units={"score": "fraction"})
@@ -727,6 +780,65 @@ def test_malformed_per_set_target_names_its_dataset(tmp_path):
         pareto.accuracy_gate_misses()
 
 
+@pytest.mark.parametrize("targets", [None, [], "targets"])
+def test_malformed_per_set_target_families_are_refused(tmp_path, targets):
+    model = {
+        "accuracy_datasets": {"dataset": {"unit_samples": 100, "targets": targets}}
+    }
+    pareto = _pareto(tmp_path, _document(), model=model)
+
+    with pytest.raises(
+        ValueError,
+        match=r"accuracy_datasets\.dataset\.targets must be a mapping",
+    ):
+        pareto.accuracy_gate_misses()
+
+
+def test_metric_target_requires_an_explicit_unit(tmp_path):
+    model = {
+        "accuracy_targets": {"exact_match": {"lower": 0.8}},
+        "min_queries": 1,
+    }
+    pareto = _pareto(tmp_path, _document(_entry()), model=model)
+
+    with pytest.raises(ValueError, match="exact_match.unit is required"):
+        pareto.accuracy_gate_misses()
+
+
+def test_fraction_boundaries_are_inclusive(tmp_path):
+    model = _target_model(
+        "exact_match",
+        {"lower": 0.8, "unit": "fraction"},
+        per_set=True,
+    )
+    pareto = _pareto(
+        tmp_path,
+        _document(_entry(score=80.0, weight=1, units={"score": "percent"})),
+        model=model,
+    )
+
+    assert pareto.accuracy_gate_misses() == ()
+
+
+def test_extra_dataset_cannot_escape_declared_gate_validation(tmp_path):
+    model = {
+        "accuracy_targets": {"exact_match": {"lower": 85.0, "unit": "percent"}},
+        "accuracy_datasets": {"valid": {"unit_samples": 1}},
+    }
+    pareto = _pareto(
+        tmp_path,
+        _document(
+            _entry("valid", 0.9, weight=1, units={"score": "fraction"}),
+            _entry("junk", 1.0, weight=9, units={"score": "fraction"}),
+        ),
+        model=model,
+    )
+
+    assert pareto.accuracy_gate_misses() == (
+        "c16: undeclared accuracy entry name(s) junk",
+    )
+
+
 def test_absent_target_families_remain_unenforced(tmp_path):
     model = {"accuracy_datasets": {"dataset": {}}}
     pareto = _pareto(
@@ -736,3 +848,124 @@ def test_absent_target_families_remain_unenforced(tmp_path):
     )
 
     assert pareto.accuracy_gate_misses() == ()
+
+
+def test_predefined_deepseek_id_resolves_declared_set_and_native_unit(tmp_path):
+    model = {
+        "accuracy_targets": {"exact_match": {"lower": 80.0, "unit": "percent"}},
+        "accuracy_datasets": {
+            "deepseek_r1_accuracy": {
+                "unit_samples": 4388,
+                "aliases": ["legacy_mlperf_deepseek_r1"],
+            },
+        },
+    }
+    config = {
+        "datasets": [_dataset("legacy_mlperf_deepseek_r1", "legacy_mlperf_deepseek_r1")]
+    }
+    pareto = _pareto(
+        tmp_path,
+        _document(_entry("legacy_mlperf_deepseek_r1", score=81.0, weight=4388)),
+        model=model,
+        client_config=config,
+    )
+
+    assert pareto.accuracy_gate_misses() == ()
+
+
+def test_untyped_entry_prefers_the_accuracy_dataset_native_scorer(tmp_path):
+    config = {
+        "datasets": [
+            _dataset(
+                "dataset",
+                "legacy_mlperf_deepseek_r1",
+                dataset_type="performance",
+            ),
+            _dataset("dataset", "pass_at_1"),
+        ]
+    }
+    entry = _entry()
+    del entry["dataset_type"]
+
+    pareto = _pareto(tmp_path, _document(entry), client_config=config)
+
+    assert pareto.accuracy_gate_misses() == ()
+
+
+def test_band_must_not_combine_a_second_tolerance(tmp_path):
+    model = _target_model(
+        "exact_match",
+        {"band": [80.0, 90.0], "factor": 0.9},
+        per_set=True,
+    )
+    pareto = _pareto(tmp_path, _document(_entry()), model=model)
+
+    with pytest.raises(ValueError, match="band is final"):
+        pareto.accuracy_gate_misses()
+
+
+def test_fraction_bound_is_normalized_to_percent_once(tmp_path):
+    model = _target_model(
+        "exact_match",
+        {"lower": 0.8313, "unit": "fraction"},
+        per_set=True,
+    )
+    entry = _entry(score=80.0, weight=1, units={"score": "percent"})
+
+    pareto = _pareto(tmp_path, _document(entry), model=model)
+
+    assert pareto.accuracy_gate_misses() == (
+        "c16: dataset.exact_match 80.0000 outside >= 83.1300",
+    )
+
+
+def test_vbench_uses_its_native_percent_representation(tmp_path):
+    model = {
+        "accuracy_targets": {},
+        "accuracy_datasets": {
+            "wan22_vbench": {
+                "unit_samples": 248,
+                "targets": {
+                    "vbench_score": {"lower": 70.48, "unit": "percent"},
+                },
+            },
+        },
+    }
+    config = {"datasets": [_dataset("wan22_vbench", "vbench")]}
+    pareto = _pareto(
+        tmp_path,
+        _document(_entry("wan22_vbench", score=70.48, weight=248)),
+        model=model,
+        client_config=config,
+    )
+
+    assert pareto.accuracy_gate_misses() == ()
+
+
+def test_packaged_models_pin_dataset_weights_aliases_and_final_bands():
+    root = Path(__file__).resolve().parents[3]
+    for cohort in ("2026-10-C1", "2026-11-C0", "2026-11-C1", "2026-12-C0"):
+        models = yaml.safe_load(
+            (
+                root
+                / "src/inference_endpoint/config/cohorts"
+                / cohort
+                / "ruleset/models.yaml"
+            ).read_text(encoding="utf-8")
+        )
+        llama = models["llama3_1-8b"]
+        assert llama["accuracy_datasets"] == {
+            "cnn_dailymail": {"unit_samples": 13368, "num_repeats": 1}
+        }
+        assert _accuracy_bounds(llama["accuracy_targets"])["gen_len"] == (
+            7350879.6,
+            8984408.4,
+            ScoreUnit.RAW,
+        )
+        deepseek_sets = models["deepseek-r1"]["accuracy_datasets"]
+        assert (
+            _declared_accuracy_key("legacy_mlperf_deepseek_r1", deepseek_sets)
+            == "deepseek_r1_accuracy"
+        )
+        gpt = models["gpt-oss-120b"]["accuracy_targets"]
+        assert _accuracy_bounds(gpt)["exact_match"][0] == pytest.approx(82.2987)

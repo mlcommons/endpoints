@@ -502,13 +502,13 @@ class TestThresholdsPerShape:
         assert pareto.accuracy_run_count_requirement() == 5
 
     @pytest.mark.unit
-    def test_elected_offline_wants_7_and_5(self, tmp_path):
+    def test_elected_offline_wants_7_and_4(self, tmp_path):
         pareto = _pareto(
             tmp_path,
             [Run(concurrency=16), Run(concurrency=8192, offline="elected")],
         )
         assert pareto.point_count_min() == 7
-        assert pareto.accuracy_run_count_requirement() == 5
+        assert pareto.accuracy_run_count_requirement() == 4
 
     @pytest.mark.unit
     def test_agentic_wants_7_and_4(self, tmp_path):
@@ -642,7 +642,6 @@ class TestDerivedExposure:
         assert set(DERIVATION_NAMES) == {
             "agentic",
             "model_count",
-            "accuracy_band_carriers",
             "accuracy_uncovered_regions",
             "accuracy_gate_misses",
             "accuracy_run_count",

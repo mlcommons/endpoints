@@ -51,7 +51,7 @@ SCORER_SCORE_UNITS: Final[Mapping[str, Mapping[str, ScoreUnit]]] = MappingProxyT
         "code_bench_scorer": MappingProxyType({"score": ScoreUnit.FRACTION}),
         "shopify_category_f1": MappingProxyType({"score": ScoreUnit.FRACTION}),
         "agentic_inference_inline": MappingProxyType({"score": ScoreUnit.FRACTION}),
-        "vbench": MappingProxyType({"score": ScoreUnit.FRACTION}),
+        "vbench": MappingProxyType({"score": ScoreUnit.PERCENT}),
         "bfcl_v4": MappingProxyType({"score": ScoreUnit.FRACTION}),
         "legacy_mlperf_deepseek_r1": MappingProxyType({"score": ScoreUnit.PERCENT}),
         "swe_bench_scorer": MappingProxyType({"score": ScoreUnit.FRACTION}),

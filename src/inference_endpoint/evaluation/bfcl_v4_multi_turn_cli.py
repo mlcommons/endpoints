@@ -37,7 +37,9 @@ import json
 import logging
 import time
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from ..dataset_manager.predefined.bfcl_v4.multi_turn import (
     MULTI_TURN_SUBSETS,
@@ -47,6 +49,22 @@ from .bfcl_v4_multi_turn_runner import BFCLMultiTurnRunner
 from .bfcl_v4_multi_turn_scorer import BFCLv4MultiTurnScorer
 
 logger = logging.getLogger(__name__)
+
+
+def _accuracy_score_entry(scores: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the persisted accuracy entry for BFCL multi-turn scores."""
+    return {
+        "dataset_name": "bfcl_v4::multi_turn",
+        "extractor": None,
+        "ground_truth_column": None,
+        "score": scores.get("overall_accuracy"),
+        "score_units": {"score": "percent"},
+        "unit_samples": scores["total_samples"],
+        "num_repeats": 1,
+        "total_samples": scores["total_samples"],
+        "complete": True,
+        "breakdown": scores,
+    }
 
 
 def main() -> None:
@@ -226,19 +244,7 @@ def main() -> None:
                 "subsets": subsets,
                 "max_steps_per_turn": args.max_steps_per_turn,
             },
-            "accuracy_scores": [
-                {
-                    "dataset_name": "bfcl_v4::multi_turn",
-                    "extractor": None,
-                    "ground_truth_column": None,
-                    "score": scores.get("overall_accuracy"),
-                    "unit_samples": scores["total_samples"],
-                    "num_repeats": 1,
-                    "total_samples": scores["total_samples"],
-                    "complete": True,
-                    "breakdown": scores,
-                },
-            ],
+            "accuracy_scores": [_accuracy_score_entry(scores)],
             "elapsed_time": elapsed,
         }
 

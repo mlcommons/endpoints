@@ -16,7 +16,7 @@
 """Accuracy-result readers and per-pareto validation derivations.
 
 Endpoints Rules source (pinned):
-https://github.com/mlcommons/endpoints_policies/blob/4ba8224dc746/endpoints_rules.md
+https://github.com/mlcommons/endpoints_policies/blob/aab7b22af6b969d279506dddf334288fbf8d94c9/endpoints_rules.md
 
 The readers accept both shipped `accuracy_results.json` shapes. Coverage and
 cardinality count only complete, finite validation entries. The gate reads all
@@ -32,7 +32,7 @@ from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from inference_endpoint.evaluation.score_units import SCORER_SCORE_UNITS, ScoreUnit
+from inference_endpoint.core.score_units import SCORER_SCORE_UNITS, ScoreUnit
 from inference_endpoint.validation.refs import decode_number
 from inference_endpoint.validation.regions import MANDATORY_REGIONS, RegionKind
 
@@ -172,40 +172,96 @@ def is_inline_accuracy_entry(name: str | None, entry: Mapping[str, Any]) -> bool
     )
 
 
-def _declared_accuracy_key(name: str | None, declared: Mapping[str, Any]) -> str | None:
-    """Return the exact or unique set-prefix declaration matched by an entry."""
+def _accuracy_entry_name(name: str | None, entry: Mapping[str, Any]) -> str | None:
+    """Return the persisted entry identity shared by set and scorer matching."""
+    entry_name = entry.get("dataset_name")
+    return entry_name if isinstance(entry_name, str) and entry_name else name
+
+
+def _dataset_aliases(dataset: str, declared: Any) -> tuple[str, ...]:
+    """Return explicit catalog aliases, rejecting an ambiguous declaration."""
+    if not isinstance(declared, Mapping) or "aliases" not in declared:
+        return ()
+    aliases = declared["aliases"]
+    if (
+        not isinstance(aliases, Sequence)
+        or isinstance(aliases, str | bytes)
+        or any(not isinstance(alias, str) or not alias for alias in aliases)
+    ):
+        raise ValueError(
+            f"accuracy_datasets.{dataset}.aliases must be a list of nonempty strings"
+        )
+    return tuple(aliases)
+
+
+def _declared_accuracy_keys(
+    name: str | None, declared: Mapping[str, Any]
+) -> tuple[str, ...]:
+    """Resolve all declarations whose canonical name or alias identifies an entry."""
     if name is None:
-        return None
+        return ()
     if name in declared:
-        return name
-    matches = [key for key in declared if name.startswith(f"{key}::")]
-    return matches[0] if len(matches) == 1 else None
+        return (name,)
+    candidates: list[str] = []
+    for key, specification in declared.items():
+        names = (key, *_dataset_aliases(key, specification))
+        if any(name == item or name.startswith(f"{item}::") for item in names):
+            candidates.append(key)
+    return tuple(candidates)
+
+
+def _declared_accuracy_key(name: str | None, declared: Mapping[str, Any]) -> str | None:
+    """Return the one unambiguous declared set matched by an entry."""
+    matches = _declared_accuracy_keys(name, declared)
+    if len(matches) == 1:
+        return next(iter(matches))
+    return None
 
 
 def _declared_accuracy_entries(
     entries: Sequence[_AccuracyItem],
     declared: Mapping[str, Any],
-) -> tuple[list[_AccuracyItem], tuple[str, ...], tuple[str, ...]]:
-    """Select one entry per declared set and identify missing and repeated sets."""
+) -> tuple[
+    list[_AccuracyItem],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[tuple[str, tuple[str, ...]], ...],
+    tuple[str, ...],
+]:
+    """Select declared sets and identify missing, repeated, ambiguous, and extra entries."""
     if not declared:
-        return list(entries), (), ()
+        return list(entries), (), (), (), ()
     selected: list[_AccuracyItem] = []
     covered: set[str] = set()
     duplicates: set[str] = set()
+    ambiguous: list[tuple[str, tuple[str, ...]]] = []
+    extras: list[str] = []
     for item in entries:
-        name = item[0]
-        key = _declared_accuracy_key(name, declared)
-        if key is None:
+        name, entry, _ = item
+        name = _accuracy_entry_name(name, entry)
+        matches = _declared_accuracy_keys(name, declared)
+        label = name if name else "<unnamed>"
+        if not matches:
+            extras.append(label)
             continue
+        if len(matches) > 1:
+            ambiguous.append((label, matches))
+            continue
+        key = matches[0]
         if key in covered:
             duplicates.add(key)
             continue
-        selected.append(item)
+        selected.append((name, entry, item[2]))
         covered.add(key)
+    missing = set(declared) - covered
+    for _, matches in ambiguous:
+        missing.difference_update(matches)
     return (
         selected,
-        tuple(sorted(set(declared) - covered)),
+        tuple(sorted(missing)),
         tuple(sorted(duplicates)),
+        tuple(ambiguous),
+        tuple(extras),
     )
 
 
@@ -254,6 +310,7 @@ def _decoded_accuracy_score(value: Any) -> float | None:
     try:
         return float(decoded)
     except OverflowError:
+        # Huge numeric spellings have no usable floating-point score.
         return None
 
 
@@ -295,6 +352,7 @@ def finite_accuracy_number(value: Any) -> float | None:
     try:
         number = float(decoded)
     except OverflowError:
+        # A huge integer is not finite floating-point evidence.
         return None
     return number if math.isfinite(number) else None
 
@@ -314,36 +372,41 @@ def _accuracy_count_float(value: int) -> float | None:
     try:
         number = float(value)
     except OverflowError:
+        # The finite accumulator cannot accept an out-of-range count.
         return None
     return number if math.isfinite(number) else None
 
 
-def _accuracy_weight_integer(entry: Mapping[str, Any]) -> int | None:
-    """Return the entry's positive integer aggregation weight."""
-    for key in ("num_samples", "unit_samples"):
-        if key not in entry:
-            continue
-        return _accuracy_integer(entry[key], positive=True)
-    return None
+def _accuracy_artifact_samples(
+    entry: Mapping[str, Any], *, canonical: bool
+) -> int | None:
+    """Return the artifact's unit count from its layout's preferred spelling."""
+    key = "num_samples" if canonical and "num_samples" in entry else "unit_samples"
+    return _accuracy_integer(entry[key], positive=True) if key in entry else None
 
 
-def _accuracy_weight(entry: Mapping[str, Any]) -> float | None:
-    """Return one finite aggregation weight, or `None` for unusable evidence."""
-    weight = _accuracy_weight_integer(entry)
+def _accuracy_weight(
+    entry: Mapping[str, Any],
+    declared: Mapping[str, Any] | None,
+    *,
+    canonical: bool,
+) -> float | None:
+    """Use the catalog weight for a declared set, else its usable artifact weight."""
+    weight = _declared_unit_samples(declared)
+    if weight is None:
+        weight = _accuracy_artifact_samples(entry, canonical=canonical)
     return None if weight is None else _accuracy_count_float(weight)
 
 
-def _accuracy_issued(entry: Mapping[str, Any], *, canonical: bool) -> float | None:
-    """Decode issued samples without repairing invalid present fields.
+def _accuracy_issued(entry: Mapping[str, Any], *, canonical: bool) -> int | None:
+    """Decode issued samples without repairing invalid count fields.
 
-    An omitted repeat count defaults to one. A present count must be a positive
-    integer. Producer documents use `num_repeats`, while canonical documents
-    also accept `n_repeats`.
+    An omitted repeat count defaults to one when deriving from unit samples. A
+    present `total_samples` supplies the actual issued count instead.
     """
     if "total_samples" in entry:
-        issued = _accuracy_integer(entry["total_samples"], positive=False)
-        return None if issued is None else _accuracy_count_float(issued)
-    samples = _accuracy_weight_integer(entry)
+        return _accuracy_integer(entry["total_samples"], positive=False)
+    samples = _accuracy_artifact_samples(entry, canonical=canonical)
     if samples is None:
         return None
     if "num_repeats" in entry:
@@ -357,7 +420,7 @@ def _accuracy_issued(entry: Mapping[str, Any], *, canonical: bool) -> float | No
     )
     if repeats is None:
         return None
-    return _accuracy_count_float(samples * repeats)
+    return samples * repeats
 
 
 def _invalid_accuracy_sample_field(
@@ -376,10 +439,28 @@ def _invalid_accuracy_sample_field(
     return None
 
 
+_AccuracyBound = tuple[float, float | None, ScoreUnit]
+_AccuracyBounds = dict[str, _AccuracyBound]
+
+
+def _normalize_bound(value: float, unit: ScoreUnit, context: str) -> float:
+    """Validate one catalog bound's declared domain and normalize fractions."""
+    if unit is ScoreUnit.FRACTION:
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"{context} must be a fraction in [0, 1]")
+        return float(Decimal(str(value)) * 100)
+    if unit is ScoreUnit.PERCENT and not 0.0 <= value <= 100.0:
+        raise ValueError(f"{context} must be a percentage in [0, 100]")
+    return value
+
+
 def _accuracy_bounds(
     targets: Any, *, context: str = "accuracy_targets", present: bool = True
-) -> dict[str, tuple[float, float | None]]:
-    """Decode and validate one target family's metric bounds.
+) -> _AccuracyBounds:
+    """Decode metric bounds and their explicit score units.
+
+    Fractions and percentages normalize once to percentages. Raw bounds remain
+    unchanged. A band is the final evaluated window and never accepts a factor.
 
     Args:
         targets (Any): The declared target-family value.
@@ -388,31 +469,39 @@ def _accuracy_bounds(
         present (bool): Whether the catalog declared the target family.
             (Default: True)
     Returns:
-        dict[str, tuple[float, float | None]]: Each metric's finite lower bound
-            and optional upper bound. An absent target family has no bounds.
+        _AccuracyBounds: Each metric's lower bound, optional upper bound, and
+            declared unit. An absent target family has no bounds.
     Raises:
-        ValueError: When a present target family or metric declaration is
-            malformed, non-finite, unordered, or ambiguous.
+        ValueError: When the declaration is malformed, non-finite, unordered,
+            outside its declared domain, or omits its unit.
     """
     if not present:
         return {}
     if not isinstance(targets, Mapping):
         raise ValueError(f"{context} must be a mapping")
-    bounds: dict[str, tuple[float, float | None]] = {}
+    bounds: _AccuracyBounds = {}
     for metric, declared in targets.items():
         if not isinstance(metric, str) or not metric:
             raise ValueError(f"{context} has invalid metric name {metric!r}")
         metric_context = f"{context}.{metric}"
         if not isinstance(declared, Mapping):
             raise ValueError(f"{metric_context} must be a target mapping")
+        try:
+            unit = ScoreUnit(declared["unit"])
+        except KeyError:
+            raise ValueError(f"{metric_context}.unit is required") from None
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"{metric_context}.unit must be fraction, percent, or raw"
+            ) from None
+        factor = 1.0
         if "factor" in declared:
-            factor = finite_accuracy_number(declared["factor"])
-            if factor is None or not 0.0 <= factor <= 1.0:
+            validated_factor = finite_accuracy_number(declared["factor"])
+            if validated_factor is None or not 0.0 <= validated_factor <= 1.0:
                 raise ValueError(
                     f"{metric_context}.factor must be finite and in [0, 1]"
                 )
-        else:
-            factor = 1.0
+            factor = validated_factor
         has_lower = "lower" in declared
         has_band = "band" in declared
         if has_lower and has_band:
@@ -420,6 +509,10 @@ def _accuracy_bounds(
         if not has_lower and not has_band:
             raise ValueError(f"{metric_context} must declare lower or band")
         if has_band:
+            if "factor" in declared:
+                raise ValueError(
+                    f"{metric_context}.band is final; do not also declare factor"
+                )
             band = declared["band"]
             lower = upper = None
             if (
@@ -433,26 +526,72 @@ def _accuracy_bounds(
                 raise ValueError(
                     f"{metric_context}.band must contain two finite ordered numbers"
                 )
-            scaled_lower = lower * factor
-            scaled_upper = upper * (2.0 - factor)
-            if (
-                not math.isfinite(scaled_lower)
-                or not math.isfinite(scaled_upper)
-                or scaled_lower > scaled_upper
-            ):
-                raise ValueError(
-                    f"{metric_context} has non-finite or unordered scaled bounds"
-                )
-            bounds[metric] = (scaled_lower, scaled_upper)
+            bounds[metric] = (
+                _normalize_bound(lower, unit, f"{metric_context}.band[0]"),
+                _normalize_bound(upper, unit, f"{metric_context}.band[1]"),
+                unit,
+            )
             continue
         lower = finite_accuracy_number(declared["lower"])
         if lower is None:
             raise ValueError(f"{metric_context}.lower must be a finite number")
+        lower = _normalize_bound(lower, unit, f"{metric_context}.lower")
         scaled_lower = lower * factor
         if not math.isfinite(scaled_lower):
             raise ValueError(f"{metric_context} has a non-finite scaled lower bound")
-        bounds[metric] = (scaled_lower, None)
+        bounds[metric] = (scaled_lower, None, unit)
     return bounds
+
+
+def _accuracy_model_targets(
+    model: Mapping[str, Any],
+) -> tuple[_AccuracyBounds, Mapping[str, Any], dict[str, _AccuracyBounds], int | None]:
+    """Validate the model's aggregate, declared-set, and count contracts."""
+    bounds = _accuracy_bounds(
+        model.get("accuracy_targets"), present="accuracy_targets" in model
+    )
+    raw_datasets = model.get("accuracy_datasets", {})
+    if not isinstance(raw_datasets, Mapping):
+        raise ValueError("accuracy_datasets must be a mapping")
+    datasets: Mapping[str, Any] = raw_datasets
+    dataset_bounds: dict[str, _AccuracyBounds] = {}
+    for dataset, declared in datasets.items():
+        context = f"accuracy_datasets.{dataset}"
+        if not isinstance(dataset, str) or not dataset:
+            raise ValueError(f"accuracy_datasets has invalid dataset name {dataset!r}")
+        if not isinstance(declared, Mapping):
+            raise ValueError(f"{context} must be a mapping")
+        _dataset_aliases(dataset, declared)
+        if "unit_samples" in declared and _declared_unit_samples(declared) is None:
+            raise ValueError(f"{context}.unit_samples must be a positive integer")
+        if "num_repeats" in declared and _declared_num_repeats(declared) is None:
+            raise ValueError(f"{context}.num_repeats must be a positive integer")
+        if "num_repeats" in declared and "unit_samples" not in declared:
+            raise ValueError(f"{context}.num_repeats requires unit_samples")
+        dataset_bounds.setdefault(dataset, {})
+        if "targets" in declared:
+            dataset_bounds[dataset] = _accuracy_bounds(
+                declared["targets"], context=f"{context}.targets"
+            )
+        if bounds or "targets" in declared:
+            if "unit_samples" not in declared:
+                raise ValueError(f"{context}.unit_samples is required for weighting")
+        for metric, (_, _, own_unit) in dataset_bounds[dataset].items():
+            if metric in bounds:
+                _, _, aggregate_unit = bounds[metric]
+                if (own_unit is ScoreUnit.RAW) != (aggregate_unit is ScoreUnit.RAW):
+                    raise ValueError(
+                        f"{context}.targets.{metric} conflicts with the aggregate unit"
+                    )
+    fallback_min: int | None = None
+    if bounds and not datasets:
+        fallback_min = _accuracy_integer(model.get("min_queries"), positive=True)
+        if fallback_min is None:
+            raise ValueError(
+                "min_queries must be a positive integer when accuracy targets have "
+                "no accuracy_datasets"
+            )
+    return bounds, datasets, dataset_bounds, fallback_min
 
 
 def _weighted_mean(pairs: Sequence[tuple[float, float]]) -> float:
@@ -483,8 +622,8 @@ def _native_accuracy_score_units(
     datasets = document.get("datasets")
     if not isinstance(datasets, Sequence) or isinstance(datasets, str | bytes):
         return None, None
-    raw_name = entry.get("dataset_name", name)
-    if not isinstance(raw_name, str) or not raw_name:
+    raw_name = _accuracy_entry_name(name, entry)
+    if raw_name is None:
         return None, None
     entry_type = entry.get("dataset_type")
     exact_candidates: list[Mapping[str, Any]] = []
@@ -496,7 +635,9 @@ def _native_accuracy_score_units(
         if not isinstance(declared_name, str) or not declared_name:
             continue
         dataset_type = dataset.get("type", "performance")
-        if entry_type in ("accuracy", "performance") and dataset_type != entry_type:
+        if entry_type is None and dataset_type != "accuracy":
+            continue
+        if entry_type is not None and dataset_type != entry_type:
             continue
         if raw_name == declared_name:
             exact_candidates.append(dataset)
@@ -586,72 +727,212 @@ def _accuracy_score_unit(
     return unit, None
 
 
+def _declared_unit_samples(declared: Mapping[str, Any] | None) -> int | None:
+    """Return a validated declared dataset's positive unit weight."""
+    return (
+        _accuracy_integer(declared.get("unit_samples"), positive=True)
+        if isinstance(declared, Mapping)
+        else None
+    )
+
+
+def _declared_num_repeats(declared: Mapping[str, Any] | None) -> int | None:
+    """Return the declared repeats, defaulting to one when a unit is declared."""
+    if not isinstance(declared, Mapping) or _declared_unit_samples(declared) is None:
+        return None
+    return (
+        _accuracy_integer(declared["num_repeats"], positive=True)
+        if "num_repeats" in declared
+        else 1
+    )
+
+
 def _declared_issued_minimum(declared: Any) -> int | None:
     """Return a declared dataset's `unit_samples` times `num_repeats` minimum."""
-    if not isinstance(declared, Mapping):
-        return None
-    samples = _accuracy_integer(declared.get("unit_samples"), positive=True)
-    if samples is None:
-        return None
-    repeats = (
-        1
-        if "num_repeats" not in declared
-        else _accuracy_integer(declared["num_repeats"], positive=True)
+    samples = _declared_unit_samples(declared)
+    repeats = _declared_num_repeats(declared)
+    return samples * repeats if samples is not None and repeats is not None else None
+
+
+def _accuracy_sample_issues(
+    entry: Mapping[str, Any],
+    *,
+    canonical: bool,
+    declared: Mapping[str, Any] | None,
+    fallback_min: int | None = None,
+) -> tuple[tuple[str | None, str], ...]:
+    """Validate count aliases, declared shapes, and complete scoring evidence."""
+    issues: list[tuple[str | None, str]] = []
+    invalid = _invalid_accuracy_sample_field(entry, canonical=canonical)
+    if invalid is not None:
+        if finite_accuracy_number(entry[invalid]) is None:
+            issues.append((invalid, "is not a finite number"))
+        else:
+            requirement = (
+                "a nonnegative" if invalid == "total_samples" else "a positive"
+            )
+            issues.append((invalid, f"is not {requirement} integer"))
+    for first, second in (
+        ("num_samples", "unit_samples"),
+        ("num_repeats", "n_repeats"),
+    ):
+        if first in entry and second in entry:
+            if _accuracy_integer(entry[first], positive=True) != _accuracy_integer(
+                entry[second], positive=True
+            ):
+                issues.append((f"{first}/{second}", "declares conflicting counts"))
+    artifact_samples = _accuracy_artifact_samples(entry, canonical=canonical)
+    artifact_repeats = (
+        _accuracy_integer(entry["num_repeats"], positive=True)
+        if "num_repeats" in entry
+        else _accuracy_integer(entry["n_repeats"], positive=True)
+        if canonical and "n_repeats" in entry
+        else None
     )
-    if repeats is None:
-        return None
-    return samples * repeats
+    declared_samples = _declared_unit_samples(declared)
+    declared_repeats = _declared_num_repeats(declared)
+    if (
+        invalid is None
+        and declared_samples is not None
+        and artifact_samples is not None
+        and artifact_samples != declared_samples
+    ):
+        issues.append(
+            (f"unit_samples = {artifact_samples}", f"!= declared {declared_samples}")
+        )
+    if (
+        invalid is None
+        and declared_repeats is not None
+        and artifact_repeats is not None
+        and artifact_repeats != declared_repeats
+    ):
+        issues.append(
+            (f"num_repeats = {artifact_repeats}", f"!= declared {declared_repeats}")
+        )
+    total_samples = (
+        _accuracy_integer(entry["total_samples"], positive=False)
+        if "total_samples" in entry
+        else None
+    )
+    if (
+        invalid is None
+        and total_samples is not None
+        and artifact_samples is not None
+        and artifact_repeats is not None
+        and total_samples != artifact_samples * artifact_repeats
+    ):
+        issues.append(
+            (
+                f"total_samples = {total_samples}",
+                f"!= unit_samples x num_repeats ({artifact_samples} x {artifact_repeats})",
+            )
+        )
+    response = entry.get("response_counts")
+    counts: dict[str, int] = {}
+    if isinstance(response, Mapping):
+        for key in ("scored", "issued", "empty", "missing"):
+            if key not in response:
+                if key == "scored":
+                    issues.append(
+                        (
+                            "response_counts.scored",
+                            "must be a present nonnegative integer",
+                        )
+                    )
+                continue
+            count = _accuracy_integer(response[key], positive=False)
+            if count is None:
+                issues.append(
+                    (
+                        f"response_counts.{key}",
+                        "must be a present nonnegative integer",
+                    )
+                )
+            else:
+                counts[key] = count
+        if "scored" in counts:
+            scored = counts["scored"]
+            issued = counts.get("issued")
+            empty = counts.get("empty", 0)
+            missing = counts.get("missing", 0)
+            measured = _accuracy_issued(entry, canonical=canonical)
+            if issued is not None:
+                if issued != scored + empty + missing:
+                    issues.append(
+                        (
+                            "response_counts.issued",
+                            f"{issued} != scored + empty + missing "
+                            f"({scored + empty + missing})",
+                        )
+                    )
+                if measured is not None and issued != measured:
+                    issues.append(
+                        (
+                            "response_counts.issued",
+                            f"{issued} != declared artifact issued count {measured}",
+                        )
+                    )
+            if empty or missing or (measured is not None and scored != measured):
+                issues.append(
+                    (
+                        "response_counts.scored",
+                        f"is {scored}; complete scoring requires issued {measured}, "
+                        f"empty 0, and missing 0 (got empty {empty}, missing {missing})",
+                    )
+                )
+    elif "response_counts" in entry:
+        issues.append(("response_counts", "must be a mapping of sample counts"))
+    expected = _declared_issued_minimum(declared)
+    if expected is None:
+        expected = fallback_min
+    count = _accuracy_issued(entry, canonical=canonical)
+    if count is None and "scored" in counts:
+        count = counts.get("issued", counts["scored"])
+    if invalid is None and expected is not None:
+        if count is None and _declared_unit_samples(declared) is None:
+            issues.append((None, "has no usable issued accuracy sample count"))
+        elif count is not None and count < expected:
+            issues.append(
+                (
+                    None,
+                    f"has {count:.0f} issued accuracy samples < declared minimum {expected}",
+                )
+            )
+    return tuple(issues)
 
 
 def _accuracy_sample_misses(
     concurrency: int,
     entries: Sequence[_AccuracyItem],
     declared_sets: Mapping[str, Any],
+    *,
+    fallback_min: int | None = None,
 ) -> tuple[str, ...]:
-    """Identify invalid counts and per-declared-set issued minimum failures."""
+    """Identify invalid counts and declared minimum failures with stable labels."""
     misses: list[str] = []
     for name, entry, canonical in entries:
         label = name if name else "<unnamed>"
-        invalid = _invalid_accuracy_sample_field(entry, canonical=canonical)
-        if invalid is not None:
-            if finite_accuracy_number(entry[invalid]) is None:
-                misses.append(
-                    f"c{concurrency}: {label}.{invalid} is not a finite number"
-                )
-            else:
-                requirement = (
-                    "a nonnegative" if invalid == "total_samples" else "a positive"
-                )
-                misses.append(
-                    f"c{concurrency}: {label}.{invalid} is not {requirement} integer"
-                )
-        count = _accuracy_issued(entry, canonical=canonical)
-        declared_key = _declared_accuracy_key(name, declared_sets)
-        expected = _declared_issued_minimum(
-            declared_sets.get(declared_key) if declared_key is not None else None
-        )
-        if expected is not None and invalid is None:
-            if count is None:
-                misses.append(
-                    f"c{concurrency}: {label} has no usable issued "
-                    "accuracy sample count"
-                )
-            elif count < expected:
-                misses.append(
-                    f"c{concurrency}: {label} has {count:.0f} issued accuracy "
-                    f"samples < declared minimum {expected}"
-                )
+        key = _declared_accuracy_key(name, declared_sets)
+        declared = declared_sets.get(key) if key is not None else None
+        for field, problem in _accuracy_sample_issues(
+            entry,
+            canonical=canonical,
+            declared=declared,
+            fallback_min=fallback_min,
+        ):
+            target = f"{label}.{field}" if field else label
+            misses.append(f"c{concurrency}: {target} {problem}")
     return tuple(misses)
 
 
 def _accuracy_entry_is_usable(item: _AccuracyItem) -> bool:
-    """Return whether an entry has complete, finite validation evidence."""
+    """Return whether an entry has complete, consistent, finite validation evidence."""
     _, entry, canonical = item
     if "dataset_type" in entry and entry["dataset_type"] != "accuracy":
         return False
     if "complete" in entry and entry["complete"] is not True:
         return False
-    if _invalid_accuracy_sample_field(entry, canonical=canonical) is not None:
+    if _accuracy_sample_issues(entry, canonical=canonical, declared=None):
         return False
     if _accuracy_score_problem(entry, canonical=canonical) is not None:
         return False
@@ -659,26 +940,74 @@ def _accuracy_entry_is_usable(item: _AccuracyItem) -> bool:
     return bool(scores) and all(math.isfinite(score) for score in scores.values())
 
 
-def accuracy_band_carriers(pareto: Pareto) -> dict[RegionKind, tuple[Point, ...]]:
-    """Assign each mandatory band every usable validation carrier in point order.
+def _accuracy_mandatory_region(
+    point: Point,
+    pareto: Pareto,
+    fixed_concurrencies: Sequence[int],
+) -> tuple[RegionKind | None, str | None]:
+    """Return a usable point's declared mandatory role or its placement problem."""
+    if point.offline == "dedicated":
+        return None, None
+    if point.region in (None, "margin", "submitters_choice"):
+        if point.region is None:
+            return None, (
+                f"c{point.concurrency}: accuracy result has no declared mandatory region"
+            )
+        return None, (
+            f"c{point.concurrency}: accuracy result at a submitter's-choice point"
+        )
+    kind = next(
+        (
+            candidate
+            for candidate in MANDATORY_REGIONS
+            if candidate.value == point.region
+        ),
+        None,
+    )
+    if kind is None:
+        return None, (
+            f"c{point.concurrency}: accuracy result has unknown region {point.region!r}"
+        )
+    actual = pareto.regions().covers(point.concurrency)
+    if actual is not kind:
+        actual_name = actual.value if actual is not None else "no mandatory region"
+        return None, (
+            f"c{point.concurrency}: accuracy result declares {point.region}, "
+            f"but its concurrency is in {actual_name}"
+        )
+    if (
+        kind is RegionKind.ULTRA_LOW_CONCURRENCY
+        and "c_min_override" not in point.system_desc
+    ):
+        c_min = min(fixed_concurrencies)
+        if point.concurrency != c_min:
+            return None, (
+                f"c{point.concurrency}: accuracy result declares {kind.value} "
+                f"but derives C_min={c_min}"
+            )
+    return kind, None
 
-    A dedicated Offline point supplies no band role. An elected Offline point
-    retains its fixed-concurrency role. Multiple points in one band remain
-    visible so the cardinality derivation can report the ambiguity.
+
+def accuracy_band_carriers(pareto: Pareto) -> dict[RegionKind, tuple[Point, ...]]:
+    """Assign complete validation entries to their declared mandatory regions.
+
+    A dedicated Offline point supplies no mandatory-region role. An elected
+    Offline point retains its own region. Only the declared Ultra Low point
+    may override the derived-C_min requirement.
 
     Args:
         pareto (Pareto): The originating pareto.
     Returns:
         dict[RegionKind, tuple[Point, ...]]: Every mandatory region and its
-            validation carriers in submission point order.
+            eligible validation carriers in submission point order.
     """
-    regions = pareto.regions()
     carriers: dict[RegionKind, list[Point]] = {kind: [] for kind in MANDATORY_REGIONS}
+    fixed_concurrencies = [
+        point.concurrency for point in pareto.points if point.offline != "dedicated"
+    ]
     for point in _accuracy_carrying_points(pareto):
-        if point.offline == "dedicated":
-            continue
-        kind = regions.covers(point.concurrency)
-        if kind in carriers:
+        kind, _ = _accuracy_mandatory_region(point, pareto, fixed_concurrencies)
+        if kind is not None:
             carriers[kind].append(point)
     return {kind: tuple(points) for kind, points in carriers.items()}
 
@@ -700,45 +1029,29 @@ def accuracy_gate_misses(
 ) -> tuple[str, ...]:
     """Report accuracy evidence and target misses for one pareto.
 
-    Only complete entries with finite scores and positive integer weights
-    contribute to an aggregate. Invalid present evidence produces a miss.
-    Declared sets each supply every gated metric and their catalog sample
-    minimum. Every gated metric requires native scorer provenance or explicit
-    per-metric units. Fractions become percentages after their declared domain
-    is checked. Percentages retain their values after their domain is checked.
-    Raw values retain their unbounded domain. Each normalized score supplies
-    both its declared-set gate and the model's cumulative gate.
+    Declared-set aliases and native scorer paths resolve through the configured
+    dataset identity. Declared counts and units control official weighting,
+    while present artifact count aliases must agree with them. Every declared
+    bound supplies its own unit. Percent and fraction evidence and bounds are
+    normalized once to percent. Raw bounds retain their raw domain.
 
     Args:
         pareto (Pareto): The originating pareto.
         catalog (Catalog | None): The catalog used to build the pareto's tree.
         model_name (str | None): The first model name declared by its points.
     Returns:
-        tuple[str, ...]: One `c<N>`-prefixed line per miss. No declared targets
-            or datasets produce no gate misses.
+        tuple[str, ...]: One `c<N>`-prefixed line per miss. Invalid or
+            ambiguous entries cannot supply aggregate evidence.
     Raises:
-        ValueError: When a present target declaration is malformed.
+        ValueError: When the catalog's target, dataset, unit, or count
+            declaration is malformed or ambiguous.
     """
     if catalog is None or model_name is None:
         return ()
     model = catalog.models.get(model_name)
     if not isinstance(model, Mapping):
         return ()
-    bounds = _accuracy_bounds(
-        model.get("accuracy_targets"), present="accuracy_targets" in model
-    )
-    declared = model.get("accuracy_datasets")
-    declared_sets = declared if isinstance(declared, Mapping) else {}
-    dataset_bounds: dict[str, dict[str, tuple[float, float | None]]] = {}
-    for dataset, declared_dataset in declared_sets.items():
-        if not isinstance(declared_dataset, Mapping):
-            continue
-        if "targets" not in declared_dataset:
-            continue
-        dataset_bounds[dataset] = _accuracy_bounds(
-            declared_dataset["targets"],
-            context=f"accuracy_datasets.{dataset}.targets",
-        )
+    bounds, declared_sets, dataset_bounds, fallback_min = _accuracy_model_targets(model)
     if not bounds and not any(dataset_bounds.values()) and not declared_sets:
         return ()
     misses: list[str] = []
@@ -746,9 +1059,8 @@ def accuracy_gate_misses(
         entries = _accuracy_validation_entries(point)
         if not entries:
             continue
-        point_miss_start = len(misses)
-        selected_entries, missing_sets, duplicate_sets = _declared_accuracy_entries(
-            entries, declared_sets
+        selected_entries, missing_sets, duplicate_sets, ambiguous, extras = (
+            _declared_accuracy_entries(entries, declared_sets)
         )
         if missing_sets:
             misses.append(
@@ -760,15 +1072,45 @@ def accuracy_gate_misses(
                 f"c{point.concurrency}: multiple accuracy entries for declared set "
                 f"{duplicate_set}"
             )
+        for name, candidates in ambiguous:
+            misses.append(
+                f"c{point.concurrency}: accuracy entry {name!r} ambiguously matches "
+                f"declared set(s) {', '.join(candidates)}"
+            )
+        if extras:
+            misses.append(
+                f"c{point.concurrency}: undeclared accuracy entry name(s) "
+                f"{', '.join(extras)}"
+            )
+        if fallback_min is not None and len(selected_entries) != 1:
+            misses.append(
+                f"c{point.concurrency}: aggregate accuracy gate requires exactly one "
+                "entry when accuracy_datasets is empty"
+            )
+            continue
+        if missing_sets or duplicate_sets or ambiguous or extras:
+            continue
+        sample_miss_start = len(misses)
         misses.extend(
-            _accuracy_sample_misses(point.concurrency, selected_entries, declared_sets)
+            _accuracy_sample_misses(
+                point.concurrency,
+                selected_entries,
+                declared_sets,
+                fallback_min=fallback_min,
+            )
         )
         weighted: dict[str, list[tuple[float, float]]] = {}
-        unit_families: dict[str, bool] = {}
-        conflicting_unit_metrics: set[str] = set()
-        for name, entry, canonical in selected_entries:
-            label = name if name else "<unnamed>"
-            declared_key = _declared_accuracy_key(name, declared_sets)
+        for entry_name, entry, canonical in selected_entries:
+            label = entry_name if entry_name else "<unnamed>"
+            resolved_declared_set: str | None = _declared_accuracy_key(
+                entry_name, declared_sets
+            )
+            declared = (
+                declared_sets.get(resolved_declared_set)
+                if resolved_declared_set
+                else None
+            )
+            # Other sets still contribute their valid scores to aggregate bounds.
             rejected = False
             if "dataset_type" in entry and entry["dataset_type"] != "accuracy":
                 misses.append(
@@ -777,9 +1119,6 @@ def accuracy_gate_misses(
                 rejected = True
             if "complete" in entry and entry["complete"] is not True:
                 misses.append(f"c{point.concurrency}: {label}.complete is not true")
-                rejected = True
-            invalid_sample = _invalid_accuracy_sample_field(entry, canonical=canonical)
-            if invalid_sample is not None:
                 rejected = True
             score_problem = _accuracy_score_problem(entry, canonical=canonical)
             if score_problem is not None:
@@ -794,24 +1133,26 @@ def accuracy_gate_misses(
                     f"c{point.concurrency}: {label} has a non-finite accuracy score"
                 )
                 rejected = True
-            weight = _accuracy_weight(entry)
+            weight = _accuracy_weight(entry, declared, canonical=canonical)
             if weight is None:
-                expected = _declared_issued_minimum(
-                    declared_sets.get(declared_key)
-                    if declared_key is not None
-                    else None
+                misses.append(
+                    f"c{point.concurrency}: {label} has no usable accuracy sample weight"
                 )
-                issued = _accuracy_issued(entry, canonical=canonical)
-                if invalid_sample is None and (issued is not None or expected is None):
-                    misses.append(
-                        f"c{point.concurrency}: {label} has no usable accuracy "
-                        "sample weight"
-                    )
                 continue
             if rejected:
                 continue
+            native_units, native_problem = _native_accuracy_score_units(
+                point, entry_name, entry
+            )
+            explicit_units, explicit_problem = _explicit_accuracy_score_units(entry)
+            provenance_problem = native_problem or explicit_problem
+            if provenance_problem is not None:
+                misses.append(f"c{point.concurrency}: {label} {provenance_problem}")
+                continue
             own_bounds = (
-                dataset_bounds.get(declared_key, {}) if declared_key is not None else {}
+                dataset_bounds.get(resolved_declared_set, {})
+                if resolved_declared_set is not None
+                else {}
             )
             required_metrics: dict[str, str] = {}
             for metric in (*bounds, *own_bounds):
@@ -821,11 +1162,6 @@ def accuracy_gate_misses(
                 if list(scores) == ["score"] and len(required_metrics) == 1
                 else None
             )
-            native_units, native_problem = _native_accuracy_score_units(
-                point, name, entry
-            )
-            explicit_units, explicit_problem = _explicit_accuracy_score_units(entry)
-            provenance_problem = native_problem or explicit_problem
             normalized_scores: dict[str, tuple[ScoreUnit, float]] = {}
             for folded_metric, metric in required_metrics.items():
                 if scalar_metric == folded_metric:
@@ -843,7 +1179,7 @@ def accuracy_gate_misses(
                     )
                     continue
                 if not matching_names:
-                    if declared_key is not None:
+                    if resolved_declared_set is not None:
                         misses.append(
                             f"c{point.concurrency}: {label}.{metric} has no usable "
                             "accuracy score"
@@ -873,13 +1209,22 @@ def accuracy_gate_misses(
                         f"accuracy score {score} outside [{domain[0]:g}, {domain[1]:g}]"
                     )
                     continue
+                bound = bounds.get(metric) or own_bounds.get(metric)
+                if bound is not None and (unit is ScoreUnit.RAW) != (
+                    bound[2] is ScoreUnit.RAW
+                ):
+                    misses.append(
+                        f"c{point.concurrency}: {label}.{metric} {unit.value} score "
+                        f"unit conflicts with catalog {bound[2].value} bounds"
+                    )
+                    continue
                 normalized = (
                     float(Decimal(str(score)) * 100)
                     if unit is ScoreUnit.FRACTION
                     else score
                 )
                 normalized_scores[folded_metric] = (unit, normalized)
-            for metric, (lower, upper) in own_bounds.items():
+            for metric, (lower, upper, _) in own_bounds.items():
                 resolved = normalized_scores.get(metric.casefold())
                 if resolved is None:
                     continue
@@ -896,30 +1241,13 @@ def accuracy_gate_misses(
                     )
             for metric in bounds:
                 resolved = normalized_scores.get(metric.casefold())
-                if resolved is None:
-                    continue
-                unit, normalized = resolved
-                is_raw = unit is ScoreUnit.RAW
-                if metric in conflicting_unit_metrics:
-                    continue
-                previous_family = unit_families.get(metric)
-                if previous_family is not None and previous_family != is_raw:
-                    misses.append(
-                        f"c{point.concurrency}: {metric} has conflicting raw and "
-                        "proportional accuracy score units"
-                    )
-                    conflicting_unit_metrics.add(metric)
-                    weighted.pop(metric, None)
-                    continue
-                unit_families[metric] = is_raw
-                weighted.setdefault(metric, []).append((normalized, weight))
+                if resolved is not None:
+                    weighted.setdefault(metric, []).append((resolved[1], weight))
         aggregate = {
-            metric: _weighted_mean(pairs)
-            for metric, pairs in weighted.items()
-            if metric not in conflicting_unit_metrics
+            metric: _weighted_mean(pairs) for metric, pairs in weighted.items()
         }
-        point_had_misses = len(misses) > point_miss_start
-        for metric, (lower, upper) in bounds.items():
+        point_had_misses = len(misses) > sample_miss_start
+        for metric, (lower, upper, _) in bounds.items():
             aggregate_score = aggregate.get(metric)
             if aggregate_score is None:
                 if selected_entries and not point_had_misses:
@@ -965,28 +1293,22 @@ def offline_points_missing_accuracy(pareto: Pareto) -> tuple[int, ...]:
 
 
 def excess_accuracy_results(pareto: Pareto) -> tuple[str, ...]:
-    """Report validation results outside their permitted mandatory-point roles.
-
-    Args:
-        pareto (Pareto): The originating pareto.
-    Returns:
-        tuple[str, ...]: One line per submitter's-choice, margin, or duplicate
-            mandatory-region result.
-    """
-    regions = pareto.regions()
+    """Report inaccurate declarations, choice results, and duplicate region carriers."""
     by_region = accuracy_band_carriers(pareto)
+    fixed_concurrencies = [
+        point.concurrency for point in pareto.points if point.offline != "dedicated"
+    ]
     excessive: list[str] = []
     for point in _accuracy_carrying_points(pareto):
-        if point.offline == "dedicated":
-            continue
-        kind = regions.covers(point.concurrency)
-        if kind not in by_region:
-            excessive.append(
-                f"c{point.concurrency}: accuracy result at a submitter's-choice point"
-            )
+        _, problem = _accuracy_mandatory_region(point, pareto, fixed_concurrencies)
+        if problem is not None:
+            excessive.append(problem)
     for kind, points in by_region.items():
         if len(points) > 1:
-            concurrencies = ", ".join(f"c{point.concurrency}" for point in points)
+            concurrencies = ", ".join(
+                f"c{point.concurrency}"
+                for point in sorted(points, key=lambda item: item.concurrency)
+            )
             excessive.append(
                 f"{kind.value}: {len(points)} accuracy results (expected 1; "
                 f"carried by {concurrencies})"

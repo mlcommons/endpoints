@@ -181,7 +181,12 @@ def _point_yaml(
 
 
 def _config_yaml(
-    path: Path, *, model_name: str, concurrency: int, offline: bool
+    path: Path,
+    *,
+    model_name: str,
+    concurrency: int,
+    offline: bool,
+    datasets: list[dict[str, Any]] | None = None,
 ) -> None:
     """Write `config.yaml` through the client's own serializer."""
     load_pattern: dict[str, Any] = (
@@ -189,6 +194,8 @@ def _config_yaml(
         if offline
         else {"type": "concurrency", "target_concurrency": concurrency}
     )
+    if datasets is None:
+        datasets = [{"name": "perf", "type": "performance", "path": "dataset.jsonl"}]
     BenchmarkConfig(
         type=BenchmarkTestType.OFFLINE if offline else BenchmarkTestType.ONLINE,
         model_params={
@@ -200,7 +207,7 @@ def _config_yaml(
             "endpoints": ["http://localhost:8000"],
             "api_type": "openai",
         },
-        datasets=[{"name": "perf", "type": "performance", "path": "dataset.jsonl"}],
+        datasets=datasets,
         settings={
             "runtime": dict(_RUNTIME_SEEDS),
             "load_pattern": load_pattern,
@@ -536,6 +543,18 @@ def _to_t2v(root: Path, *, score: float) -> None:
             model_name=T2V_MODEL,
             concurrency=point["concurrency"],
             offline=point.get("offline") is not None,
+            datasets=[
+                {"name": "perf", "type": "performance", "path": "dataset.jsonl"},
+                {
+                    "name": "wan22_vbench",
+                    "type": "accuracy",
+                    "path": "dataset.jsonl",
+                    "accuracy_config": {
+                        "eval_method": "vbench",
+                        "num_repeats": 1,
+                    },
+                },
+            ],
         )
         accuracy = run_dir / "accuracy_results.json"
         if accuracy.exists():
@@ -545,6 +564,7 @@ def _to_t2v(root: Path, *, score: float) -> None:
                     "dataset_name": "wan22_vbench",
                     "score": score,
                     "unit_samples": T2V_PROMPTS,
+                    "num_repeats": 1,
                     "total_samples": T2V_PROMPTS,
                     "response_counts": {"scored": T2V_PROMPTS},
                 }

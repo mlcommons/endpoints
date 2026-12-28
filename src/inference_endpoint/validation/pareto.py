@@ -16,7 +16,7 @@
 """The per-pareto derivation unit and its lazy derived fields.
 
 Endpoints Rules source (pinned):
-https://github.com/mlcommons/endpoints_policies/blob/4ba8224dc746/endpoints_rules.md
+https://github.com/mlcommons/endpoints_policies/blob/aab7b22af6b969d279506dddf334288fbf8d94c9/endpoints_rules.md
 
 `Pareto` (or `curve`) is the contents of `results/<system>/<model>/`.
 Every policy derivation is computed per Pareto:
@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from inference_endpoint.validation.accuracy import _accuracy_carrying_points
 from inference_endpoint.validation.accuracy import (
     accuracy_band_carriers as _accuracy_band_carriers,
 )
@@ -65,7 +66,6 @@ from inference_endpoint.validation.seed_checks import (
 from inference_endpoint.validation.seed_checks import (
     unknown_seed_sets as _unknown_seed_sets,
 )
-from inference_endpoint.validation.sentinels import MISSING
 from inference_endpoint.validation.tree import Node
 
 if TYPE_CHECKING:
@@ -199,10 +199,16 @@ class Pareto:
         )
 
     def regions(self) -> Regions:
-        """This pareto's §5.5 regions (`c_min_override`-aware, one source per pareto)."""
-        return Regions.for_pareto(
-            self.system_desc, [point.concurrency for point in self.points]
-        )
+        """This pareto's §5.5 regions from fixed-concurrency points only."""
+        concurrencies = [
+            point.concurrency for point in self.points if point.offline != "dedicated"
+        ]
+        if (
+            "c_min_override" in self.system_desc
+            and self.system_desc["c_min_override"] not in concurrencies
+        ):
+            raise ValueError("c_min_override must name a fixed-concurrency point")
+        return Regions.for_pareto(self.system_desc, concurrencies)
 
     def point_cap(self) -> bool:
         """Whether Endpoints Policy §5.6's point cap holds (<= 32 points per pareto).
@@ -383,8 +389,20 @@ class Pareto:
         for point in self.points:
             if point.offline == "dedicated":
                 continue
-            kind = regions.covers(point.concurrency)
-            if kind is not None:
+            computed = regions.covers(point.concurrency)
+            if point.region is None:
+                # Older files without a declaration retain positional coverage.
+                kind = computed
+            else:
+                kind = next(
+                    (
+                        candidate
+                        for candidate in MANDATORY_REGIONS
+                        if candidate.value == point.region
+                    ),
+                    None,
+                )
+            if kind is not None and kind is computed:
                 covered.add(kind)
         return tuple(kind.value for kind in MANDATORY_REGIONS if kind not in covered)
 
@@ -397,27 +415,17 @@ class Pareto:
         return tuple(self._offline_partition()[0])
 
     def accuracy_run_count(self) -> int:
-        """How many points carry an `accuracy_results.json` (§9.1's run count).
+        """Count points carrying usable validation accuracy evidence.
 
-        For a non-agentic pareto a carrying point IS the §4.3 validation run
-        (`point_accuracy_present` keys on the same presence), so this count is
-        the measured side of §9.1's Accuracy-run-count row. An agentic
-        `accuracy_results.json` may hold inline scores only - the file cannot
-        tell inline from validation - which is why the row gates on
-        `agentic()` false rather than counting here.
+        Inline-only, incomplete, non-finite, or inconsistent scoring documents
+        do not supply a validation result. Result placement is enforced by
+        band coverage and excess-result checks separately.
 
         Returns:
-            int: The points whose run directory carries a parsable
-                `accuracy_results.json`.
+            int: The points with at least one complete, finite, consistently
+                counted accuracy validation entry.
         """
-        count = 0
-        for point in self.points:
-            if point.node is None:
-                continue
-            value, error = point.node.read("accuracy_results.json")
-            if value is not MISSING and error is None:
-                count += 1
-        return count
+        return len(_accuracy_carrying_points(self))
 
     def point_count_min(self) -> int:
         """Endpoints Policy §5.3's minimum point count this pareto needs.
@@ -441,18 +449,19 @@ class Pareto:
         return base + (0 if any(p.offline == "elected" for p in self.points) else 1)
 
     def accuracy_run_count_requirement(self) -> int:
-        """Endpoints Policy §4.3's accuracy result count `N` this pareto needs.
+        """Return the distinct validation documents required for the mandatory roles.
 
-        "One per mandatory point": one per mandatory concurrency region (4)
-        plus the Offline point for non-agentic benchmarks, hence `5`. Agentic
-        paretos declare none (`4`); as with `point_count_min`, the shape keys
-        on `agentic()`.
+        Agentic and elected-Offline paretos need one per mandatory concurrency
+        region (`4`). The elected C_max document supplies both its region and
+        Offline. A dedicated Offline document adds a fifth result.
 
         Returns:
-            int: `MANDATORY_REGION_COUNT` plus one for a non-agentic pareto
-                (`5`); `MANDATORY_REGION_COUNT` alone for agentic paretos (`4`).
+            int: Four without a dedicated Offline result, else five.
         """
-        return MANDATORY_REGION_COUNT + (0 if self.agentic() else 1)
+        needs_offline = not self.agentic() and not any(
+            point.offline == "elected" for point in self.points
+        )
+        return MANDATORY_REGION_COUNT + int(needs_offline)
 
     def accuracy_band_carriers(self) -> dict[RegionKind, tuple[Point, ...]]:
         """Usable validation carriers by mandatory region."""
@@ -583,7 +592,6 @@ _DERIVATION_METHODS: dict[str, Callable[[Pareto], Any]] = {
     "point_count_min": Pareto.point_count_min,
     "accuracy_run_count": Pareto.accuracy_run_count,
     "accuracy_run_count_requirement": Pareto.accuracy_run_count_requirement,
-    "accuracy_band_carriers": Pareto.accuracy_band_carriers,
     "accuracy_uncovered_regions": Pareto.accuracy_uncovered_regions,
     "accuracy_gate_misses": Pareto.accuracy_gate_misses,
     "offline_points_missing_accuracy": Pareto.offline_points_missing_accuracy,

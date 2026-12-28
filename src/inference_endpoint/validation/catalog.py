@@ -176,8 +176,8 @@ class Catalog:
     def accuracy_gates(self, name: Any) -> dict[str, float]:
         """Each accuracy set's gate for model `name`: `factor x lower` of its `targets`.
 
-        Only one `{ lower, factor }` target per set forms a scalar catalog gate.
-        Metric-specific and banded bounds belong to the accuracy derivation.
+        One single-metric `{lower, factor}` bound per set forms a scalar catalog
+        gate. Other bounded or banded targets belong to the accuracy derivation.
         Means over several sets and agentic targets are left to their own rows.
 
         Args:
@@ -216,10 +216,9 @@ class Catalog:
         return {
             set_name: spec["unit_samples"] * spec["num_repeats"]
             for set_name, spec in sets.items()
-            if isinstance(spec, Mapping)
-            and isinstance(spec.get("targets"), Mapping)
-            and _is_count(spec.get("unit_samples"))
-            and _is_count(spec.get("num_repeats"))
+            if _scalar_accuracy_gate(spec) is not None
+            and _is_count(spec["unit_samples"])
+            and _is_count(spec["num_repeats"])
         }
 
     def scopes(self) -> dict[str, dict[str, Any]]:
@@ -232,10 +231,12 @@ def _is_count(value: Any) -> bool:
 
 
 def _scalar_accuracy_gate(spec: Any) -> float | None:
-    """Return a set's single `{lower, factor}` gate, or None for other shapes."""
+    """Return a set's gate when one metric has a `{lower, factor}` target."""
     if not isinstance(spec, Mapping):
         return None
     targets = spec.get("targets")
+    if isinstance(targets, list) and len(targets) == 1:
+        (targets,) = targets
     if not isinstance(targets, Mapping) or len(targets) != 1:
         return None
     (target,) = targets.values()
@@ -262,8 +263,8 @@ def _check_set_targets(model: str, entry: Any) -> None:
 
 
 def _lower_gate(target: Any) -> float | None:
-    """`factor x lower` of a `{ lower, factor }` target, or None for any other form."""
-    if not isinstance(target, Mapping) or set(target) != {"lower", "factor"}:
+    """`factor x lower` of one bound, allowing its optional `unit` metadata."""
+    if not isinstance(target, Mapping) or set(target) - {"unit"} != {"lower", "factor"}:
         return None
     lower, factor = target["lower"], target["factor"]
     numbers = (lower, factor)

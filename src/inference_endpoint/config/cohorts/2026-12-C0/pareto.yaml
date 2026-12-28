@@ -100,15 +100,15 @@ pareto_seed_runtime_match:
       value: 0
 
 pareto_accuracy_run_count:
-  description: A non-agentic pareto carries exactly N accuracy validation results.
+  description: A non-agentic pareto carries at least one accuracy result per mandatory region.
   rule: "Endpoints Policy §4.3, Accuracy Metric; §9.1, Accuracy run count."
-  fix: Ship exactly one accuracy result at each mandatory point and none at submitter's-choice points.
+  fix: Ship an accuracy result for each mandatory concurrency region.
   severity: fail
   when:
     - { left: derived.agentic, op: eq, right: false }
   assert:
     - {
         left: derived.accuracy_run_count,
-        op: eq,
+        op: ge,
         right: derived.accuracy_run_count_requirement,
       }

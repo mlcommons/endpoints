@@ -433,6 +433,7 @@ src/inference_endpoint/
 │       └── README.md           # TEST04 output-caching audit usage (WAN 2.2 example)
 ├── core/
 │   ├── types.py               # APIType, TokenCountSource + basis_key/usage helpers, Query, QueryResult, StreamChunk, QueryStatus (msgspec Structs)
+│   ├── score_units.py         # ScoreUnit + SCORER_SCORE_UNITS: dependency-free native score representations
 │   └── record.py              # EventRecord — transport record used by event logger and ZMQ transport; leading_event_topic (lead-byte event classifier of full-run OSL, the scorer and the steady-state replays; other layouts are decoded whole)
 ├── load_generator/
 │   ├── session.py             # BenchmarkSession, PhaseIssuer, PhaseConfig, PhaseResult, SessionResult
