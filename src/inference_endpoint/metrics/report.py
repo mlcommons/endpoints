@@ -328,6 +328,10 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
     # result_summary.json is self-describing about which view it holds.
     # TODO(vir): deprecate once endpoints has a formal tail-cutting mechanism.
     legacy_loadgen_window_duration_ns: int | None = None
+    # First issued tracked request -> last issued one, whether or not it
+    # completed: the run duration Endpoints Policy §6.2 sets for video points.
+    # None when no tracked request was issued.
+    issue_span_ns: int | None = None
 
     # Derived throughput, computed once in from_snapshot so the serialized
     # report (result_summary.json) is self-complete. qps is None without a
@@ -523,6 +527,8 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
         version_info = get_version_info()
         raw_duration_ns = _counter("tracked_duration_ns")
         duration_ns = raw_duration_ns if raw_duration_ns > 0 else None
+        raw_issue_span_ns = _counter("issue_span_ns")
+        issue_span_ns = raw_issue_span_ns if raw_issue_span_ns > 0 else None
         n_issued = _counter("tracked_samples_issued")
         n_failed = _counter("tracked_samples_failed")
         n_completed = _counter("tracked_samples_completed")
@@ -665,6 +671,7 @@ class Report(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-ar
             input_sequence_lengths=isl,
             output_sequence_lengths=osl,
             legacy_loadgen_window_duration_ns=legacy_loadgen_window_duration_ns,
+            issue_span_ns=issue_span_ns,
             qps=qps,
             tps=tps,
             e2e_avg_interactivity=e2e_avg_interactivity,

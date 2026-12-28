@@ -36,7 +36,8 @@ from typing import Any
 
 from inference_endpoint.validation.check import Check, Cohort, Severity
 from inference_endpoint.validation.compare import Ref, Verdict
-from inference_endpoint.validation.submission import Point, Submission
+from inference_endpoint.validation.point import Point
+from inference_endpoint.validation.submission import Submission
 from inference_endpoint.validation.tree import Node, RuleScopes
 
 

@@ -58,6 +58,16 @@ class RegionKind(str, Enum):  # noqa: UP042 - repository wire-enum convention
     MARGIN = "margin"
 
 
+# §5.4's four mandatory regions (Ultra Low through High); `margin` is the
+# 10%-extension band, not a coverage requirement.
+MANDATORY_REGIONS: tuple[RegionKind, ...] = (
+    RegionKind.ULTRA_LOW_CONCURRENCY,
+    RegionKind.LOW_CONCURRENCY,
+    RegionKind.MED_CONCURRENCY,
+    RegionKind.HIGH_CONCURRENCY,
+)
+
+
 @dataclass(frozen=True)
 class Regions:
     """The five regions of Rules §5.5 over one pareto's `(C_min, C_max)` bounds.

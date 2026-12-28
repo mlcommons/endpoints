@@ -138,10 +138,11 @@ dev = [
     # every resolution fork. Because bfcl conflicts with this extra (see
     # [tool.uv].conflicts), these floors force uv to fork filelock/virtualenv:
     # patched here, pinned only inside the bfcl fork. Closes CVE-2025-68146 /
-    # CVE-2026-22701 / CVE-2026-112907 / CVE-2026-112913 / CVE-2026-112940
+    # CVE-2026-22701 / CVE-2026-112907 / CVE-2026-112913 / CVE-2026-112940 /
+    # the 30 advisories CVE-2026-144333 through CVE-2026-144405 (fixed in 4.3.0)
     # (filelock) and CVE-2026-22702 / CVE-2026-113713 / CVE-2026-115586
     # (virtualenv).
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "virtualenv==21.14.13",
     # pip is pulled in transitively (pip-audit -> pip-api -> pip); force past
     # PYSEC-2026-3721 (fixed in 26.2), which otherwise fails `uv run pip-audit`.
@@ -206,10 +207,10 @@ bfcl = [
 inference-endpoint = "inference_endpoint.main:run"
 
 [project.urls]
-Homepage = "https://github.com/mlperf/inference-endpoint"
-Documentation = "https://github.com/mlperf/inference-endpoint#readme"
-Repository = "https://github.com/mlperf/inference-endpoint.git"
-Issues = "https://github.com/mlperf/inference-endpoint/issues"
+Homepage = "https://github.com/mlcommons/endpoints"
+Documentation = "https://github.com/mlcommons/endpoints#readme"
+Repository = "https://github.com/mlcommons/endpoints.git"
+Issues = "https://github.com/mlcommons/endpoints/issues"
 
 [tool.ruff]
 target-version = "py312"

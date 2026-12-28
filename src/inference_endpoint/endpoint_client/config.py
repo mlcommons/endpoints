@@ -182,10 +182,7 @@ class HTTPClientConfig(WithUpdatesMixin, BaseModel):
     # stream_options: they fail every streaming request while it is on.
     stream_include_usage: Annotated[
         bool,
-        cyclopts.Parameter(
-            alias="--stream-include-usage",
-            help="Ask streaming OpenAI requests for server token usage",
-        ),
+        cyclopts.Parameter(alias="--stream-include-usage"),
     ] = Field(
         True,
         description=(

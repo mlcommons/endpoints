@@ -1046,6 +1046,18 @@ class TestLoadgenQpsMetrics:
         total = report.output_sequence_lengths["total"]
         assert report.tps == pytest.approx(total / 10.0)
 
+    @pytest.mark.parametrize(
+        ("span_ns", "expected"), [(7_000_000_000, 7_000_000_000), (0, None)]
+    )
+    def test_issue_span_is_reported(self, span_ns, expected):
+        """issue_span_ns (first to last tracked issue) rides the report; zero,
+        as in archived runs without the counter, reports None."""
+        registry = _make_registry(n_samples=50)
+        registry.set_counter(MetricCounterKey.ISSUE_SPAN_NS.value, span_ns)
+        report = _build_report(registry)
+        assert report.issue_span_ns == expected
+        assert json.loads(report.to_json())["issue_span_ns"] == expected
+
     def test_falls_back_to_native_when_window_unavailable(self):
         """loadgen with absent/zero window → native fallback (not None), so the
         default never silently drops the headline.

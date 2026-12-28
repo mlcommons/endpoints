@@ -27,11 +27,12 @@
 # reads instead: `agentic_combined` for the inline score, `swe_bench` for the
 # mean-of-N, and the full-run summary field for the OSL band.
 #
-# A tied set may also carry its own `targets`, in the same
-# `metric: { lower | band, factor }` form as the model-level `accuracy_targets`,
-# for models whose reference publishes a per-set threshold beside the cumulative
-# one. `accuracy_targets` stays the cumulative gate (a sample-weighted mean over
-# the model's sets); a set's `targets` gate that set's own score, so a model can
+# A tied set may also carry its own `targets`: exactly one
+# `metric: { lower, factor }` target (any other form is refused when the catalog
+# loads), for models whose reference publishes a per-set threshold beside the
+# cumulative one. `accuracy_targets` stays the cumulative gate (a sample-weighted
+# mean over the model's sets); a set's `targets` gate that set's own score, met
+# only on a pass that scored `unit_samples x num_repeats` samples, so a model can
 # carry both:
 #
 #     accuracy_datasets:
@@ -125,3 +126,28 @@ deepseek-v4_1-flash:
     inline: { dataset: agentic_combined, lower: 52.36 }
     swebench: { dataset: swe_bench, mean_of_n: 4, lower: 96.4 }
     osl: { field: output_sequence_lengths_full_run, band: [793, 970] }
+
+# Text-to-video: the unit of output is a frame (`frames_per_sample` per
+# generated clip), not a token. A model carrying `frames_per_sample` is a video
+# benchmark: the checker reports its throughput as `system_fps` (successful
+# clips x frames over the run) in place of `system_tps`, skips the token checks and checks end-to-end latency
+# instead. Its accuracy gate lives on the set (`targets`), the one copy the
+# generic `point_accuracy_gate` row derives `factor x lower` from. The
+# reference fixes the initial latent; `fixed_latent_sha256` is its checksum,
+# which each point declares.
+wan-2.2-t2v-a14b:
+  name: wan-2.2-t2v-a14b
+  family: wan
+  reference_id: Wan-AI/Wan2.2-T2V-A14B-Diffusers
+  reference_source: none
+  accuracy_targets: {}
+  min_queries: 248
+  agentic: false
+  frames_per_sample: 81
+  fixed_latent_sha256: 55b16771aff295da3978aef8075bfbe2d5d8b2d5eeaa36bd65cb73dc54e33e6f
+  accuracy_datasets:
+    wan22_vbench:
+      unit_samples: 248
+      num_repeats: 1
+      targets:
+        vbench_score: { lower: 70.48, factor: 0.99 }

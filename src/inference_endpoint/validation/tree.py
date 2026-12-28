@@ -37,18 +37,19 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import yaml
 
+from inference_endpoint.config.strict_yaml import StrictLoader
 from inference_endpoint.validation.regions import RegionKind, Regions
 from inference_endpoint.validation.sentinels import MISSING
 
-if TYPE_CHECKING:  # circular-avoidance: `StrictLoader` lives here, `catalog` borrows it
+if TYPE_CHECKING:  # circular-avoidance
     from inference_endpoint.validation.catalog import Catalog
 
 _MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 _POINT_DIR_PATTERN = re.compile(r"r(\d+)")
 
-# The whole tree's artifact bytes: the per-file cap times a generous fan-out
-# (32 points x 7 artifacts), so one upload cannot multiply the per-file cap by
-# its node count.
+# Each `<system, model>` tuple's artifact bytes: the per-file cap times a
+# generous fan-out (32 points x 7 artifacts). One upload's pool siblings spend
+# independent pots, so one tuple cannot exhaust the other tuples' read budget.
 _MAX_TREE_BYTES = 8 * _MAX_ARTIFACT_BYTES
 
 
@@ -84,6 +85,17 @@ FILE_TO_KEY_MAP = {
 _CLIENT_TPS_KEY: Final = "tps"
 _POLICY_TPS_KEY: Final = "system_tps"
 _FULL_RUN_TPS_KEY: Final = "full_run_system_tps"
+# A video benchmark's aggregate throughput, in frames per second: `system_fps`
+# is the official reading, `full_run_system_fps` the whole-run value (the same
+# number: no steady window applies without token streams).
+_POLICY_FPS_KEY: Final = "system_fps"
+_FULL_RUN_FPS_KEY: Final = "full_run_system_fps"
+_THROUGHPUT_KEYS: Final = (
+    _POLICY_TPS_KEY,
+    _FULL_RUN_TPS_KEY,
+    _POLICY_FPS_KEY,
+    _FULL_RUN_FPS_KEY,
+)
 
 
 def _steady_tps(value: Mapping[str, Any]) -> Any:
@@ -108,14 +120,21 @@ def _with_system_tps(value: Any) -> Any:
     one carrying the client's `tps` gains `system_tps` (the §4.4 official
     reading: the steady window's TPS where `steady_state.window` holds, the
     whole-run value otherwise) and `full_run_system_tps` (the whole-run value,
-    always), and a non-mapping is left for its own refusal to name.
+    always), and a non-mapping is left for its own refusal to name. Every
+    summary also gains `n_samples_succeeded` (`_with_succeeded`).
+
+    A video benchmark is not read here: it is measured in frames
+    (`_with_system_fps`).
 
     Args:
         value (Any): One `result_summary.json` document, as parsed.
     Returns:
         Any: The document, or a copy carrying the policy names.
     """
-    if not isinstance(value, Mapping) or _CLIENT_TPS_KEY not in value:
+    if not isinstance(value, Mapping):
+        return value
+    value = _with_succeeded(value)
+    if _CLIENT_TPS_KEY not in value:
         return value
     whole = value[_CLIENT_TPS_KEY]
     aliases: dict[str, Any] = {}
@@ -129,41 +148,207 @@ def _with_system_tps(value: Any) -> Any:
     return {**value, **aliases} if aliases else value
 
 
-class StrictLoader(yaml.SafeLoader):
-    """SafeLoader for untrusted submission artifacts.
+_SUCCEEDED_KEY: Final = "n_samples_succeeded"
 
-    A key given twice, a `<<` merge key or any alias is a parse error: the
-    consumers of these documents (compare rows, message formatting) read a
-    value once per mention, so an alias fan-out costs 2**d re-walks of the
-    shared subtree, and a silent last-wins key hides data from the review.
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _with_succeeded(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """`value` with `n_samples_succeeded = n_samples_completed - n_samples_failed`.
+
+    The client counts a failed sample as completed (`metrics/report.py`), so
+    the successes are the difference. Always the checker's own value: an
+    uploaded `n_samples_succeeded` is replaced, and dropped when either count
+    is missing.
     """
+    completed = _decoded(value.get("n_samples_completed"), "int")
+    failed = _decoded(value.get("n_samples_failed"), "int")
+    rest = {k: v for k, v in value.items() if k != _SUCCEEDED_KEY}
+    if isinstance(completed, int) and isinstance(failed, int):
+        if not isinstance(completed, bool) and not isinstance(failed, bool):
+            return {**rest, _SUCCEEDED_KEY: completed - failed}
+    return rest
 
-    def compose_node(self, parent: Any, index: int) -> Any:
-        if self.check_event(yaml.events.AliasEvent):
-            event = self.get_event()
-            raise yaml.constructor.ConstructorError(
-                None, None, "aliases are not allowed", event.start_mark
-            )
-        return super().compose_node(parent, index)
 
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> Any:
-        seen: set[Any] = set()
-        for key_node, _ in node.value:
-            if key_node.tag == "tag:yaml.org,2002:merge":
-                raise yaml.constructor.ConstructorError(
-                    None, None, "merge keys are not allowed", key_node.start_mark
-                )
-            key = self.construct_object(key_node, deep=deep)
-            try:
-                duplicate = key in seen
-            except TypeError:
-                continue  # an unhashable key: the base constructor rejects it
-            if duplicate:
-                raise yaml.constructor.ConstructorError(
-                    None, None, f"duplicate key {key!r}", key_node.start_mark
-                )
-            seen.add(key)
-        return super().construct_mapping(node, deep=deep)
+def _decoded(value: Any, type_name: str) -> Any:
+    """`value` read the way a declared fact is (`refs.decode_number`).
+
+    A numeric string decodes to its number, so the counts and `qps` the
+    checker derives from read as their declared leaves do.
+    """
+    # refs imports this module (StrictLoader), so its decoder is imported here.
+    from inference_endpoint.validation.refs import decode_number
+
+    return decode_number(value, type_name)
+
+
+def _with_system_fps(value: Any, frames_per_sample: float) -> Any:
+    """A video run's summary with its frame rate as `system_fps`.
+
+    A video benchmark answers with a file, not tokens: its unit of output is a
+    frame (the catalog's `frames_per_sample`). The throughput is the successful
+    clips' frames over the run window,
+    `qps x (n_samples_succeeded / n_samples_completed) x frames_per_sample`
+    (`qps` counts failed samples too, so it is scaled to the successes). No
+    steady window applies (it needs token streams), so the whole-run value is
+    the official reading. The checker's value always replaces an uploaded one,
+    and an uploaded `system_tps` is dropped: a video run has no token rate. A
+    summary without the counts gets no `system_fps`, so the missing value is
+    refused at load (`Point.from_node`). A non-mapping is left for its own
+    refusal to name.
+    """
+    if not isinstance(value, Mapping):
+        return value
+    value = _with_succeeded(value)
+    rest = {k: v for k, v in value.items() if k not in _THROUGHPUT_KEYS}
+    qps = _decoded(value.get("qps"), "float")
+    completed = _decoded(value.get("n_samples_completed"), "int")
+    succeeded = value.get(_SUCCEEDED_KEY)
+    if not isinstance(qps, int | float) or isinstance(qps, bool):
+        return rest
+    if not isinstance(succeeded, int) or not isinstance(completed, int):
+        return rest
+    if completed <= 0:
+        return rest
+    rate = qps * succeeded / completed * frames_per_sample
+    return {**rest, _POLICY_FPS_KEY: rate, _FULL_RUN_FPS_KEY: rate}
+
+
+_SCORE_BY_DATASET_KEY: Final = "score_by_dataset"
+_GATES_KEY: Final = "gates"
+_GATES_UNMET_KEY: Final = "gates_unmet"
+_GATES_CHECKED_KEY: Final = "gates_checked"
+# Keys the checker writes into the accuracy view; an upload never sets them.
+_ACCURACY_VIEW_KEYS: Final = (
+    _SCORE_BY_DATASET_KEY,
+    _GATES_KEY,
+    _GATES_UNMET_KEY,
+    _GATES_CHECKED_KEY,
+)
+
+
+def _complete_samples(entry: Mapping[str, Any]) -> int | None:
+    """The samples a set's score covers when its pass is whole, else None.
+
+    A pass is whole when the scorer reports it `complete` and every issued
+    sample was scored (`response_counts.scored == total_samples`): a score
+    averages only the scored samples, so a failed or empty one would
+    otherwise leave the score untouched.
+    """
+    counts = entry.get("response_counts")
+    scored = counts.get("scored") if isinstance(counts, Mapping) else None
+    total = entry.get("total_samples")
+    if entry.get("complete") is False or not isinstance(scored, int):
+        return None
+    if isinstance(scored, bool) or scored != total:
+        return None
+    return scored
+
+
+def _with_score_by_dataset(
+    value: Any,
+    gates: Mapping[str, float] | None = None,
+    samples: Mapping[str, int] | None = None,
+) -> Any:
+    """`value` with each accuracy set's score and gate under the set's name.
+
+    The row dialect cannot look into a list by a member's name, so the checker
+    builds the per-set view itself:
+
+    - `score_by_dataset.<set>`: the set's score from `accuracy_scores`. A set
+      named twice is left out (no order of entries decides a gate).
+    - `gates.<set>`: `{gate, score, samples, required_samples, met}` for each
+      set the catalog gates (`Catalog.accuracy_gates`), with `gates_unmet`
+      (the sets below their gate, without a score, or whose pass did not score
+      the catalog's sample count, `Catalog.accuracy_samples`) and
+      `gates_checked` (how many were gated).
+
+    These keys are always the checker's own: an upload that carries any of
+    them reads as unscored, so no gate can pass on an uploaded value.
+
+    Args:
+        value (Any): One `accuracy_results.json` document, as parsed.
+        gates (Mapping[str, float] | None): Set name to its gate, from the
+            catalog. (Default: None)
+        samples (Mapping[str, int] | None): Set name to the scored-sample count
+            its gate needs, from the catalog. (Default: None)
+    Returns:
+        Any: The document, or a copy carrying the checker's view.
+    """
+    if not isinstance(value, Mapping):
+        return value
+    forged = any(key in value for key in _ACCURACY_VIEW_KEYS)
+    rest = {k: v for k, v in value.items() if k not in _ACCURACY_VIEW_KEYS}
+    entries = value.get("accuracy_scores")
+    scores: dict[str, float] = {}
+    whole: dict[str, int | None] = {}
+    if isinstance(entries, list) and not forged:
+        named = [
+            entry
+            for entry in entries
+            if isinstance(entry, Mapping) and isinstance(entry.get("dataset_name"), str)
+        ]
+        counts: dict[str, int] = {}
+        for entry in named:
+            counts[entry["dataset_name"]] = counts.get(entry["dataset_name"], 0) + 1
+        unique = [entry for entry in named if counts[entry["dataset_name"]] == 1]
+        scores = {
+            entry["dataset_name"]: entry["score"]
+            for entry in unique
+            if _is_number(entry.get("score"))
+        }
+        whole = {entry["dataset_name"]: _complete_samples(entry) for entry in unique}
+    view: dict[str, Any] = dict(rest)
+    if scores:
+        view[_SCORE_BY_DATASET_KEY] = scores
+    if gates:
+        required = samples or {}
+        results = {
+            name: {
+                "gate": gate,
+                "score": scores.get(name),
+                "samples": whole.get(name),
+                "required_samples": required.get(name),
+                "met": name in scores
+                and scores[name] >= gate
+                and whole.get(name) is not None
+                and whole.get(name) == required.get(name),
+            }
+            for name, gate in gates.items()
+        }
+        view[_GATES_KEY] = results
+        view[_GATES_UNMET_KEY] = sorted(n for n, r in results.items() if not r["met"])
+        view[_GATES_CHECKED_KEY] = len(results)
+    return view
+
+
+_REQUIRED_LATENT_KEY: Final = "required_fixed_latent_sha256"
+
+
+_DECLARED_LATENT_KEY: Final = "fixed_latent_sha256"
+
+
+def _with_required_latent(value: Any, sha256: str | None) -> Any:
+    """`point.yaml` with the catalog's fixed-latent checksum beside the declared one.
+
+    A model whose reference fixes the initial latent (the T2V rules'
+    `fixed_latent.pt`) carries its sha256 in the catalog; a row compares the
+    point's declared `fixed_latent_sha256` against it. Always the checker's
+    value: an uploaded `required_fixed_latent_sha256` is replaced or dropped.
+    The declared checksum is read as hex digits, whatever their case or
+    surrounding whitespace (hashing tools differ in both).
+    """
+    if not isinstance(value, Mapping):
+        return value
+    rest = {k: v for k, v in value.items() if k != _REQUIRED_LATENT_KEY}
+    if sha256 is None:
+        return rest if len(rest) != len(value) else value
+    declared = rest.get(_DECLARED_LATENT_KEY)
+    if isinstance(declared, str):
+        rest[_DECLARED_LATENT_KEY] = declared.strip().lower()
+    return {**rest, _REQUIRED_LATENT_KEY: sha256.lower()}
 
 
 @dataclass(eq=False)
@@ -232,15 +417,19 @@ class Node:
         return node
 
     def _artifact_budget(self) -> _ArtifactBudget:
-        """The submission-wide artifact budget, created once on the root node."""
-        root = self.root()
-        budget = getattr(root, "_tree_budget", None)
+        """The current submission tuple's budget, created on its scope owner."""
+        owner = self
+        while (
+            owner.kind not in (RuleScopes.SYSTEM, RuleScopes.PARETO)
+            and owner.parent is not None
+        ):
+            owner = owner.parent
+        budget = getattr(owner, "_tree_budget", None)
         if budget is None:
             budget = _ArtifactBudget(_MAX_TREE_BYTES)
-            # Internal wiring, not a dataclass field: the root holds the pot
-            # every node's reads spend from (`object.__setattr__` keeps the
-            # type checker out of the undeclared attribute).
-            object.__setattr__(root, "_tree_budget", budget)
+            # Internal wiring, not a dataclass field: each pareto holds the pot
+            # its points spend from. System and root artifacts use their own pot.
+            object.__setattr__(owner, "_tree_budget", budget)
         return budget
 
     def read(self, name: str) -> tuple[Any, str | None]:
@@ -251,7 +440,9 @@ class Node:
         carrying it surfaces `system_tps` (§4.4's official reading: the steady
         window's TPS where one holds, the whole-run value otherwise) and
         `full_run_system_tps` (the whole-run value) beside it
-        (`_with_system_tps`); the parsed document itself stays as written.
+        (`_with_system_tps`). A video model's summary is read in frames
+        instead, as `system_fps` (`_with_system_fps`). The parsed document
+        itself stays as written.
 
         Args:
             name (str): The artifact's file name, one of the
@@ -262,9 +453,55 @@ class Node:
                 parse error: ...").
         """
         value, error = self.artifacts.get(name, (MISSING, None))
+        if value is MISSING:
+            return value, error
         if name == "result_summary.json":
-            value = _with_system_tps(value)
+            frames = self.frames_per_sample()
+            value = (
+                _with_system_tps(value)
+                if frames is None
+                else _with_system_fps(value, frames)
+            )
+        elif name == "accuracy_results.json":
+            value = _with_score_by_dataset(
+                value,
+                self._catalog_view("accuracy_gates"),
+                self._catalog_view("accuracy_samples"),
+            )
+        elif name == "point.yaml":
+            value = _with_required_latent(value, self._fixed_latent_sha256())
         return value, error
+
+    def _model_name(self) -> Any:
+        """The `model_name` this node's `point.yaml` declares, if any."""
+        point_doc, _ = self.artifacts.get("point.yaml", (MISSING, None))
+        return point_doc.get("model_name") if isinstance(point_doc, Mapping) else None
+
+    def _catalog_view(self, method: str) -> Any:
+        """`Catalog.<method>(model_name)` for this node, or None without a catalog."""
+        catalog = self.root().ruleset
+        if catalog is None:
+            return None
+        return getattr(catalog, method)(self._model_name())
+
+    def _fixed_latent_sha256(self) -> str | None:
+        """The catalog's fixed-latent checksum for this node's model, if it has one."""
+        catalog = self.root().ruleset
+        entry = catalog.model_entry(self._model_name()) if catalog is not None else None
+        sha256 = entry.get("fixed_latent_sha256") if entry is not None else None
+        return sha256 if isinstance(sha256, str) else None
+
+    def frames_per_sample(self) -> float | None:
+        """Frames in one sample of this run's model, when the catalog says it is video.
+
+        The model is the one this node's `point.yaml` declares; the decision is
+        `Catalog.frames_per_sample`, the one the pareto's `token_output` uses.
+
+        Returns:
+            float | None: e.g. 81 for `wan-2.2-t2v-a14b`, None for an LLM, a node
+                without a `point.yaml`, or a run with no catalog.
+        """
+        return self._catalog_view("frames_per_sample")
 
     def scopes(self) -> dict[str, dict[str, Any]]:
         """Per-node field mappings that `Ref.resolve` in `compare.py` reads.
@@ -340,7 +577,7 @@ class SubmissionNode(Node, kind=RuleScopes.SUBMISSION):
             ValueError: When `root` is a symlink (artifact reads are
                 fd-anchored and refuse symlinked directories: one clear refusal
                 here instead of per-artifact `ELOOP` parse errors), or when the
-                artifact tree exceeds the submission-wide byte budget.
+                artifact tree exceeds its scope owner's byte budget.
         """
         if not root.exists():
             raise NotADirectoryError(f"the submission directory {root} does not exist")
@@ -426,11 +663,15 @@ def _walk(parent: Node, kind: RuleScopes, where: Path) -> tuple[Node, ...]:
     return tuple(children)
 
 
-class _ArtifactBudget:
-    """The submission-wide artifact budget: every read spends one pot.
+class _ArtifactBudgetExceeded(ValueError):
+    """One scope owner spent more than its artifact byte budget."""
 
-    `_MAX_ARTIFACT_BYTES` caps one artifact; without a tree budget a crafted
-    upload multiplies that cap by its node count.
+
+class _ArtifactBudget:
+    """One scope owner's artifact budget: every read spends one pot.
+
+    `_MAX_ARTIFACT_BYTES` caps one artifact; without an owner budget a crafted
+    upload multiplies that cap by its point count.
     """
 
     __slots__ = ("_left",)
@@ -444,11 +685,11 @@ class _ArtifactBudget:
         Args:
             size (int): The bytes this read cost.
         Raises:
-            ValueError: When the tree's artifact bytes exceed the budget.
+            ValueError: When the owner's artifact bytes exceed the budget.
         """
         self._left -= size
         if self._left < 0:
-            raise ValueError(
+            raise _ArtifactBudgetExceeded(
                 f"submission artifacts exceed the "
                 f"{_MAX_TREE_BYTES // (1024 * 1024)} MiB tree budget"
             )
@@ -469,7 +710,7 @@ def _read_artifact(
     Args:
         directory (Path): The node's directory.
         name (str): The artifact's file name.
-        budget (_ArtifactBudget | None): The submission-wide pot this read
+        budget (_ArtifactBudget | None): The scope owner's pot this read
             spends its bytes from. (Default: None)
     Returns:
         tuple[Any, str | None]: Present and null -> (None, None). Absent ->

@@ -27,14 +27,14 @@ from pathlib import Path
 
 import pytest
 from inference_endpoint.validation.catalog import Catalog
-from inference_endpoint.validation.regions import Regions
-from inference_endpoint.validation.submission import (
+from inference_endpoint.validation.pareto import (
     DERIVATION_NAMES,
     OFFLINE_TPS_RATIO,
     Pareto,
-    Point,
-    Submission,
 )
+from inference_endpoint.validation.point import Point
+from inference_endpoint.validation.regions import Regions
+from inference_endpoint.validation.submission import Submission
 from submission_helpers import OMITTED, Run, write_run, write_upload
 
 SYSTEM = ("sys", "model")
@@ -641,6 +641,7 @@ class TestDerivedExposure:
     def test_the_derivation_names_are_the_policy_derivations(self):
         assert set(DERIVATION_NAMES) == {
             "agentic",
+            "model_count",
             "accuracy_run_count",
             "accuracy_run_count_requirement",
             "offline_ordering",
@@ -649,6 +650,7 @@ class TestDerivedExposure:
             "point_cap",
             "point_count",
             "point_count_min",
+            "token_output",
             "uncovered_regions",
         }
 
