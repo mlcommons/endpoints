@@ -23,12 +23,14 @@ include `content`; agentic rows can also include `system`, `tools`,
 
 The official MLPerf dataset is available from
 [MLCommons storage](https://endpoints.mlcommons-storage.org/index.html#mlperf-agentic-inference).
-The dataset SHA-256 is
-`1beb24c882122df96571cf11b390acbea388944038bc55c78b891475459014ae`. Submitters
-must use this dataset unchanged for official submissions.
+The predefined `agentic_inference_conversations` dataset downloads the official
+JSONL to `dataset_cache/agentic_inference_conversations/` on first use and
+verifies its SHA-256,
+`1beb24c882122df96571cf11b390acbea388944038bc55c78b891475459014ae`, before
+loading it. Submitters must use this dataset unchanged for official submissions.
 
-Place the dataset under `examples/10_Agentic_Inference/datasets/` or point the
-YAML at another accessible JSONL path.
+To use a custom JSONL file, set `path` and a non-predefined dataset `name` on
+the performance entry. Keep that entry's `agentic_inference` settings.
 
 ## Supported Models
 
@@ -296,9 +298,8 @@ pushing it.
 
 ## Run The Client
 
-Update the first `datasets` entry (`name` and `path`), `model_params.name`, and
-`endpoint_config.endpoints` as needed. Then select the matching model config and
-run it from the repo root:
+Update `model_params.name` and `endpoint_config.endpoints` as needed. Then
+select the matching model config and run it from the repo root:
 
 ```bash
 CONFIG=examples/10_Agentic_Inference/qwen_agentic_benchmark.yaml
