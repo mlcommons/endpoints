@@ -1,13 +1,14 @@
 # Per-run checks (`results/<system>/<model>/r<N>/`), every row citing the
-# Endpoints Policy section it enforces (pinned at 4ba8224dc746).
+# Endpoints Policy section it enforces (pinned at aab7b22af6b969d279506dddf334288fbf8d94c9).
 #
 # Scope of this first version: the checks a row can decide from one run's own
 # artifacts. Rules that need cross-point arithmetic, catalog-conditional
 # rescaling or the power model are listed in ../README.md under "Not yet
-# expressible" with the reason; the vocabulary-only rules (an `offline` value
+# expressible" with the reason. The vocabulary-only rules (an `offline` value
 # outside §8.3's three, a `region` outside §8.3's six, a steady-state verdict
-# outside §4.4's five, a `load_pattern` outside §6.1's two) are enforced by this
-# cohort's `valid_refs.yaml` notes at collect time, not by rows here.
+# outside §4.4's five, and workload types or value spellings) are enforced by
+# this cohort's `valid_refs.yaml` notes at collect time. The rows below enforce
+# constraints that depend on the point's Offline or media role.
 
 point_disclosure_complete:
   description: Every §8.3 disclosure field is present and non-empty.
@@ -44,41 +45,7 @@ point_target_cohort_shape:
   assert:
     - left: point.config.target_cohort
       op: matches
-      right: { literal: "[0-9]{4}-[0-9]{2}-C[01]" }
-
-point_seed_set_membership:
-  description: The declared seed set is one this cohort published (§4.6).
-  rule: "Endpoints Policy §4.6, Seeds."
-  fix: Set `seed_set` to a published set id (this cohort publishes A).
-  severity: fail
-  assert:
-    - { left: point.config.seed_set, op: in, right: [A] }
-
-point_seed_set_adoption:
-  description: The run's target cohort sits inside the set's four-cohort window.
-  rule: "Endpoints Policy §4.6, Seeds."
-  fix: Bind the run to a cohort where set A is still adoptable (through 2026-12-C0).
-  severity: fail
-  assert:
-    - left: point.config.target_cohort
-      op: in
-      right: [2026-10-C1, 2026-11-C0, 2026-11-C1, 2026-12-C0]
-
-# Set A also publishes a `model_seed`; the client never records one (its purpose
-# is undocumented in the policies), so no client artifact can carry it - a
-# server-side artifact would be needed to check it.
-point_seed_runtime_match:
-  description: The recorded runtime seeds equal the published set A values.
-  rule: "Endpoints Policy §2.1.1, Run Configuration; §4.6, Seeds."
-  fix: "Bind the run to the set A ruleset (`submission_ref.ruleset: endpoints-v1.0-2026-10-C1-A`) and re-run."
-  severity: fail
-  assert:
-    - left: point.config.runtime_settings.runtime.scheduler_random_seed
-      op: eq
-      right: 10487924139932647040
-    - left: point.config.runtime_settings.runtime.dataloader_random_seed
-      op: eq
-      right: 586478644936801402
+      right: { literal: "[0-9]{4}-(0[1-9]|1[0-2])-C[01]" }
 
 point_api_key_redacted:
   description: A present client API key carries no secret (empty or redacted).
@@ -107,12 +74,47 @@ point_concurrency_positive:
 point_offline_load_pattern:
   description: The dedicated Offline run declares the Offline load pattern (§6.1).
   rule: "Endpoints Policy §6.1, Load Patterns; §9.1, Load pattern."
-  fix: "Declare `load_pattern: max_throughput` for the dedicated Offline run."
+  fix: "Declare `runtime_settings.load_pattern: max_throughput` for the dedicated Offline run."
   severity: fail
   when:
     - { left: point.config.offline, op: eq, right: dedicated }
   assert:
-    - { left: point.config.load_pattern, op: eq, right: max_throughput }
+    - {
+        left: point.config.runtime_settings.load_pattern,
+        op: eq,
+        right: max_throughput,
+      }
+
+point_non_offline_load_pattern:
+  description: A non-dedicated-Offline point commits to a fixed-concurrency load pattern.
+  rule: "Endpoints Policy §6.1, Load Patterns; §9.1, Load pattern."
+  fix: "Declare `runtime_settings.load_pattern: concurrency` or `agentic_inference` outside the dedicated Offline run."
+  severity: fail
+  when:
+    - { left: point.config.offline, op: ne, right: dedicated }
+    - { left: derived.token_output, op: eq, right: true }
+  assert:
+    - {
+        left: point.config.runtime_settings.load_pattern,
+        op: in,
+        right: [concurrency, agentic_inference],
+      }
+
+point_non_offline_client_load_pattern:
+  description: A non-dedicated-Offline point's client runtime uses a fixed-concurrency pattern.
+  rule: "Endpoints Policy §6.1, Load Patterns; §9.1, Load pattern."
+  fix: "Set `settings.load_pattern.type` in `config.yaml` to `concurrency` or `agentic_inference` outside the dedicated Offline run."
+  severity: fail
+  when:
+    - { left: point.config.offline, op: ne, right: dedicated }
+    - { left: derived.token_output, op: eq, right: true }
+    - { left: point.client_config, op: exists }
+  assert:
+    - {
+        left: point.client_config.settings.load_pattern.type,
+        op: in,
+        right: [concurrency, agentic_inference],
+      }
 
 point_warmup_present:
   description: The run declares its warmup block.

@@ -23,6 +23,8 @@ prints `refused:` to stderr and exits 2 before any check runs.
 from pathlib import Path
 
 import pytest
+from inference_endpoint.config import ruleset_registry
+from inference_endpoint.config.seed_policy import load_seedset
 from inference_endpoint.validation.__main__ import main
 from inference_endpoint.validation.check import Cohort
 from submission_helpers import Run, write_cohort, write_upload
@@ -80,6 +82,18 @@ misspelled_check:
   assert: [{left: 1, op: eq, right: 1}]
 """
 
+SEED_ADOPTION_CHECK = """
+seed_adoption:
+  description: The original target cohort matches the selected cohort directory.
+  rule: "Endpoints Policy > Seeds"
+  severity: fail
+  assert:
+    - over: derived.seed_adoption_misses
+      aggregate: count
+      op: eq
+      value: 0
+"""
+
 
 def _upload(tmp_path: Path) -> Path:
     root = tmp_path / "upload"
@@ -87,8 +101,37 @@ def _upload(tmp_path: Path) -> Path:
     return root
 
 
+@pytest.fixture(autouse=True)
+def fresh_ruleset_registry(monkeypatch):
+    """Start each registry-sensitive CLI test with no loaded rulesets."""
+    monkeypatch.setattr(ruleset_registry, "_RULESET_REGISTRY", {})
+
+
 class TestExitCodes:
     """Exit 0 reports-only/warning failures, 1 blocking, 2 refusal."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "derivation",
+        ("unknown_seed_sets", "seed_adoption_misses", "seed_runtime_mismatch_points"),
+    )
+    def test_seed_policy_checks_refuse_a_missing_catalog_at_cohort_load(
+        self, tmp_path, capsys, derivation
+    ):
+        root = write_cohort(
+            tmp_path / "cohort",
+            point=(
+                "seed_check:\n  description: d\n  rule: r\n  severity: fail\n"
+                f"  assert:\n    - left: derived.{derivation}\n      op: exists\n"
+            ),
+        )
+
+        assert main([str(root), str(tmp_path / "unused-upload")]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "seed-policy checks without a catalog" in captured.err
+        assert "ruleset_dir" in captured.err
+        assert "unused-upload" not in captured.err
 
     @pytest.mark.unit
     def test_only_warn_findings_failing_exits_zero(self, tmp_path):
@@ -124,6 +167,62 @@ class TestExitCodes:
         err = capsys.readouterr().err
         assert "refused:" in err
         assert "not found in registry" in err
+
+    @pytest.mark.unit
+    def test_inference_ruleset_does_not_require_the_endpoint_policy(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        cohort = write_cohort(tmp_path / "cohort", point=HOLD_CHECK)
+        (cohort / "cohort.yaml").write_text(
+            "ruleset: mlperf-inference-v6.1\n", encoding="utf-8"
+        )
+
+        def _missing_policy():
+            raise FileNotFoundError("initialize the pinned endpoint policy")
+
+        monkeypatch.setattr(
+            ruleset_registry, "mlcommons_endpoint_rulesets", _missing_policy
+        )
+        monkeypatch.setattr(
+            ruleset_registry, "mlcommons_current_endpoint", _missing_policy
+        )
+        assert main([str(cohort), str(_upload(tmp_path))]) == 0
+        assert "refused:" not in capsys.readouterr().err
+
+    @pytest.mark.unit
+    def test_initial_seed_binding_uses_declared_cohort_identity(self, tmp_path, capsys):
+        cohort = write_cohort(tmp_path / "renamed-cohort", pareto=SEED_ADOPTION_CHECK)
+        (cohort / "ruleset").mkdir()
+        (cohort / "ruleset" / "models.yaml").write_text("{}\n", encoding="utf-8")
+        (cohort / "ruleset" / "datasets.yaml").write_text("{}\n", encoding="utf-8")
+        (cohort / "cohort.yaml").write_text(
+            "cohort: 2026-10-C1\nruleset_dir: ruleset\n", encoding="utf-8"
+        )
+        initial_set, later_set = load_seedset().seed_sets[:2]
+
+        def _upload_for(root: Path, seed_set):
+            config = {
+                "seed_set": seed_set.id,
+                "target_cohort": seed_set.cohorts[0],
+                "runtime_settings": {
+                    "runtime": {
+                        "scheduler_random_seed": seed_set.scheduler_rng_seed,
+                        "dataloader_random_seed": seed_set.sample_index_rng_seed,
+                    }
+                },
+            }
+            write_upload(
+                root,
+                {("sys", "model"): [Run(concurrency=16, config_extra=config)]},
+            )
+            return root
+
+        valid = _upload_for(tmp_path / "valid", initial_set)
+        assert main([str(cohort), str(valid)]) == 0
+        later_only = _upload_for(tmp_path / "later-only", later_set)
+        assert main([str(cohort), str(later_only)]) == 1
+        out = capsys.readouterr().out
+        assert out.count("FAIL seed_adoption") == 1
 
     @pytest.mark.unit
     def test_a_missing_cohort_directory_is_named_in_the_refusal(self, tmp_path, capsys):
@@ -168,7 +267,9 @@ class TestExitCodes:
         ruleset_dir.mkdir()
         (ruleset_dir / "models.yaml").write_text("{}\n", encoding="utf-8")
         (ruleset_dir / "datasets.yaml").write_text("{}\n", encoding="utf-8")
-        (root / "cohort.yaml").write_text("ruleset_dir: ruleset\n", encoding="utf-8")
+        (root / "cohort.yaml").write_text(
+            "cohort: 2026-10-C1\nruleset_dir: ruleset\n", encoding="utf-8"
+        )
         original_catalog = Cohort.catalog
         selected = []
 
@@ -182,7 +283,7 @@ class TestExitCodes:
         assert main([str(root), str(_upload(tmp_path))]) == 0
         assert len(selected) == 1
         assert selected[0] is not None
-        assert selected[0].initial_cohort == root.resolve().name
+        assert selected[0].initial_cohort == "2026-10-C1"
 
 
 class TestReportLines:

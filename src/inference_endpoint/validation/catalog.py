@@ -35,20 +35,22 @@ import yaml
 
 from inference_endpoint.config.ruleset_registry import get_ruleset
 from inference_endpoint.config.rulesets.mlcommons.rules import RoundRuleset
+from inference_endpoint.config.seed_policy import SeedPolicy, load_seedset
 from inference_endpoint.config.strict_yaml import StrictLoader
 from inference_endpoint.validation.ranges import Interval
 
 
 class Catalog:
-    """`models` and `datasets` mappings with optional cohort identity."""
+    """A ruleset catalog with an optional explicitly supplied seed policy."""
 
-    __slots__ = ("datasets", "models", "initial_cohort")
+    __slots__ = ("datasets", "models", "initial_cohort", "_seed_policy")
 
     def __init__(
         self,
         models: dict[str, Any],
         datasets: dict[str, Any],
         *,
+        seed_policy: SeedPolicy | None = None,
         initial_cohort: str | None = None,
     ) -> None:
         """Hold the two mappings, refusing a per-set accuracy target no gate reads.
@@ -64,6 +66,14 @@ class Catalog:
         self.models = models
         self.datasets = datasets
         self.initial_cohort = initial_cohort
+        self._seed_policy = seed_policy
+
+    @property
+    def seed_policy(self) -> SeedPolicy:
+        """The official policy, loaded only when a seed derivation requests it."""
+        if self._seed_policy is None:
+            self._seed_policy = load_seedset()
+        return self._seed_policy
 
     @classmethod
     def from_ruleset(cls, name: str, *, initial_cohort: str | None = None) -> Catalog:
@@ -77,8 +87,8 @@ class Catalog:
 
         Args:
             name (str): A registered ruleset name (`config/ruleset_registry.py`).
-            initial_cohort (str | None): The cohort directory identity used to bind
-                initial seed declarations. (Default: None)
+            initial_cohort (str | None): The cohort manifest's declared identity used
+                to bind initial seed declarations. (Default: None)
         Returns:
             Catalog: The ruleset's `models` and `datasets` mappings, values as
                 plain dictionaries.
@@ -109,8 +119,8 @@ class Catalog:
 
         Args:
             root (Path): The ruleset directory holding both catalog files.
-            initial_cohort (str | None): The cohort directory identity used to bind
-                initial seed declarations. (Default: None)
+            initial_cohort (str | None): The cohort manifest's declared identity used
+                to bind initial seed declarations. (Default: None)
         Returns:
             Catalog: The loaded `models` and `datasets` mappings.
         Raises:

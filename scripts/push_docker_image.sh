@@ -6,6 +6,7 @@
 # short commit SHA and the ref name so consumers can pin either.
 #
 # Prerequisites:
+#   - a git checkout (source archives lack the ref and submodule metadata)
 #   - docker with buildx  (the script provisions a docker-container builder; the
 #     default 'docker' driver can neither --push nor build multi-platform).
 #   - Authenticated to the target registry. Either run `docker login ghcr.io`
@@ -45,7 +46,7 @@
 # at runtime as its source commit.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUILDX_BUILDER="endpoints-buildx"
 
 # shellcheck source=lib_registry.sh
@@ -96,6 +97,12 @@ done
 
 cd "$REPO_ROOT"
 
+SOURCE_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ "$SOURCE_ROOT" != "$REPO_ROOT" ]]; then
+    echo "error: run this script from the root of its git checkout; source archives lack ref and submodule metadata." >&2
+    exit 1
+fi
+
 if ! docker buildx version >/dev/null 2>&1; then
     echo "error: 'docker buildx' is required but not available." >&2
     exit 1
@@ -126,6 +133,7 @@ restore_ref() {
     if [[ -n "${DID_CHECKOUT:-}" && -n "$ORIGINAL_REF" ]]; then
         echo ">> Restoring original ref ${ORIGINAL_REF}"
         git checkout --quiet "$ORIGINAL_REF"
+        git submodule update --init --recursive
     fi
 }
 trap restore_ref EXIT
@@ -155,6 +163,11 @@ else
     # Tag the built image with the current branch/ref name for readability.
     ENDPOINTS_REF="$ORIGINAL_REF"
 fi
+
+# Dockerfile.dev packages seedset.yaml from this checkout. A superproject
+# checkout updates the gitlink but does not materialize the selected contents.
+echo ">> Synchronizing submodules for ${ENDPOINTS_REF}"
+git submodule update --init --recursive
 
 SHORT_SHA="$(git rev-parse --short=7 HEAD)"
 # Docker tags allow only [A-Za-z0-9_.-], must not start with '.' or '-', and cap at

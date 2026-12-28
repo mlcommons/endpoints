@@ -46,7 +46,7 @@ from pydantic import (
 
 from ..core.types import APIType, TokenCountSource
 from ..endpoint_client.config import HTTPClientConfig
-from ..exceptions import CLIError
+from ..exceptions import CLIError, SetupError
 from ..utils import WithUpdatesMixin
 from .ruleset_base import BenchmarkSuiteRuleset
 from .utils import parse_dataset_string, resolve_env_vars
@@ -356,6 +356,8 @@ class SubmissionReference(BaseModel):
             BenchmarkSuiteRuleset instance
 
         Raises:
+            FileNotFoundError: If an endpoint ruleset requires its pinned seed
+                policy and the manifest file is unavailable.
             KeyError: If ruleset not found in registry
         """
         from .ruleset_registry import get_ruleset
@@ -1386,11 +1388,21 @@ class BenchmarkConfig(WithUpdatesMixin, BaseModel):
         its sample order derives from the same pinned seed as the perf phase.
         Only the seed *value* is propagated — each phase builds its own
         ``random.Random`` downstream, so the RNG object is never shared.
+
+        Raises:
+            SetupError: When the required endpoint seed-policy file is
+                unavailable for an endpoint ruleset.
+            ValueError: When the ruleset is not registered or does not pin both
+                required RNG seeds.
         """
         if self.submission_ref is None:
             return
         try:
             ruleset = self.submission_ref.get_ruleset_instance()
+        except FileNotFoundError as e:
+            raise SetupError(
+                f"Cannot bind the run to {self.submission_ref.ruleset!r}: {e}"
+            ) from e
         except KeyError as e:
             # Imported here, not at module scope: ruleset_registry imports the
             # rulesets package, which imports this module (same reason

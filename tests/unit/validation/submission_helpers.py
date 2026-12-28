@@ -19,9 +19,10 @@ Every `r<N>` run directory carries the three artifacts `Point.from_node`
 reads: `point.yaml` (§8.3's `concurrency` plus the optional `offline`
 declaration), its own `system_desc.json` (§8.2.1's `max_supported_concurrency`
 plus the optional `c_min_override`) and `result_summary.json` (§8.1's
-`system_tps`). `Run` spells those facts. `OMITTED` leaves a fact out of its
-document (the absent state), while any other value passes through verbatim so
-a refusal test can write `"16"` or `true` where an integer is required.
+`system_tps`). `Run` spells those facts and can add the optional client
+`config.yaml`. `OMITTED` leaves a fact out of its document (the absent state),
+while any other value passes through verbatim so a refusal test can write
+`"16"` or `true` where an integer is required.
 
 `write_upload` writes one `Run` per run directory under `root` and returns
 `Submission.from_directory(root)`, so tests exercise the real tree walk.
@@ -70,6 +71,8 @@ class Run:
             merged last. (Default: {})
         summary_extra (Mapping[str, Any]): Extra `result_summary.json` keys,
             merged last. (Default: {})
+        client_config (Mapping[str, Any] | None): The complete optional client
+            `config.yaml` document. `None` writes no client config. (Default: None)
     """
 
     concurrency: Any = 16
@@ -81,6 +84,7 @@ class Run:
     config_extra: Mapping[str, Any] = field(default_factory=dict)
     system_desc_extra: Mapping[str, Any] = field(default_factory=dict)
     summary_extra: Mapping[str, Any] = field(default_factory=dict)
+    client_config: Mapping[str, Any] | None = None
 
     def name(self) -> str:
         """The run directory's `r<N>`-shaped name."""
@@ -118,12 +122,16 @@ class Run:
 
 
 def write_run(run_dir: Path, run: Run) -> Path:
-    """Write one run's three artifact documents under `run_dir`."""
+    """Write one run's artifacts and its optional client config under `run_dir`."""
     run_dir.mkdir(parents=True, exist_ok=True)
     config, system_desc, summary = run.documents()
     (run_dir / _RUN_FILES[0]).write_text(yaml.safe_dump(config), encoding="utf-8")
     (run_dir / _RUN_FILES[1]).write_text(json.dumps(system_desc), encoding="utf-8")
     (run_dir / _RUN_FILES[2]).write_text(json.dumps(summary), encoding="utf-8")
+    if run.client_config is not None:
+        (run_dir / "config.yaml").write_text(
+            yaml.safe_dump(dict(run.client_config)), encoding="utf-8"
+        )
     return run_dir
 
 
