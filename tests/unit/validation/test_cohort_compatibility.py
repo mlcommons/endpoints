@@ -22,7 +22,9 @@ from typing import Any
 import pytest
 import yaml
 from inference_endpoint.validation.__main__ import main
+from inference_endpoint.validation.check import Cohort
 from inference_endpoint.validation.refs import RefTable
+from inference_endpoint.validation.submission import Submission
 
 from tests.unit.validation.test_shipped_cohort_golden import (
     COHORT,
@@ -206,4 +208,10 @@ def test_video_points_do_not_require_token_runtime_seed_evidence(tmp_path):
         )
         (point_path.parent / "config.yaml").unlink()
 
-    assert main([str(COHORT), str(root)]) == 0
+    cohort = Cohort.from_directory(COHORT)
+    submission = Submission.from_directory(root, ruleset=cohort.catalog())
+    assert submission.refused == ()
+    assert len(submission.paretos) == 1
+    pareto = submission.paretos[0]
+    assert not pareto.token_output()
+    assert pareto.seed_runtime_mismatch_points() == ()
