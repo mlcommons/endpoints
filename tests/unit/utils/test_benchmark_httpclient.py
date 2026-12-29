@@ -484,19 +484,71 @@ _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
     ],
     ids=["1-param", "2-params-stall", "3-params-cmap", "4-params"],
 )
-def test_sweep_plot_writes_png_for_each_layout(capsys, sweeps, streaming, stall):
+def test_sweep_plot_writes_png_for_each_layout(
+    capsys, tmp_path, sweeps, streaming, stall
+):
     _, results = _sweep_results(sweeps, stall)
-    generate_sweep_plot(sweeps, results, _plot_args(streaming=streaming))
+    generate_sweep_plot(
+        sweeps, results, _plot_args(streaming=streaming, output_dir=tmp_path)
+    )
     line = next(
         line
         for line in capsys.readouterr().out.splitlines()
         if line.startswith("Plot saved to: ")
     )
     path = Path(line.removeprefix("Plot saved to: "))
-    try:
-        assert path.read_bytes().startswith(_PNG_MAGIC)
-    finally:
-        path.unlink(missing_ok=True)
+    assert path.parent == tmp_path.resolve()
+    assert path.read_bytes().startswith(_PNG_MAGIC)
+
+
+@pytest.mark.unit
+def test_sweep_plot_avoids_existing_files_and_symlinks(tmp_path, capsys):
+    output_dir = tmp_path / "nested" / "plots"
+    sweeps = [("num_workers", [1, 2])]
+    _, results = _sweep_results(sweeps, 0.0)
+    args = _plot_args(output_dir=output_dir)
+    generate_sweep_plot(sweeps, results, args)
+    first = Path(capsys.readouterr().out.strip().removeprefix("Plot saved to: "))
+    original = first.read_bytes()
+    target = tmp_path / "target"
+    target.write_bytes(b"do not overwrite")
+    first.with_name(first.stem + "_1.png").symlink_to(target)
+    generate_sweep_plot(sweeps, results, args)
+    second = Path(capsys.readouterr().out.strip().removeprefix("Plot saved to: "))
+    assert second.name == first.stem + "_2.png"
+    assert first.read_bytes() == original
+    assert target.read_bytes() == b"do not overwrite"
+    assert second.read_bytes().startswith(_PNG_MAGIC)
+    dangling = first.with_name(first.stem + "_3.png")
+    dangling.symlink_to(tmp_path / "missing-target")
+    generate_sweep_plot(sweeps, results, args)
+    third = Path(capsys.readouterr().out.strip().removeprefix("Plot saved to: "))
+    assert third.name == first.stem + "_4.png"
+    assert dangling.is_symlink()
+    assert not (tmp_path / "missing-target").exists()
+
+
+@pytest.mark.unit
+def test_sweep_plot_reports_directory_errors(tmp_path, capsys):
+    output_dir = tmp_path / "not-a-directory"
+    output_dir.write_text("keep")
+    sweeps = [("num_workers", [1, 2])]
+    _, results = _sweep_results(sweeps, 0.0)
+    with pytest.raises(FileExistsError):
+        generate_sweep_plot(sweeps, results, _plot_args(output_dir=output_dir))
+    assert "Plot saved to" not in capsys.readouterr().out
+    assert output_dir.read_text() == "keep"
+
+
+@pytest.mark.unit
+def test_sweep_plot_defaults_to_cwd(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    sweeps = [("num_workers", [1, 2])]
+    _, results = _sweep_results(sweeps, 0.0)
+    generate_sweep_plot(sweeps, results, _plot_args())
+    path = Path(capsys.readouterr().out.strip().removeprefix("Plot saved to: "))
+    assert path.parent == tmp_path.resolve()
+    assert path.read_bytes().startswith(_PNG_MAGIC)
 
 
 @pytest.mark.unit
@@ -576,7 +628,18 @@ def test_main_sweeps_ranged_params(run_main):
         "--endpoint", "http://h:1/v1", "-w", "2:4", "-c", "-1,2048"
     )
     assert kind == "sweep"
+    assert args.output_dir == Path(".")
     assert sweeps == [("num_workers", [2, 3, 4]), ("max_connections", [-1, 2048])]
+
+
+@pytest.mark.unit
+def test_main_accepts_output_dir(run_main, tmp_path):
+    output_dir = tmp_path / "my plots"
+    kind, (args, _, _, _) = run_main(
+        "--endpoint", "http://h:1/v1", "-w", "1,2", "--output-dir", str(output_dir)
+    )
+    assert kind == "sweep"
+    assert args.output_dir == output_dir
 
 
 @pytest.mark.unit
