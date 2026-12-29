@@ -337,6 +337,7 @@ class MetricsPipeline:
         self._accuracy_only = accuracy_only
         self._event_log_dir = event_log_dir
         self._metrics_output_dir = metrics_output_dir
+        self._final_snapshot_path = metrics_output_dir / "final_snapshot.json"
         self._loop = loop
         self._token_count_source = token_count_source
 
@@ -389,6 +390,11 @@ class MetricsPipeline:
         already-spawned children killed) so nothing — notably the ZMQ context —
         leaks, and ``self._stack`` is committed only on full success.
         """
+        # A reused report_dir may hold final_snapshot.json from an earlier run.
+        # Remove it before starting services so drain_and_build_report cannot
+        # mistake the old file for this run's result if the aggregator exits
+        # without writing a new snapshot.
+        self._final_snapshot_path.unlink(missing_ok=True)
         stack = contextlib.ExitStack()
         try:
             zmq_ctx = stack.enter_context(ManagedZMQContext.scoped(io_threads=2))
@@ -501,9 +507,7 @@ class MetricsPipeline:
                 with contextlib.suppress(asyncio.CancelledError):
                     await abort_wait
 
-        snap_dict = _load_final_snapshot_from_disk(
-            self._metrics_output_dir / "final_snapshot.json"
-        )
+        snap_dict = _load_final_snapshot_from_disk(self._final_snapshot_path)
         if snap_dict is not None:
             logger.info("Built report from final_snapshot.json")
         elif self.subscriber is not None and self.subscriber.latest is not None:
