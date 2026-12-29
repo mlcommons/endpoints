@@ -248,3 +248,60 @@ class TestAutoWarmupResolution:
             )
         assert c.warmup_connections == 1000  # 10% of the 10000 budget
         assert c.max_concurrent_warmup_connects == 32
+
+
+@pytest.mark.unit
+class TestAutoNumWorkersMultiEndpoint:
+    """Auto num_workers (-1) rounds to a multiple of len(endpoint_urls)."""
+
+    @pytest.mark.parametrize(
+        ("auto_workers", "n_endpoints", "expected"),
+        [
+            (24, 9, 27),  # nearest multiple of 9 (27 vs 18)
+            (10, 3, 9),  # nearest multiple of 3 (9 vs 12)
+            (24, 3, 24),  # already a multiple
+            (10, 12, 12),  # floored at endpoint count
+            (10, 1, 10),  # single endpoint unchanged
+        ],
+    )
+    def test_auto_num_workers_scales_to_endpoint_multiple(
+        self, auto_workers: int, n_endpoints: int, expected: int
+    ):
+        urls = [f"http://10.0.0.{i + 1}:8000" for i in range(n_endpoints)]
+        with (
+            patch.object(cfg, "_get_auto_num_workers", return_value=auto_workers),
+            patch.object(cfg, "get_ephemeral_port_range", return_value=(1, 10000)),
+        ):
+            c = cfg.HTTPClientConfig(endpoint_urls=urls)
+        assert c.num_workers == expected
+
+    def test_auto_num_workers_empty_endpoints_unchanged(self):
+        with patch.object(cfg, "_get_auto_num_workers", return_value=10):
+            c = cfg.HTTPClientConfig()
+        assert c.num_workers == 10
+
+    def test_with_updates_re_resolves_auto_num_workers_for_endpoints(self):
+        urls = [
+            "http://10.0.0.1:8000",
+            "http://10.0.0.2:8000",
+            "http://10.0.0.3:8000",
+        ]
+        with (
+            patch.object(cfg, "_get_auto_num_workers", return_value=10),
+            patch.object(cfg, "get_ephemeral_port_range", return_value=(1, 10000)),
+        ):
+            c = cfg.HTTPClientConfig()
+            assert c.num_workers == 10
+            c2 = c.with_updates(endpoint_urls=urls)
+        assert c2.num_workers == 9
+
+    def test_with_updates_preserves_explicit_num_workers_validation(self):
+        urls = [
+            "http://10.0.0.1:8000",
+            "http://10.0.0.2:8000",
+            "http://10.0.0.3:8000",
+        ]
+        with patch.object(cfg, "get_ephemeral_port_range", return_value=(1, 10000)):
+            c = cfg.HTTPClientConfig(num_workers=10)
+            with pytest.raises(ValueError, match="must be a multiple"):
+                c.with_updates(endpoint_urls=urls)
