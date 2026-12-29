@@ -29,7 +29,14 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 import cyclopts
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 from inference_endpoint.async_utils.transport import AnyTransportConfig
 from inference_endpoint.async_utils.transport.protocol import TransportConfig
@@ -291,6 +298,10 @@ class HTTPClientConfig(WithUpdatesMixin, BaseModel):
         type[SSEAccumulatorProtocol] | None, cyclopts.Parameter(parse=False)
     ] = Field(default=None, exclude=True)
 
+    # Tracks whether num_workers was auto-resolved from -1 so with_updates()
+    # can re-resolve it when endpoint_urls are attached later.
+    _num_workers_auto: bool = PrivateAttr(default=False)
+
     # =========================================================================
     # Validators
     # =========================================================================
@@ -309,7 +320,15 @@ class HTTPClientConfig(WithUpdatesMixin, BaseModel):
             object.__setattr__(self, "api_type", APIType(self.api_type))
 
         if self.num_workers == -1:
-            object.__setattr__(self, "num_workers", _get_auto_num_workers())
+            self._num_workers_auto = True
+            auto_workers = _get_auto_num_workers()
+            if self.endpoint_urls:
+                n_endpoints = len(self.endpoint_urls)
+                auto_workers = (
+                    max(1, (auto_workers + n_endpoints // 2) // n_endpoints)
+                    * n_endpoints
+                )
+            object.__setattr__(self, "num_workers", auto_workers)
 
         # Workers are pinned round-robin: endpoint_urls[worker_id % len(urls)].
         # Require an even split so each URL gets the same number of workers.
@@ -387,11 +406,15 @@ class HTTPClientConfig(WithUpdatesMixin, BaseModel):
         """Reconstruct with updates; clear stale auto-resolved fields.
 
         When ``api_type`` changes, drop ``adapter`` / ``accumulator`` so they
-        re-resolve against the new type. Explicit overrides in ``updates`` win.
+        re-resolve against the new type. When ``num_workers`` was
+        auto-resolved, re-resolve it on updates (e.g. when ``endpoint_urls``
+        are supplied). Explicit overrides in ``updates`` win.
         """
         if "api_type" in updates and updates["api_type"] != self.api_type:
             updates.setdefault("adapter", None)
             updates.setdefault("accumulator", None)
+        if self._num_workers_auto:
+            updates.setdefault("num_workers", -1)
         return super().with_updates(**updates)
 
 
