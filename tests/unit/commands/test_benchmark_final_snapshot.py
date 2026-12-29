@@ -677,3 +677,84 @@ class TestServiceExitBound:
         monkeypatch.setattr(f"{_PIPE}._load_final_snapshot_from_disk", lambda p: None)
         await pipe.drain_and_build_report()
         pipe._launcher.wait_for_exit.assert_called_once_with(None)
+
+
+@pytest.mark.unit
+class TestStaleFinalSnapshot:
+    """A reused ``report_dir`` must never serve an earlier run's snapshot."""
+
+    async def _start_with_mocked_services(self, pipe, tmp_path: Path) -> None:
+        mock_zmq = MagicMock(socket_dir=str(tmp_path / "sockets"))
+        with (
+            patch(f"{_PIPE}.ManagedZMQContext") as mock_context,
+            patch(f"{_PIPE}.EventPublisherService") as mock_publisher,
+            patch(f"{_PIPE}.MetricsSnapshotSubscriber"),
+            patch(f"{_PIPE}.ServiceLauncher") as mock_launcher,
+        ):
+            mock_context.scoped.return_value.__enter__.return_value = mock_zmq
+            mock_context.scoped.return_value.__exit__.return_value = False
+            mock_publisher.return_value.socket_name = "test_pub"
+            mock_publisher.return_value.buffered_count = 0
+            mock_publisher.return_value.pending_count = 0
+            mock_launcher.return_value.launch = AsyncMock()
+            await pipe.start()
+
+    @pytest.mark.asyncio
+    async def test_start_removes_stale_final_snapshot(self, tmp_path: Path):
+        pipe = _make_pipe(tmp_path)
+        stale_path = pipe._metrics_output_dir / "final_snapshot.json"
+        stale_path.parent.mkdir(parents=True, exist_ok=True)
+        stale_path.write_text(json.dumps(_snapshot_dict(n_completed=50)))
+
+        await self._start_with_mocked_services(pipe, tmp_path)
+
+        assert not stale_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_reused_report_dir_falls_back_to_live_snapshot(
+        self, tmp_path: Path, monkeypatch
+    ):
+        pipe = _make_pipe(tmp_path)
+        stale_path = pipe._metrics_output_dir / "final_snapshot.json"
+        stale_path.parent.mkdir(parents=True, exist_ok=True)
+        stale_path.write_text(
+            json.dumps(
+                _snapshot_dict(state=SessionState.COMPLETE.value, n_completed=50)
+            )
+        )
+
+        await self._start_with_mocked_services(pipe, tmp_path)
+        assert pipe.subscriber is not None
+        pipe.subscriber.latest = object()
+        monkeypatch.setattr(
+            f"{_PIPE}.snapshot_to_dict",
+            lambda s: _snapshot_dict(
+                state=SessionState.LIVE.value, n_completed=3, n_pending_tasks=1
+            ),
+        )
+
+        report = await pipe.drain_and_build_report()
+
+        assert report is not None
+        assert report.complete is False
+        assert report.state == SessionState.LIVE.value
+        assert report.n_samples_issued == 3
+
+    @pytest.mark.asyncio
+    async def test_reused_report_dir_returns_none_without_live_snapshot(
+        self, tmp_path: Path
+    ):
+        pipe = _make_pipe(tmp_path)
+        stale_path = pipe._metrics_output_dir / "final_snapshot.json"
+        stale_path.parent.mkdir(parents=True, exist_ok=True)
+        stale_path.write_text(
+            json.dumps(
+                _snapshot_dict(state=SessionState.COMPLETE.value, n_completed=50)
+            )
+        )
+
+        await self._start_with_mocked_services(pipe, tmp_path)
+        assert pipe.subscriber is not None
+        pipe.subscriber.latest = None
+
+        assert await pipe.drain_and_build_report() is None
