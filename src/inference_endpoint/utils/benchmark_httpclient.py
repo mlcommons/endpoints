@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import uvloop
 
@@ -1340,10 +1341,23 @@ def generate_sweep_plot(
 
     # Build filename
     name_parts = [f"{name}_{vals[0]}-{vals[-1]}" for name, vals in sweeps]
-    filename = f"/tmp/sweep_{'_x_'.join(name_parts)}_{'_'.join(config)}.png"
-
-    fig.savefig(filename, dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    stem = f"sweep_{'_x_'.join(name_parts)}_{'_'.join(config)}"
+    try:
+        output_dir = Path(getattr(args, "output_dir", ".")).expanduser()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_dir = output_dir.resolve()
+        for index in itertools.count():
+            suffix = f"_{index}" if index else ""
+            filename = output_dir / f"{stem}{suffix}.png"
+            try:
+                plot_file = filename.open("xb")
+            except FileExistsError:
+                continue
+            with plot_file:
+                fig.savefig(plot_file, format="png", dpi=150, bbox_inches="tight")
+            break
+    finally:
+        plt.close(fig)
     print(f"\nPlot saved to: {filename}")
 
 
@@ -1441,6 +1455,12 @@ def main() -> None:
         "--full",
         action="store_true",
         help="Preset sweep of common worker counts x prompt lengths",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("."),
+        help="Directory for sweep plots (default: current working directory)",
     )
     args = parser.parse_args()
 

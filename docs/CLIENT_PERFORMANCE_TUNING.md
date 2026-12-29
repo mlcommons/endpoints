@@ -66,8 +66,11 @@ uv run python -m inference_endpoint.utils.benchmark_httpclient --full -d 5 --str
 ```
 
 Runs all common worker counts against a range of prompt lengths (CPU pinning is
-on by default). Produces a plot at `/tmp/sweep_*.png` showing send/recv rate per
-configuration, with shaded variation bands and a stall% overlay.
+on by default). Produces a plot in the current working directory showing
+send/recv rate per configuration, with shaded variation bands and a stall%
+overlay. Use `--output-dir artifacts/plots` to choose another directory (created
+if needed). The resolved plot path is printed; existing files are never
+overwritten, and repeated sweeps receive numbered suffixes.
 
 With `--stream`, the full sweep also varies stream interval (0%, 50%, 100% of
 prompt length) and adds an SSE-pkts/s subplot. Streaming typically requires more

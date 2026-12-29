@@ -174,8 +174,8 @@ def _saved_plot(out: str) -> Path:
 
 
 @pytest.mark.integration
-def test_run_sweep_runs_each_combination_and_restarts_server(server, capsys):
-    args = _args(prompt_length=[8, 16])
+def test_run_sweep_runs_each_combination_and_restarts_server(server, capsys, tmp_path):
+    args = _args(prompt_length=[8, 16], output_dir=tmp_path / "plots")
     run_sweep(
         args,
         [("prompt_length", [8, 16])],
@@ -192,6 +192,7 @@ def test_run_sweep_runs_each_combination_and_restarts_server(server, capsys):
         assert all(r[-1] == "0.0%" for r in rows)  # no errors
         assert all(int(r[1].replace(",", "")) > 0 for r in rows)  # send rate
         assert plot.read_bytes().startswith(b"\x89PNG")
+        assert plot.parent == (tmp_path / "plots").resolve()
     finally:
         plot.unlink(missing_ok=True)
     # The stub was left serving the last combination's payload.
@@ -201,8 +202,15 @@ def test_run_sweep_runs_each_combination_and_restarts_server(server, capsys):
 
 
 @pytest.mark.integration
-def test_run_sweep_streaming_resolves_intervals_from_prompt_length(server, capsys):
-    args = _args(streaming=True, prompt_length=[4], _stream_interval_pcts=[0.0, 1.0])
+def test_run_sweep_streaming_resolves_intervals_from_prompt_length(
+    server, capsys, tmp_path
+):
+    args = _args(
+        streaming=True,
+        prompt_length=[4],
+        _stream_interval_pcts=[0.0, 1.0],
+        output_dir=tmp_path,
+    )
     run_sweep(args, [], f"{server.url}/v1/chat/completions", server)
     out = capsys.readouterr().out
     plot = _saved_plot(out)
