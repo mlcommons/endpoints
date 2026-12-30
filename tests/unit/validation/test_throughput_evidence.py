@@ -146,6 +146,33 @@ class TestPerUserRates:
 
         assert tps_per_user_mismatches(pareto) == ()
 
+    def test_absent_stored_rate_is_derived_from_tpot(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        """A stored per-user rate is optional, but derivation evidence is not."""
+        caplog.set_level("INFO", logger="inference_endpoint.validation.throughput")
+        pareto = _pareto(
+            tmp_path,
+            Run(
+                summary_extra={
+                    "tpot": {"percentiles": {"90.0": 10_000_000.0}},
+                }
+            ),
+        )
+
+        assert tps_per_user_mismatches(pareto) == ()
+        assert caplog.messages == [
+            "c16: tpot P90 10.0000 ms gives tps_per_user 100.0000"
+        ]
+
+    def test_absent_stored_rate_does_not_hide_invalid_tpot(self, tmp_path: Path):
+        """Missing stored rates cannot suppress invalid TPOT evidence."""
+        pareto = _pareto(tmp_path, Run(summary_extra={"tpot": {}}))
+
+        assert tps_per_user_mismatches(pareto) == (
+            "c16: tpot P90 reads invalid or absent",
+        )
+
     @pytest.mark.parametrize(
         ("percentiles", "expected"),
         [

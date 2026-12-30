@@ -21,6 +21,7 @@ https://github.com/mlcommons/endpoints_policies/blob/4ba8224dc746/endpoints_rule
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -31,6 +32,9 @@ from inference_endpoint.validation.refs import decode_number
 if TYPE_CHECKING:
     from inference_endpoint.validation.pareto import Pareto
     from inference_endpoint.validation.point import Point
+
+
+logger = logging.getLogger(__name__)
 
 
 def _positive_integer(value: Any) -> int | None:
@@ -193,12 +197,17 @@ def _point_power_facts(
     pareto: Pareto,
     point: Point,
     sets: list[_NodeSet] | None = None,
+    *,
+    include_parallelism_problems: bool = True,
 ) -> tuple[_Parallelism | None, tuple[tuple[str, int], ...] | None, list[str]]:
     """One point's validated parallelism and optional node split, plus problems."""
     parallelism, problems = _point_parallelism(point)
     declared = point.nodes_used
     if declared is None:
-        return parallelism, None, problems
+        return parallelism, None, problems if include_parallelism_problems else []
+    if not include_parallelism_problems:
+        # Node validation owns these independent deployment faults.
+        problems = []
     sets = _system_node_sets(pareto) if sets is None else sets
     split: list[tuple[str, int]] = []
     seen: set[str] = set()
@@ -401,30 +410,41 @@ def maximal_engagement_problems(pareto: Pareto) -> tuple[str, ...]:
                 f"{provisioned} provisioned accelerators (max DP {dp_max})"
             )
             continue
-        if dp == dp_max:
-            continue
         shortfall = point.dp_shortfall
+        if dp == dp_max:
+            if shortfall is not None:
+                problems.append(
+                    f"c{point.concurrency}: dp_shortfall declares no shortfall "
+                    f"at maximum DP {dp}"
+                )
+            continue
         if shortfall is None:
             problems.append(
                 f"c{point.concurrency}: DP {dp} below floor({provisioned} / "
                 f"{replica}) = {dp_max} without a dp_shortfall"
             )
-        elif not isinstance(shortfall, Mapping):
-            problems.append(f"c{point.concurrency}: dp_shortfall must declare a reason")
-        elif shortfall.get("dp_actual") != dp or shortfall.get("dp_formula") != dp_max:
-            problems.append(
-                f"c{point.concurrency}: dp_shortfall names DP "
-                f"{shortfall.get('dp_actual')}/{shortfall.get('dp_formula')} "
-                f"where the declaration is {dp}/{dp_max}"
-            )
-        elif (
-            not isinstance(shortfall.get("reason"), str)
-            or not shortfall["reason"].strip()
-        ):
-            problems.append(
-                f"c{point.concurrency}: below-maximum DP {dp} declares no "
-                f"non-blank dp_shortfall.reason"
-            )
+        else:
+            dp_actual = _positive_integer(shortfall.get("dp_actual"))
+            dp_formula = _positive_integer(shortfall.get("dp_formula"))
+            if dp_actual is None or dp_formula is None:
+                problems.append(
+                    f"c{point.concurrency}: dp_shortfall.dp_actual and "
+                    "dp_formula must be positive integers"
+                )
+            elif dp_actual != dp or dp_formula != dp_max:
+                problems.append(
+                    f"c{point.concurrency}: dp_shortfall names DP "
+                    f"{dp_actual}/{dp_formula} where the declaration is "
+                    f"{dp}/{dp_max}"
+                )
+            if (
+                not isinstance(shortfall.get("reason"), str)
+                or not shortfall["reason"].strip()
+            ):
+                problems.append(
+                    f"c{point.concurrency}: below-maximum DP {dp} declares no "
+                    f"non-blank dp_shortfall.reason"
+                )
     return tuple(problems)
 
 
@@ -759,14 +779,16 @@ def tps_per_kw_mismatches(pareto: Pareto) -> tuple[str, ...]:
 
     Homogeneous points scale total provisioned power by their node fraction.
     Heterogeneous points scale each set's power and the scale-out switch term as
-    §4.5.3 specifies. Missing per-set evidence is a mismatch, never an
-    approximation. Comparison accepts either the exact one-decimal report or
-    one percent relative tolerance.
+    §4.5.3 specifies. Invalid allocation or per-set evidence is a mismatch, never
+    an approximation. Stored efficiencies are optional. The checker logs the
+    derived point kW and efficiency in their absence. Comparison accepts either
+    the exact one-decimal report or one percent relative tolerance.
 
     Args:
-        pareto (Pareto): The pareto whose stored efficiencies are checked.
+        pareto (Pareto): The pareto whose power evidence is checked.
     Returns:
-        tuple[str, ...]: One line per mismatch, empty when each stored value holds.
+        tuple[str, ...]: One line per invalid denominator or inconsistent
+            stored efficiency.
     """
     power, _ = _system_power(pareto)
     if power is None:
@@ -779,9 +801,12 @@ def tps_per_kw_mismatches(pareto: Pareto) -> tuple[str, ...]:
     mismatches: list[str] = []
     for point in pareto.points:
         parallelism, split, declaration_problems = _point_power_facts(
-            pareto, point, sets
+            pareto, point, sets, include_parallelism_problems=False
         )
-        if declaration_problems or point.system_tps is None:
+        if declaration_problems:
+            mismatches.extend(declaration_problems)
+            continue
+        if point.system_tps is None:
             continue
         summary = point.node.read("result_summary.json")[0] if point.node else None
         stored = (
@@ -789,13 +814,7 @@ def tps_per_kw_mismatches(pareto: Pareto) -> tuple[str, ...]:
             if isinstance(summary, Mapping)
             else None
         )
-        if stored is None:
-            if isinstance(summary, Mapping) and "system_tps_per_kw" in summary:
-                mismatches.append(
-                    f"c{point.concurrency}: system_tps_per_kw reads invalid"
-                )
-            continue
-        if not math.isfinite(stored):
+        if stored is not None and not math.isfinite(stored):
             mismatches.append(
                 f"c{point.concurrency}: system_tps_per_kw reads non-finite ({stored})"
             )
@@ -822,6 +841,19 @@ def tps_per_kw_mismatches(pareto: Pareto) -> tuple[str, ...]:
                 f"c{point.concurrency}: point_power_kw implies non-finite "
                 "system_tps_per_kw"
             )
+            continue
+        if stored is None:
+            if isinstance(summary, Mapping) and "system_tps_per_kw" in summary:
+                mismatches.append(
+                    f"c{point.concurrency}: system_tps_per_kw reads invalid"
+                )
+            else:
+                logger.info(
+                    "c%s: point_power_kw %.2f kW gives system_tps_per_kw %.4f",
+                    point.concurrency,
+                    kw,
+                    derived,
+                )
             continue
         if (
             stored != round(derived, 1)

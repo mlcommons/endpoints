@@ -355,6 +355,7 @@ class TestNodeDeclarations:
             tmp_path,
             [
                 Run(
+                    system_tps=1000.0,
                     system_desc_extra={field: value},
                     config_extra={}
                     if nodes_used is None
@@ -369,7 +370,12 @@ class TestNodeDeclarations:
             f"c16: {field} must be a positive integer",
         )
         assert maximal_engagement_problems(pareto) == ()
-        assert tps_per_kw_mismatches(pareto) == ()
+        expected_kw_problems = (
+            ()
+            if nodes_used is None
+            else ("c16: point_power_kw rounds to zero at 1000.0 system_tps",)
+        )
+        assert tps_per_kw_mismatches(pareto) == expected_kw_problems
 
     def test_engaged_accelerators_must_fit_the_declared_nodes(self, tmp_path: Path):
         pareto = _pareto(
@@ -457,6 +463,52 @@ class TestMaximalEngagement:
 
         assert len(maximal_engagement_problems(pareto)) == 1
 
+    def test_shortfall_dp_fields_reject_booleans(self, tmp_path: Path):
+        """A boolean is not a positive integer DP declaration."""
+        pareto = _pareto(
+            tmp_path,
+            [
+                Run(
+                    system_desc_extra={"data_parallel": 1},
+                    config_extra={
+                        "dp_shortfall": {
+                            "dp_actual": True,
+                            "dp_formula": 16,
+                            "reason": "memory",
+                        }
+                    },
+                )
+            ],
+            power=_legacy_power(nodes=2),
+        )
+
+        assert maximal_engagement_problems(pareto) == (
+            "c16: dp_shortfall.dp_actual and dp_formula must be positive integers",
+        )
+
+    def test_shortfall_is_not_applicable_at_maximum_dp(self, tmp_path: Path):
+        """The shortfall exception only covers genuine below-maximum DP."""
+        pareto = _pareto(
+            tmp_path,
+            [
+                Run(
+                    system_desc_extra={"data_parallel": 16},
+                    config_extra={
+                        "dp_shortfall": {
+                            "dp_actual": 16,
+                            "dp_formula": 16,
+                            "reason": "already at maximum DP",
+                        }
+                    },
+                )
+            ],
+            power=_legacy_power(nodes=2),
+        )
+
+        assert maximal_engagement_problems(pareto) == (
+            "c16: dp_shortfall declares no shortfall at maximum DP 16",
+        )
+
 
 class TestPowerEvidenceFailures:
     """Present invalid power evidence cannot pass by disabling arithmetic."""
@@ -516,6 +568,37 @@ class TestPowerEvidenceFailures:
         )
 
         assert tps_per_kw_mismatches(pareto) == ()
+
+
+def test_absent_stored_efficiency_still_reports_derived_power(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """The checker derives power from its specification, not a stored rate."""
+    caplog.set_level("INFO", logger="inference_endpoint.validation.power")
+    pareto = _pareto(
+        tmp_path,
+        [Run(system_tps=1000.0, config_extra=_legacy_split(2))],
+        power=_legacy_power(),
+    )
+
+    assert tps_per_kw_mismatches(pareto) == ()
+    assert caplog.messages == [
+        "c16: point_power_kw 50.00 kW gives system_tps_per_kw 20.0000"
+    ]
+
+
+def test_absent_stored_efficiency_does_not_hide_invalid_power(
+    tmp_path: Path,
+):
+    power = _legacy_power()
+    power["node_sets"][0]["nodes"] = None
+    pareto = _pareto(
+        tmp_path,
+        [Run(system_tps=1000.0, config_extra=_legacy_split(2))],
+        power=power,
+    )
+
+    assert tps_per_kw_mismatches(pareto) == ("c16: ensemble-a engages 2 of None nodes",)
 
 
 def test_null_nodes_used_preserves_full_capacity_power(tmp_path: Path):

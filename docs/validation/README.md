@@ -179,6 +179,25 @@ stays addressable as `full_run_system_tps`. A video model (the catalog's
 `frames_per_sample`) reports frames per second as `system_fps` (and
 `full_run_system_fps`) instead, and the point's throughput is read from it.
 
+A below-maximum data-parallel declaration in `point.yaml` uses this declared
+shortfall shape:
+
+```yaml
+dp_shortfall:
+  dp_actual: 2
+  dp_formula: 16
+  reason: Memory limits constrain the deployment.
+```
+
+Both DP values must be positive integers. They must match the actual and
+formula-derived DP. Provide a non-blank `reason`. Do not supply a shortfall at
+maximum DP.
+
+When `system_power.json` supplies power evidence, the checker derives point
+power from those declarations. Missing `system_tps_per_kw` and `tps_per_user`
+fields are optional. The checker logs their derived values. It compares a stored
+value with the derived value when one exists.
+
 A submission may carry several paretos - one `<system>/<model>` pair each; each
 check runs once per instance of its scope ("Check blocks" below), so a
 `pareto.yaml` check judges every pareto in turn, and a `point.yaml` check every

@@ -25,6 +25,7 @@ curve's peak derived whole-run throughput (§9.1).
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -34,6 +35,8 @@ from inference_endpoint.validation.refs import decode_number
 if TYPE_CHECKING:
     from inference_endpoint.validation.pareto import Pareto
     from inference_endpoint.validation.point import Point
+
+logger = logging.getLogger(__name__)
 
 # The checker's `_TPS_TOLERANCE`: a stored throughput within 1% relative error
 # of its derived value reads as consistent.
@@ -178,9 +181,9 @@ def tps_per_user_mismatches(pareto: Pareto) -> tuple[str, ...]:
     """§9.1's per-user rate: `tps_per_user = 1000 / tpot_p90_ms`.
 
     The comparison uses the P90 time per output token in milliseconds and one
-    percent relative tolerance. Missing declarations stay with the presence
-    refusals. A present invalid stored rate or TPOT P90 is named, including
-    values that cannot carry finite arithmetic.
+    percent relative tolerance. Stored rates are optional. Derived rates are
+    logged when they are absent. A present invalid stored rate or TPOT P90 is
+    named, including values that cannot carry finite arithmetic.
 
     Args:
         pareto (Pareto): The curve whose points carry the summaries.
@@ -196,11 +199,7 @@ def tps_per_user_mismatches(pareto: Pareto) -> tuple[str, ...]:
         if error is not None or not isinstance(summary, Mapping):
             continue
         stored = _float_value(summary.get("tps_per_user"))
-        if stored is None:
-            if "tps_per_user" in summary:
-                mismatches.append(f"c{point.concurrency}: tps_per_user reads invalid")
-            continue
-        if not math.isfinite(stored):
+        if stored is not None and not math.isfinite(stored):
             mismatches.append(
                 f"c{point.concurrency}: tps_per_user reads non-finite ({stored})"
             )
@@ -223,6 +222,17 @@ def tps_per_user_mismatches(pareto: Pareto) -> tuple[str, ...]:
             mismatches.append(
                 f"c{point.concurrency}: tpot P90 implies non-finite tps_per_user"
             )
+            continue
+        if stored is None:
+            if "tps_per_user" in summary:
+                mismatches.append(f"c{point.concurrency}: tps_per_user reads invalid")
+            else:
+                logger.info(
+                    "c%s: tpot P90 %.4f ms gives tps_per_user %.4f",
+                    point.concurrency,
+                    p90_ms,
+                    derived,
+                )
             continue
         if abs(stored - derived) / derived > TPS_TOLERANCE:
             mismatches.append(

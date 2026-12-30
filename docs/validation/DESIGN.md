@@ -213,11 +213,19 @@ for.
   both are absent, `computed.total_system_power_w` or node-set power and
   scale-out switches supply the system total from the available evidence.
   Matching `system_desc.node_types` entries can supply absent accelerator
-  counts. Conflicting node and accelerator counts are reported.
+  counts. Conflicting node and accelerator counts are reported. Point kW is
+  always derived before comparing an optional stored efficiency. Derived kW and
+  efficiency are logged when that stored value is absent. `dp_shortfall` carries
+  `dp_actual`, `dp_formula`, and a non-blank `reason`. The two DPs must be
+  positive integers and agree with the point's deployment. A shortfall at
+  maximum DP is not accepted.
 - **`throughput.py`** — whole-run and official TPS reconciliation with primary
   OSL evidence. Accepted steady windows are recomputed from their own token
   counts and issue-time spans. A rejected window falls back to whole-run
-  evidence. Video frame rates stay outside this token-based check.
+  evidence. Video frame rates stay outside this token-based check. Per-user
+  throughput is derived from primary TPOT P90. An absent stored rate produces an
+  INFO message carrying the derivation instead of suppressing the check. Present
+  stored rates use a one-percent tolerance in the comparison.
 
 - **`seed_checks.py`** — the three policy-backed Pareto seed derivations.
   `unknown_seed_sets` owns published-set membership. `seed_adoption_misses`

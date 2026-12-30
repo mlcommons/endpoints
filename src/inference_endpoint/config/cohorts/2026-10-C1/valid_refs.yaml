@@ -46,7 +46,10 @@ point:
     division: { type: str }
     max_supported_concurrency: { type: int }
     nodes_used: { type: list }
-    dp_shortfall: dict
+    dp_shortfall:
+      dp_actual: { type: int }
+      dp_formula: { type: int }
+      reason: { type: str }
     speculative_decoding: dict
     warmup:
       duration_s: { type: float }
