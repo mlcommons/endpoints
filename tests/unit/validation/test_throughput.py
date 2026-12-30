@@ -52,7 +52,13 @@ def _summary_with_steady_window(
         **_measured_summary(),
         "tps": whole_run_tps,
         "steady_state": {
-            "window": {"sp_lo": 0},
+            "found": True,
+            "window": {
+                "sp_lo": 0,
+                "start_ns": 0,
+                "end_ns": 3_000_000_000,
+            },
+            "osl": {"count": 2, "mean": 750},
             "tps": {"system": steady_tps},
         },
     }
@@ -101,7 +107,7 @@ class TestWholeRunRates:
         assert pareto.points[0].system_tps == 500.0
         assert system_tps_mismatch_points(pareto) == (16,)
 
-    def test_finite_full_run_tps_takes_precedence(self, tmp_path: Path):
+    def test_full_run_and_official_rates_are_each_checked(self, tmp_path: Path):
         pareto = _pareto(
             tmp_path,
             Run(
@@ -116,7 +122,9 @@ class TestWholeRunRates:
             ),
         )
 
-        assert system_tps_mismatch_points(pareto) == (16,)
+        # The first point has a bad whole-run rate. The second report masks a
+        # bad official rate if only the whole-run alias is checked.
+        assert system_tps_mismatch_points(pareto) == (16, 32)
 
     def test_null_full_run_tps_falls_back_to_system_tps(self, tmp_path: Path):
         pareto = _pareto(
@@ -190,6 +198,78 @@ class TestWholeRunRates:
         )
 
         assert system_tps_mismatch_points(pareto) == (16,)
+
+    @pytest.mark.parametrize("source_in_summary", [True, False])
+    def test_primary_summary_total_wins_over_other_basis(
+        self, tmp_path: Path, source_in_summary: bool
+    ):
+        summary = _measured_summary(
+            output_sequence_lengths={"total": 2000},
+            output_sequence_lengths_client={"total": 4000},
+        )
+        client_config: dict[str, Any] | None = None
+        if source_in_summary:
+            summary["token_count_source"] = "server"
+        else:
+            client_config = {"settings": {"token_count_source": "server"}}
+        pareto = _pareto(
+            tmp_path,
+            Run(
+                system_tps=1000.0,
+                summary_extra=summary,
+                client_config=client_config,
+            ),
+        )
+
+        # The client-only block yields 2000 TPS; the primary block yields 1000.
+        # The base-named block already carries the primary server measurement.
+        assert system_tps_mismatch_points(pareto) == ()
+
+    @pytest.mark.parametrize(
+        ("window_end_ns", "expected"),
+        [(3_000_000_000, ()), (6_000_000_000, (16,))],
+        ids=["matching-window", "wrong-window"],
+    )
+    def test_steady_rate_is_reconciled_with_its_window(
+        self, tmp_path: Path, window_end_ns: int, expected: tuple[int, ...]
+    ):
+        pareto = _pareto(
+            tmp_path,
+            Run(
+                system_tps=500.0,
+                summary_extra=_measured_summary(
+                    tps=1000.0,
+                    steady_state={
+                        "found": True,
+                        "window": {"start_ns": 0, "end_ns": window_end_ns},
+                        "osl": {"count": 2, "mean": 750},
+                        "tps": {"system": 500.0},
+                    },
+                ),
+            ),
+        )
+
+        # The whole run is 1000 TPS. The window is 1500 tokens over three
+        # seconds, not the two-second whole-run denominator.
+        assert system_tps_mismatch_points(pareto) == expected
+
+    def test_rejected_steady_window_uses_whole_run_evidence(self, tmp_path: Path):
+        pareto = _pareto(
+            tmp_path,
+            Run(
+                system_tps=1000.0,
+                summary_extra=_measured_summary(
+                    steady_state={
+                        "found": False,
+                        "window": {"start_ns": 0, "end_ns": 3_000_000_000},
+                        "osl": {"count": 2, "mean": 750},
+                        "tps": {"system": 500.0},
+                    }
+                ),
+            ),
+        )
+
+        assert system_tps_mismatch_points(pareto) == ()
 
 
 class TestUtilization:
@@ -287,6 +367,26 @@ class TestUtilization:
         pareto = _pareto(tmp_path, Run(summary_extra=_measured_summary()))
 
         assert tps_utilization_mismatch_points(pareto) == ()
+
+
+def test_utilization_exactly_at_the_absolute_tolerance_is_accepted(tmp_path: Path):
+    pareto = _pareto(
+        tmp_path,
+        Run(
+            system_tps=1.0,
+            summary_extra=_measured_summary(output_sequence_lengths={"total": 2}),
+            system_desc_extra={"tps_utilization": 0.2},
+        ),
+        Run(
+            concurrency=32,
+            system_tps=10.0,
+            summary_extra=_measured_summary(output_sequence_lengths={"total": 20}),
+        ),
+    )
+
+    # The peak is 10 TPS, so the first ratio is 0.1. The difference 0.2 - 0.1
+    # is exactly the floating-point absolute tolerance, not a relaxed epsilon.
+    assert tps_utilization_mismatch_points(pareto) == ()
 
 
 def test_legacy_loadgen_window_is_the_effective_tps_denominator(tmp_path: Path):

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from inference_endpoint.validation.refs import decode_number
@@ -63,6 +63,8 @@ class _NodeSet:
     accelerators: int | None
     legacy_counts: bool = False
     malformed: bool = False
+    accelerators_declared: bool = False
+    evidence_problems: tuple[str, ...] = ()
 
     @property
     def label(self) -> str:
@@ -75,21 +77,32 @@ class _NodeSet:
         """Descriptor faults, with accelerator evidence gated by engagement."""
         if self.malformed:
             return [f"node set {self.label} must be a mapping"]
-        problems: list[str] = []
+        problems: list[str] = list(self.evidence_problems)
         if self.ensemble is None:
             problems.append(
                 f"node set {self.label} needs an integer-compatible ensemble ID"
             )
-        if self.nodes is None or (include_accelerators and self.accelerators is None):
-            if include_accelerators:
-                fields = (
-                    "nodes and accelerators_per_node"
-                    if self.legacy_counts
-                    else "nodes_provisioned and components.accelerator.count_per_node"
-                )
-            else:
-                fields = "nodes" if self.legacy_counts else "nodes_provisioned"
-            problems.append(f"node set {self.label} needs positive integer {fields}")
+        missing_nodes = self.nodes is None
+        missing_accelerators = include_accelerators and self.accelerators is None
+        if missing_nodes and missing_accelerators:
+            fields = (
+                "nodes and accelerators_per_node"
+                if self.legacy_counts
+                else "nodes_provisioned and components.accelerator.count_per_node"
+                if self.accelerators_declared
+                else "nodes_provisioned and accelerators_per_node"
+            )
+        elif missing_nodes:
+            fields = "nodes" if self.legacy_counts else "nodes_provisioned"
+        elif missing_accelerators:
+            fields = (
+                "components.accelerator.count_per_node"
+                if self.accelerators_declared
+                else "accelerators_per_node"
+            )
+        else:
+            return problems
+        problems.append(f"node set {self.label} needs positive integer {fields}")
         return problems
 
 
@@ -112,6 +125,10 @@ def _normalize_node_set(value: Any) -> _NodeSet:
         if isinstance(accelerator, Mapping)
         else value.get("accelerators_per_node")
     )
+    if isinstance(accelerator, Mapping):
+        accelerators_declared = "count_per_node" in accelerator
+    else:
+        accelerators_declared = "accelerators_per_node" in value
     legacy_counts = "nodes_provisioned" not in value and not policy_accelerators
     return _NodeSet(
         descriptor=value,
@@ -119,6 +136,56 @@ def _normalize_node_set(value: Any) -> _NodeSet:
         nodes=_positive_integer(raw_nodes),
         accelerators=_positive_integer(raw_accelerators),
         legacy_counts=legacy_counts,
+        accelerators_declared=accelerators_declared,
+    )
+
+
+def _with_node_type_evidence(
+    node_set: _NodeSet, node_type: Mapping[str, Any] | None
+) -> _NodeSet:
+    """Fill absent accelerator evidence and corroborate shared node facts.
+
+    Only absent accelerator declarations use the system descriptor. A present
+    malformed component declaration must not be masked by valid fallback data.
+    Unmatched and ambiguous node types supply no accelerators.
+    """
+    if node_type is None:
+        return node_set
+    problems: list[str] = []
+    nodes: int | None = _positive_integer(node_type.get("number_of_nodes"))
+    if node_set.nodes is not None and nodes is not None and node_set.nodes != nodes:
+        problems.append(
+            f"node set {node_set.label} nodes_provisioned {node_set.nodes} "
+            f"does not match system_desc.node_types {nodes}"
+        )
+    info = node_type.get("accelerator_info")
+    accelerators: int | None = (
+        _positive_integer(info[0].get("accelerators_per_node"))
+        if isinstance(info, list) and len(info) == 1 and isinstance(info[0], Mapping)
+        else None
+    )
+    if (
+        node_set.accelerators is None
+        and not node_set.accelerators_declared
+        and accelerators is not None
+    ):
+        accelerators_for_set: int | None = accelerators
+    else:
+        accelerators_for_set = node_set.accelerators
+    if (
+        node_set.accelerators is not None
+        and accelerators is not None
+        and node_set.accelerators != accelerators
+    ):
+        problems.append(
+            f"node set {node_set.label} accelerators_per_node "
+            f"{node_set.accelerators} does not match system_desc.node_types "
+            f"{accelerators}"
+        )
+    return replace(
+        node_set,
+        accelerators=accelerators_for_set,
+        evidence_problems=tuple(problems),
     )
 
 
@@ -177,7 +244,28 @@ def _system_node_sets(pareto: Pareto) -> list[_NodeSet]:
     node_sets = value.get("node_sets")
     if not isinstance(node_sets, list):
         return []
-    return [_normalize_node_set(node_set) for node_set in node_sets]
+    by_ensemble: dict[str, list[Mapping[str, Any]]] = {}
+    node_types = pareto.system_desc.get("node_types")
+    if isinstance(node_types, list):
+        for node_type in node_types:
+            if not isinstance(node_type, Mapping):
+                continue
+            ensemble = _ensemble_id(node_type.get("system_node_ensemble_id"))
+            if ensemble is not None:
+                by_ensemble.setdefault(ensemble, []).append(node_type)
+    sets = [_normalize_node_set(node_set) for node_set in node_sets]
+    return [
+        _with_node_type_evidence(
+            node_set,
+            (
+                candidates[0]
+                if node_set.ensemble is not None
+                and len(candidates := by_ensemble.get(node_set.ensemble, [])) == 1
+                else None
+            ),
+        )
+        for node_set in sets
+    ]
 
 
 def _shared_node_set_problems(sets: list[_NodeSet]) -> list[str]:
@@ -552,6 +640,54 @@ def _node_power_kw(
     return node_kw + nic_node_kw
 
 
+def _system_provisioned_kw(power: Mapping[str, Any], sets: list[_NodeSet]) -> float:
+    """Compute the system denominator when no scalar total is declared.
+
+    Appendix E gives a sourced declaration precedence over the computed block.
+    Legacy artifacts can supply the derived scalar directly. Otherwise, combine
+    per-node power and the complete scale-out switch term before node scaling.
+    """
+    if "declared_provisioned_power" in power:
+        return _sourced_power(
+            power["declared_provisioned_power"],
+            "value_kw",
+            "declared_provisioned_power",
+        )
+    if "provisioned_power_kw" in power:
+        return _positive_float(power["provisioned_power_kw"], "provisioned_power_kw")
+    has_method = any(
+        node_set.descriptor.get("power_method") is not None for node_set in sets
+    )
+    computed = power.get("computed")
+    if not has_method:
+        if isinstance(computed, Mapping) and "total_system_power_w" in computed:
+            return (
+                _positive_float(
+                    computed["total_system_power_w"],
+                    "computed.total_system_power_w",
+                )
+                / 1000.0
+            )
+        raise ValueError("needs provisioned power or per-node power evidence")
+    switch_kw, nic_node_kw = _scale_out_power(power, 1.0)
+    node_kw = math.fsum(
+        _node_power_kw(node_set, power, nic_node_kw) * node_set.nodes
+        for node_set in sets
+        if node_set.nodes is not None
+    )
+    if any(node_set.nodes is None for node_set in sets):
+        problems = [
+            problem
+            for node_set in sets
+            for problem in node_set.problems(include_accelerators=False)
+        ]
+        raise ValueError(problems[0] if problems else "has invalid node provisioning")
+    kw = node_kw + switch_kw
+    if not math.isfinite(kw) or kw <= 0:
+        raise ValueError("computed provisioned power must be finite and positive")
+    return kw
+
+
 def _point_denominator_kw(
     point: Point,
     parallelism: _Parallelism | None,
@@ -633,15 +769,13 @@ def tps_per_kw_mismatches(pareto: Pareto) -> tuple[str, ...]:
         tuple[str, ...]: One line per mismatch, empty when each stored value holds.
     """
     power, _ = _system_power(pareto)
-    if power is None or "provisioned_power_kw" not in power:
+    if power is None:
         return ()
-    try:
-        provisioned_kw = _positive_float(
-            power["provisioned_power_kw"], "provisioned_power_kw"
-        )
-    except ValueError as error:
-        return tuple(f"c{point.concurrency}: {error}" for point in pareto.points)
     sets = _system_node_sets(pareto)
+    try:
+        provisioned_kw = _system_provisioned_kw(power, sets)
+    except (ValueError, ArithmeticError) as error:
+        return tuple(f"c{point.concurrency}: {error}" for point in pareto.points)
     mismatches: list[str] = []
     for point in pareto.points:
         parallelism, split, declaration_problems = _point_power_facts(

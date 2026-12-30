@@ -208,6 +208,17 @@ for.
     accepts only a mapping or null. Other non-null containers raise `ValueError`
     at load.
 
+- **`power.py`** — provisioned-power and node-engagement derivations. A sourced
+  `declared_provisioned_power` governs, followed by a legacy scalar total. When
+  both are absent, `computed.total_system_power_w` or node-set power and
+  scale-out switches supply the system total from the available evidence.
+  Matching `system_desc.node_types` entries can supply absent accelerator
+  counts. Conflicting node and accelerator counts are reported.
+- **`throughput.py`** — whole-run and official TPS reconciliation with primary
+  OSL evidence. Accepted steady windows are recomputed from their own token
+  counts and issue-time spans. A rejected window falls back to whole-run
+  evidence. Video frame rates stay outside this token-based check.
+
 - **`seed_checks.py`** — the three policy-backed Pareto seed derivations.
   `unknown_seed_sets` owns published-set membership. `seed_adoption_misses`
   binds the original submission to its cohort and retains its set across

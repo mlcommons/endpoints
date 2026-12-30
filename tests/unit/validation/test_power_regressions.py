@@ -84,6 +84,67 @@ E63_POWER: dict[str, Any] = {
 }
 
 
+E64_POWER: dict[str, Any] = {
+    "cooling": "liquid",
+    "node_sets": [
+        {
+            "node_set_id": 0,
+            "system_node_ensemble_id": 0,
+            "nodes_provisioned": 5,
+            "nodes_in_published_rack": 8,
+            "power_method": "node_scaling",
+            "published_power": _source("value_kw", 120.0),
+        },
+        {
+            "node_set_id": 1,
+            "system_node_ensemble_id": 1,
+            "nodes_provisioned": 3,
+            "nodes_in_published_rack": 8,
+            "power_method": "node_scaling",
+            "published_power": _source("value_kw", 96.0),
+        },
+    ],
+    "scale_out": {"present": False},
+}
+
+
+def _e64_node_types() -> list[dict[str, Any]]:
+    """Accelerator evidence paired with the policy E.6.4 power node sets."""
+    return [
+        {
+            "system_node_ensemble_id": ensemble,
+            "number_of_nodes": nodes,
+            "accelerator_info": [{"accelerators_per_node": 8}],
+        }
+        for ensemble, nodes in ((0, 5), (1, 3))
+    ]
+
+
+def _e64_run(
+    *,
+    nodes_used: list[dict[str, Any]] | None = None,
+    node_types: list[dict[str, Any]] | None = None,
+) -> Run:
+    """One E.6.4 point engaging 64 accelerators over two node sets."""
+    return Run(
+        system_tps=1000.0,
+        system_desc_extra={
+            "tensor_parallel": 8,
+            "data_parallel": 8,
+            "node_types": _e64_node_types() if node_types is None else node_types,
+        },
+        config_extra={
+            "nodes_used": nodes_used
+            if nodes_used is not None
+            else [
+                {"system_node_ensemble_id": 0, "nodes": 5},
+                {"system_node_ensemble_id": 1, "nodes": 3},
+            ]
+        },
+        summary_extra={"system_tps_per_kw": 1.0},
+    )
+
+
 def _pareto(tmp_path: Path, run: Run, power: dict[str, Any]):
     """Write one run and its system power descriptor."""
     root = tmp_path / "upload"
@@ -804,3 +865,127 @@ def test_scale_out_watts_convert_before_large_switch_and_nic_products(
     pareto = _pareto(tmp_path, run, power)
 
     assert tps_per_kw_mismatches(pareto) == ()
+
+
+def test_computed_power_supplies_a_missing_legacy_total(tmp_path: Path):
+    power = _component_power({"kind": "none"})
+    del power["provisioned_power_kw"]
+    # The two sets contribute (1 + 6) * 1.5 * 10 + (.5 + 2) * 1.5 * 2
+    # kW: 10.5 kW per first node and 3.75 kW per second node.
+    pareto = _pareto(
+        tmp_path,
+        Run(system_tps=1000.0, summary_extra={"system_tps_per_kw": 1.0}),
+        power,
+    )
+
+    assert tps_per_kw_mismatches(pareto) == (
+        "c16: system_tps_per_kw 1.0 against 8.8889 (system_tps 1000.0 / 112.50 kW)",
+    )
+
+
+def test_sourced_provisioned_power_governs_component_sum(tmp_path: Path):
+    power = _component_power({"kind": "declared"})
+    power["declared_provisioned_power"] = _source("value_kw", 14.5)
+    pareto = _pareto(
+        tmp_path,
+        Run(
+            system_tps=1000.0,
+            summary_extra={"system_tps_per_kw": 1000.0 / 14.5},
+        ),
+        power,
+    )
+
+    assert tps_per_kw_mismatches(pareto) == ()
+
+
+def test_e64_node_types_supply_capacity_and_derive_power(tmp_path: Path):
+    pareto = _pareto(tmp_path, _e64_run(), deepcopy(E64_POWER))
+
+    assert nodes_used_problems(pareto) == ()
+    assert maximal_engagement_problems(pareto) == ()
+    # Full engagement is 5 * 120 / 8 + 3 * 96 / 8 = 111 kW.
+    mismatches = tps_per_kw_mismatches(pareto)
+    assert len(mismatches) == 1
+    assert "/ 111.00 kW" in mismatches[0]
+
+
+def test_e64_capacity_still_limits_engagement(tmp_path: Path):
+    pareto = _pareto(
+        tmp_path,
+        _e64_run(
+            nodes_used=[
+                {"system_node_ensemble_id": 0, "nodes": 1},
+                {"system_node_ensemble_id": 1, "nodes": 1},
+            ]
+        ),
+        deepcopy(E64_POWER),
+    )
+
+    assert nodes_used_problems(pareto) == (
+        "c16: 16 engaged accelerators cannot hold DP 8 x replica 8 = 64",
+    )
+
+
+def test_missing_node_type_names_only_accelerator_evidence(tmp_path: Path):
+    pareto = _pareto(
+        tmp_path,
+        _e64_run(node_types=_e64_node_types()[:1]),
+        deepcopy(E64_POWER),
+    )
+
+    expected = ("node set 1 needs positive integer accelerators_per_node",)
+    assert nodes_used_problems(pareto) == expected
+    assert maximal_engagement_problems(pareto) == expected
+
+
+def test_component_and_node_type_counts_are_cross_checked(tmp_path: Path):
+    power = deepcopy(E64_POWER)
+    power["node_sets"][0]["components"] = {"accelerator": {"count_per_node": 4}}
+    pareto = _pareto(tmp_path, _e64_run(), power)
+
+    expected = (
+        "node set 0 accelerators_per_node 4 does not match system_desc.node_types 8",
+    )
+    assert nodes_used_problems(pareto) == expected
+
+
+def test_node_type_count_disagreement_is_reported(tmp_path: Path):
+    power = deepcopy(E64_POWER)
+    pareto = _pareto(
+        tmp_path,
+        _e64_run(
+            node_types=[
+                {
+                    "system_node_ensemble_id": 0,
+                    "number_of_nodes": 4,
+                    "accelerator_info": [{"accelerators_per_node": 8}],
+                },
+                *_e64_node_types()[1:],
+            ]
+        ),
+        power,
+    )
+
+    assert (
+        "node set 0 nodes_provisioned 5 does not match system_desc.node_types 4"
+        in nodes_used_problems(pareto)
+    )
+
+
+@pytest.mark.parametrize(
+    ("bandwidth", "energy", "expected"),
+    [(0.75, 5.0, 0.03), (1e300, 1e-2, 8e295)],
+    ids=["sub-TB/s", "finite-overflow-boundary"],
+)
+def test_bandwidth_arithmetic_preserves_order_of_operations(
+    bandwidth: float, energy: float, expected: float
+):
+    assert _scale_up_power(
+        {
+            "scale_up_network": {
+                "method": "bandwidth_estimate",
+                "aggregate_bandwidth_tbps": bandwidth,
+                "energy_per_bit_pj": _source("value_pj", energy),
+            }
+        }
+    ) == pytest.approx(expected)
